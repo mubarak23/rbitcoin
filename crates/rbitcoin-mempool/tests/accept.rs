@@ -2702,6 +2702,35 @@ fn equal_feerate_chain_evicts_only_the_tail_chunk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A replacement that is the worst chunk alone in a full pool is not refused
+/// by its own trim. Its conflict is already unlinked by then, and a refusal
+/// would leave neither tx in the pool.
+#[test]
+fn replacement_is_spared_by_its_own_trim() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let better = spend_tx(ops[1], 50_000);
+    let old = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&old, &utxos, TIP_OK).unwrap();
+    mp.max_weight = better.weight().to_wu() + old.weight().to_wu();
+
+    // Heavier than `old`, so the pool goes over the cap, at a feerate above
+    // `old` and below `better`, so it is the worst chunk.
+    let fat_wu = fat_spend(ops[0], 100_000, 0).weight().to_wu();
+    let replacement = fat_spend(ops[0], 100_000, fee_at_least(fat_wu, 20_000));
+    assert!(replacement.weight().to_wu() > old.weight().to_wu());
+    let r = mp
+        .accept_tx(&replacement, &utxos, TIP_OK)
+        .expect("the replacement is not refused by its own trim");
+    assert_eq!(r.replaced, vec![old.compute_txid()]);
+    assert!(mp.graph.contains(&replacement.compute_txid()));
+    assert!(!mp.graph.contains(&old.compute_txid()));
+    assert!(mp.graph.contains(&better.compute_txid()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A conflict a failed replacement put back is spared by the weight trim
 /// when it is the worst chunk alone, so admissions that ran while it was out
 /// cannot cost it its place. The same tx as a new admit is trimmed, as in
@@ -2761,6 +2790,32 @@ fn package_parent_is_not_trimmed_before_its_child() {
     assert!(!mp.graph.contains(&other.compute_txid()), "outbid tx goes");
     assert_eq!(kept[1].evicted, vec![other.compute_txid()]);
     assert!(mp.graph.total_weight() <= mp.max_weight);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two members that spend one coin: the later one replaces the earlier, the
+/// package fails, and the rollback does not put the replaced member back.
+/// Only conflicts that were in the pool before the package return.
+#[test]
+fn package_rollback_does_not_restore_a_member_another_member_replaced() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = spend_tx(ops[0], 99_000);
+    let second = spend_tx(ops[0], 90_000);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(
+        !mp.graph.contains(&first.compute_txid()),
+        "first not restored"
+    );
+    assert!(!mp.graph.contains(&second.compute_txid()));
+    assert_eq!(mp.live_count(), 0, "the pool was empty and stays empty");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

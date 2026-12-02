@@ -523,11 +523,13 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
-    /// Set when a failed replacement puts an already-admitted conflict back.
-    /// The weight trim after its insert spares it when it is the worst chunk
-    /// alone, so a conflict removed for a replacement that did not stay is
-    /// not lost to admissions that ran while it was out (#1923). A new
-    /// admit leaves this off and is trimmed unprotected, as in Core.
+    /// Set when a failed replacement puts an already-admitted conflict back,
+    /// and for a tx a reorg puts back from a disconnected block. The weight
+    /// trim after its insert spares it when it is the worst chunk alone, so a
+    /// conflict is not lost to admissions that ran while it was out, and a
+    /// reorged parent is still in when its child arrives (#1923). The reorg
+    /// trims once after every tx. A new admit leaves this off and is trimmed
+    /// unprotected, as in Core.
     pub restoring: bool,
     /// Warn-and-apply faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
@@ -1616,10 +1618,15 @@ impl ActiveMempool {
         self.vin_aux.insert(txid, aux);
 
         // Core `TrimToSize` does not spare the new tx: when it is the worst
-        // chunk, it goes and the admit fails as `mempool full` (#1923). A
-        // restored conflict is spared; see `PreparedAdmit::restoring`.
+        // chunk, it goes and the admit fails as `mempool full` (#1923).
+        // Two are spared when they are the worst chunk alone: a restored
+        // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
+        // conflicts are already unlinked and their deaths synced, so refusing
+        // it here would leave them to a restore after the lock is released,
+        // which may not get them back. The next admit's trim takes it.
+        let spare = prep.restoring || !conflict_set.is_empty();
         if trim {
-            match self.evict_to_budget(prep.restoring.then_some(txid)) {
+            match self.evict_to_budget(spare.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -2356,10 +2363,7 @@ impl ActiveMempool {
         utxos: &impl UtxoProvider,
         tip: ChainTipCtx,
     ) {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
+        let victims = Self::package_rollback_victims(accepted);
         let accept_secs: std::collections::HashMap<Txid, u64> = accepted
             .iter()
             .flat_map(|r| r.replaced_accept_secs.iter().map(|(t, s)| (*t, *s)))
@@ -2373,6 +2377,20 @@ impl ActiveMempool {
         self.forget_admits(accepted);
         let _ = self.store.sync_deaths();
         let _ = self.restore_victims(&victims, &accept_secs, utxos, tip, RestoreOrphans::Promote);
+    }
+
+    /// Conflicts a rolled-back package replaced, to put back. A member that a
+    /// later member replaced (two members spending one coin) is not one: the
+    /// package goes as a whole, so only conflicts that were in the pool
+    /// before it return.
+    pub fn package_rollback_victims(accepted: &[AcceptResult]) -> Vec<Transaction> {
+        let members: BTreeSet<Txid> = accepted.iter().map(|r| r.txid).collect();
+        accepted
+            .iter()
+            .flat_map(|r| r.replaced_txs.iter())
+            .filter(|tx| !members.contains(&tx.compute_txid()))
+            .cloned()
+            .collect()
     }
 
     /// Parents before children, so a restored descendant can see its in-set parent.
