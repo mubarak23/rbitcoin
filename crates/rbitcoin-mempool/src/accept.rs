@@ -1581,8 +1581,10 @@ impl ActiveMempool {
         self.bodies.insert(txid, body);
         self.vin_aux.insert(txid, aux);
 
+        // Core `TrimToSize` does not spare the new tx: when it is the worst
+        // chunk, it goes and the admit fails as `mempool full` (#1923).
         if trim {
-            match self.evict_to_budget(Some(txid)) {
+            match self.evict_to_budget(None) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -1591,8 +1593,7 @@ impl ActiveMempool {
                 }
             }
         }
-        // A descendant of an evicted parent leaves with that tree.
-        // A lone protected tx stays.
+        // Evicted on its own, or with the tree of an evicted parent.
         if trim && !self.graph.contains(&txid) {
             self.last_evicted = evicted;
             self.abandon_commit(txid, began, admitted, kept_conflicts);
