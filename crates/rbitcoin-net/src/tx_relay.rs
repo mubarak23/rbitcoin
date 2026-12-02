@@ -3926,6 +3926,7 @@ impl MempoolHub {
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
+        prep.restoring = true;
         let hub = Arc::clone(self);
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
@@ -3974,6 +3975,7 @@ impl MempoolHub {
         prep.keep_mark = waive;
         // Keep the time the hub already holds, so disk and RAM agree.
         prep.keep_accept_secs = self.accept_time_txid(&prep.txid);
+        prep.restoring = true;
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
         let committed = {

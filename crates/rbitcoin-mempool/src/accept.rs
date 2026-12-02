@@ -523,6 +523,12 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
+    /// Set when a failed replacement puts an already-admitted conflict back.
+    /// The weight trim after its insert spares it when it is the worst chunk
+    /// alone, so a conflict removed for a replacement that did not stay is
+    /// not lost to admissions that ran while it was out (#1923). A new
+    /// admit leaves this off and is trimmed unprotected, as in Core.
+    pub restoring: bool,
     /// Warn-and-apply faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -1090,6 +1096,33 @@ impl ActiveMempool {
         min_relay: Option<u64>,
         sibling_eviction: SiblingEviction,
     ) -> Result<AcceptResult, AcceptError> {
+        self.accept_tx_trim(
+            tx,
+            utxos,
+            tip,
+            fee_delta,
+            report_orphans,
+            min_relay,
+            sibling_eviction,
+            true,
+        )
+    }
+
+    /// [`Self::accept_tx_with`]. `trim` false inserts without trimming, as
+    /// [`Self::commit_after_script_defer_trim`] does: a package member, which
+    /// the package trims once after every member is in.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_tx_trim(
+        &mut self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        fee_delta: i64,
+        report_orphans: bool,
+        min_relay: Option<u64>,
+        sibling_eviction: SiblingEviction,
+        trim: bool,
+    ) -> Result<AcceptResult, AcceptError> {
         // Local `accept_tx` stays strict. The session bit is on the hub admit.
         let waive = false;
         let mut prep = self.prepare_admit(
@@ -1120,7 +1153,7 @@ impl ActiveMempool {
                 }
             }
         }
-        self.commit_after_script(Arc::new(tx.clone()), prep)
+        self.finish_commit(Arc::new(tx.clone()), prep, trim)
     }
 
     #[doc(hidden)]
@@ -1292,6 +1325,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
+            restoring: false,
             trust_warn,
             keep_mark: false,
             sibling_eviction: SiblingEviction::Off,
@@ -1582,9 +1616,10 @@ impl ActiveMempool {
         self.vin_aux.insert(txid, aux);
 
         // Core `TrimToSize` does not spare the new tx: when it is the worst
-        // chunk, it goes and the admit fails as `mempool full` (#1923).
+        // chunk, it goes and the admit fails as `mempool full` (#1923). A
+        // restored conflict is spared; see `PreparedAdmit::restoring`.
         if trim {
-            match self.evict_to_budget(None) {
+            match self.evict_to_budget(prep.restoring.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -2185,6 +2220,11 @@ impl ActiveMempool {
 
     /// Accept an ancestor package (CPFP): txs must be parent-before-child.
     ///
+    /// Members are inserted without a trim, then the pool is trimmed once
+    /// with no member protected (Core `LimitMempoolSize` after the package),
+    /// so a parent is not evicted before its child can pay for it. A member
+    /// that trim evicts fails the package as `mempool full`.
+    ///
     /// On any failure, already-accepted members of this package are rolled back.
     pub fn accept_package(
         &mut self,
@@ -2212,8 +2252,8 @@ impl ActiveMempool {
         // this walk cannot admit a later member and then roll it back as a
         // duplicate.
         for tx in txs {
-            // accept_tx_with (not top-level accept_tx) so stages are not reset per member.
-            match self.accept_tx_with(tx, utxos, tip, 0, true, member_min, member_eviction) {
+            // Not top-level accept_tx, so stages are not reset per member.
+            match self.accept_tx_trim(tx, utxos, tip, 0, true, member_min, member_eviction, false) {
                 Ok(r) => accepted.push(r),
                 Err(e) => {
                     self.restore_undone(utxos, tip);
@@ -2221,6 +2261,18 @@ impl ActiveMempool {
                     return Err(e);
                 }
             }
+        }
+        let gone = self.evict_to_budget(None)?;
+        if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
+            // Members still in go back out. Other txs the trim dropped stay
+            // dropped, as after a 1p1c pair that does not stay.
+            self.rollback_accepted_package(&accepted, utxos, tip);
+            let members: BTreeSet<Txid> = accepted.iter().map(|r| r.txid).collect();
+            self.last_evicted = gone.into_iter().filter(|t| !members.contains(t)).collect();
+            return Err(AcceptError::Policy("mempool full"));
+        }
+        if let Some(last) = accepted.last_mut() {
+            last.evicted.extend(gone);
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {
@@ -2386,6 +2438,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
+        prep.restoring = true;
         if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
