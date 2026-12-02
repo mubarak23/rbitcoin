@@ -12,9 +12,7 @@ use bitcoin::BlockHash;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_ibd::{rehydrate_block_queue_residue, IbdConfig};
 use rbitcoin_net::tip_accept::run_on_tip_accept;
-use rbitcoin_net::{
-    run_feeler_timed, select_inbound_eviction, InboundEvictCandidate, NetAddr, NetError, P2PNode,
-};
+use rbitcoin_net::{run_feeler_timed, NetAddr, NetError, P2PNode};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::Query;
 use rbitcoin_test::llvm_cov_wall;
@@ -394,7 +392,7 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
                 seed.peers.snapshot().into_iter().any(|p| {
                     p.inbound
                         && !p.subver.is_empty()
-                        && p.bytesrecv_per_msg.get("ping").copied().unwrap_or(0) == 32
+                        && p.bytesrecv_per_msg.get("ping").copied().unwrap_or(0) == 29
                 })
             },
             || {
@@ -431,8 +429,8 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             .expect("seed inbound after handshake");
         let ping = inbound.bytesrecv_per_msg.get("ping").copied().unwrap_or(0);
         assert_eq!(
-            ping, 32,
-            "one 8-byte ping (acct +24), not a second interval ping: {ping}"
+            ping, 29,
+            "one 8-byte ping (short id + 20 cipher expansion), not a second interval ping: {ping}"
         );
         let outbound = peer
             .peers
@@ -580,8 +578,11 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
                 .into_iter()
                 .filter(|p| p.inbound && p.subver.is_empty())
                 .count();
-            if connecting >= 1 {
+            if connecting >= 1 && !saw_connecting {
                 saw_connecting = true;
+                // One second on the peer clock: the heartbeat check runs at
+                // once instead of after a wall second.
+                seed.peers.set_mock_now(seed.peers.now_secs() + 1);
             }
             if saw_connecting && connecting == 0 {
                 break;
@@ -594,6 +595,7 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             }
             tokio::task::yield_now().await;
         }
+        seed.peers.set_mock_now(0);
         drop(raw);
 
         let seed_addr = seed.local_addr;
@@ -665,6 +667,8 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             )
             .await
             .expect("write ping prior to verack");
+        // One second on the peer clock instead of a wall second.
+        seed.peers.set_mock_now(seed.peers.now_secs() + 1);
         wait_v2_eof(
             &mut pre_verack,
             "pre-verack ping must close at peertimeout=1",
@@ -678,6 +682,7 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             "a completed handshake must outlive peertimeout=1 (seed={:?})",
             seed.peers.snapshot()
         );
+        seed.peers.set_mock_now(0);
 
         for id in peer
             .peers
@@ -1270,6 +1275,20 @@ async fn p2p_compact_hb_getblocktxn_and_orphan() {
         .await;
         wait_ms_until(
             5_000,
+            || peer.hub.mempool().map(|m| m.orphan_count()).unwrap_or(0) == 1,
+            || {
+                format!(
+                    "peer must park the child (peer={:?})",
+                    peer.peers.snapshot()
+                )
+            },
+        )
+        .await;
+        // The parent request waits TXID_RELAY_DELAY_SECS (2 s) on the peer
+        // clock. Move that clock past it rather than wait wall seconds.
+        peer.peers.set_mock_now(peer.peers.now_secs() + 3);
+        wait_ms_until(
+            5_000,
             || {
                 let parked = peer.hub.mempool().map(|m| m.orphan_count()).unwrap_or(0);
                 let getdata = seed
@@ -1291,6 +1310,7 @@ async fn p2p_compact_hb_getblocktxn_and_orphan() {
             },
         )
         .await;
+        peer.peers.set_mock_now(0);
         wait_ms_until(
             3_000,
             || {
@@ -1532,61 +1552,6 @@ async fn pin_feeler_handshake_timeout_after_silence() {
     }
 }
 
-fn pin_select_node_to_evict_ranking() {
-    fn cand(
-        id: u64,
-        connected_at: u64,
-        min_ping: Option<f64>,
-        last_block: u64,
-        last_tx: u64,
-    ) -> InboundEvictCandidate {
-        InboundEvictCandidate {
-            id,
-            connected_at,
-            min_ping,
-            last_block,
-            last_tx,
-            netgroup: 1,
-            noban: false,
-        }
-    }
-    let mut covered = Vec::new();
-    for i in 0..4 {
-        covered.push(cand(i, 100 + i, Some(0.05), 1000 + i, 0));
-    }
-    for i in 4..9 {
-        covered.push(cand(i, 200 + i, Some(0.5), 0, 0));
-    }
-    for i in 9..13 {
-        covered.push(cand(i, 300 + i, Some(0.05), 0, 1000 + i));
-    }
-    for i in 13..21 {
-        covered.push(cand(i, 400 + i, Some(0.01), 0, 0));
-    }
-    assert!(
-        select_inbound_eviction(covered).is_none(),
-        "longest-connected protection covers the remaining slow peers"
-    );
-
-    // Ten slow peers: netgroup and the fourth block slot take one, the eight
-    // longest-connected stay, and the newest slow peer is the victim.
-    let mut cands = Vec::new();
-    for i in 0..4 {
-        cands.push(cand(i, 100 + i, Some(0.05), 1000 + i, 0));
-    }
-    for i in 4..14 {
-        cands.push(cand(i, 200 + i, Some(0.5), 0, 0));
-    }
-    for i in 14..18 {
-        cands.push(cand(i, 300 + i, Some(0.05), 0, 1000 + i));
-    }
-    for i in 18..26 {
-        cands.push(cand(i, 400 + i, Some(0.01), 0, 0));
-    }
-    let victim = select_inbound_eviction(cands).expect("one unprotected slow");
-    assert_eq!(victim, 13, "evict the newest slow peer, victim={victim}");
-}
-
 #[tokio::test]
 async fn p2p_feeler_completes_and_closes() {
     use rbitcoin_net::PeerConnType;
@@ -1738,7 +1703,6 @@ impl RawInbound {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p2p_inbound_full_rejects_extra() {
     let fut = async {
-        pin_select_node_to_evict_ranking();
         let seed_dir = TempDir::new().unwrap();
         let a_dir = TempDir::new().unwrap();
         let b_dir = TempDir::new().unwrap();
@@ -1824,9 +1788,10 @@ async fn p2p_inbound_full_rejects_extra() {
 
 /// `max_inbound=52` holds 26 tx-relaying inbounds. With all 26 connected
 /// and one block-relay-only inbound, a new tx-relaying inbound evicts an
-/// older tx-relaying peer. Protection keeps 25 of those 26 (netgroup, 4
-/// block, 4 tx, 8 ping, 8 longest-connected), so the newest is the victim.
-/// The block-relay-only peer and the newcomer stay.
+/// older tx-relaying peer. Core's protects keep 20 of those 26 (4 keyed
+/// netgroup, 8 ping, 4 tx, 4 block; none relays only blocks) and half of
+/// the other 6 by uptime, so the newest is the victim. The block-relay-only
+/// peer and the newcomer stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p2p_tx_relay_inbound_past_half_evicts_a_tx_peer() {
     let fut = async {
@@ -2516,7 +2481,6 @@ fn badprev_orphan_does_not_blacklist_then_reorg_reconstructs() {
     let mut mutated = honest.clone();
     mutated.txdata[0].output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x52]);
     assert_eq!(mutated.block_hash(), honest.block_hash());
-    hub.note_asked_block(honest.block_hash());
     let err = hub
         .accept_received_block(mutated)
         .expect_err("mutated merkle must reject");
@@ -2529,9 +2493,14 @@ fn badprev_orphan_does_not_blacklist_then_reorg_reconstructs() {
         !hub.is_block_invalid(&honest.block_hash()),
         "BLOCK_MUTATED must not cache the header hash as BLOCK_FAILED"
     );
+    hub.settle_rejected_ask(
+        hub.claim_block_ask(&honest.block_hash()),
+        honest.block_hash(),
+        &err,
+    );
     assert!(
         !hub.already_have_or_asked_block(&honest.block_hash()),
-        "a mutated reject forgets the ask so the honest body can be fetched"
+        "a mutated reject releases the ask so the honest body can be fetched"
     );
     assert_eq!(hub.tip_hash().unwrap(), w3.block_hash());
     assert!(matches!(
@@ -3107,14 +3076,9 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
         json!([miss_hex]),
     )
     .await;
-    let bad_msg = bad["error"]["message"].as_str().unwrap_or("");
-    assert!(
-        bad_msg.contains("broadcast reject"),
-        "electrum consensus-invalid must hit hub, got {bad}"
-    );
-    assert!(
-        !bad_msg.contains("mempool not available") && !bad_msg.contains("relay disabled"),
-        "electrum broadcast hub-attached: {bad}"
+    assert_eq!(
+        bad["error"]["message"], "bad-txns-inputs-missingorspent",
+        "electrum missing-input broadcast must hit the hub: {bad}"
     );
 
     let (st, body) = http_post(esplora_addr, "/tx", "zz").await;

@@ -1821,6 +1821,193 @@ fn getaddr_omits_unroutable_clearnet() {
     );
 }
 
+/// A `getaddr` reply carries the time the row was learned. Stamping the
+/// reply time makes a dead row look freshly seen to the receiver, which keeps
+/// it in that node's book and on the wire: addr stamping.
+#[test]
+fn getaddr_reply_keeps_the_learned_time() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
+    let learned_at = 1_699_000_000;
+    hub.learn_addrv2(
+        source,
+        &[AddrV2Message {
+            time: learned_at,
+            services: ServiceFlags::NETWORK,
+            addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+            port: 8333,
+        }],
+        1_700_000_000,
+    );
+    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].0,
+        learned_at - 2 * 60 * 60,
+        "reply must not restamp the row, and gossip is discounted"
+    );
+}
+
+/// A row with no learned time (seed, `peers` file, `addnode`) is reported as
+/// Core backdates an untrusted time: five days old, never `now`.
+#[test]
+fn getaddr_reply_backdates_a_row_with_no_time() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    let mut am = rbitcoin_net::seeds::AddrMan::new();
+    am.add(SocketAddr::from(([9, 9, 9, 9], 8333)));
+    hub.set_addrman(Arc::new(Mutex::new(am)));
+    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 1_700_000_000 - 5 * 24 * 60 * 60);
+}
+
+/// A gossiped time outside Core's trust window (before 1973, or more than ten
+/// minutes ahead) is dropped: the row keeps no time instead of a fresh one.
+#[test]
+fn getaddr_reply_drops_an_insane_gossiped_time() {
+    let now = 1_700_000_000u64;
+    for time in [0u32, now as u32 + 3_600] {
+        let hub = PeerHub::new();
+        hub.set_mock_now(now);
+        hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+        hub.learn_addrv2(
+            rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
+            &[AddrV2Message {
+                time,
+                services: ServiceFlags::NETWORK,
+                addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+                port: 8333,
+            }],
+            now,
+        );
+        let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            got[0].0,
+            now as u32 - 5 * 24 * 60 * 60 - 2 * 60 * 60,
+            "gossiped time {time} is outside Core's window"
+        );
+    }
+}
+
+/// Re-gossip of a held row cannot move its time forward: otherwise a spammer
+/// keeps a dead row fresh by repeating it.
+#[test]
+fn getaddr_reply_does_not_refresh_a_held_row() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
+    let row = |time: u32| AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+        port: 8333,
+    };
+    hub.learn_addrv2(source, &[row(1_699_996_400)], 1_700_000_000);
+    hub.learn_addrv2(source, &[row(1_700_000_000)], 1_700_000_000);
+    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 1_699_996_400 - 2 * 60 * 60);
+}
+
+/// Core `ProcessAddrs` charges a source's gossip two hours, so the row we
+/// report is not fresher than Core's book would hold.
+#[test]
+fn getaddr_reply_discounts_gossip_by_two_hours() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    hub.learn_addrv2(
+        rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
+        &[AddrV2Message {
+            time: 1_699_996_400,
+            services: ServiceFlags::NETWORK,
+            addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+            port: 8333,
+        }],
+        1_700_000_000,
+    );
+    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 1_699_996_400 - 2 * 60 * 60);
+}
+
+/// A held row moves to newer gossip after Core's interval, so a peer that
+/// keeps vouching for a live row does not let it age out.
+#[test]
+fn getaddr_reply_refreshes_a_held_row_after_the_interval() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
+    let row = |time: u32| AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+        port: 8333,
+    };
+    hub.learn_addrv2(source, &[row(1_699_996_400)], 1_700_000_000);
+    // Now, one hour later: after the two-hour penalty the claim is older, so
+    // the held row keeps its time.
+    hub.learn_addrv2(source, &[row(1_700_000_000)], 1_700_000_000);
+    let first = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(first[0].0, 1_699_996_400 - 2 * 60 * 60);
+    // Six hours later the claim is four hours newer and past the interval.
+    hub.set_mock_now(1_700_021_600);
+    hub.learn_addrv2(source, &[row(1_700_021_600)], 1_700_021_600);
+    let later = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18445)));
+    assert_eq!(later[0].0, 1_700_021_600 - 2 * 60 * 60);
+}
+
+/// The refresh interval uses the peer's claim, not the two-hour discounted
+/// time: a 23-hour-old third-party claim is still inside Core's one-hour
+/// band, even though the stored time is 27 hours old.
+#[test]
+fn getaddr_reply_selects_the_interval_before_the_gossip_penalty() {
+    let now = 1_700_000_000u64;
+    let hub = PeerHub::new();
+    hub.set_mock_now(now);
+    hub.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    let source = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333)));
+    let row = |time: u32| AddrV2Message {
+        time,
+        services: ServiceFlags::NETWORK,
+        addr: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([9, 9, 9, 9], 8333))).to_addrv2(),
+        port: 8333,
+    };
+    // Claim now-25h: stored now-27h after the penalty.
+    hub.learn_addrv2(source, &[row((now - 25 * 3_600) as u32)], now);
+    // Claim now-23h: online, discounted to now-25h, one hour past stored+1h.
+    hub.learn_addrv2(source, &[row((now - 23 * 3_600) as u32)], now);
+    let got = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, (now - 25 * 3_600) as u32);
+}
+
+/// A row no peer taught a time is backdated once, on its first serve, and
+/// ages from there instead of looking five days old on every reply.
+#[test]
+fn a_row_with_no_time_ages_from_its_first_reply() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    let mut am = rbitcoin_net::seeds::AddrMan::new();
+    am.add(SocketAddr::from(([9, 9, 9, 9], 8333)));
+    hub.set_addrman(Arc::new(Mutex::new(am)));
+    let first = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18444)));
+    assert_eq!(first[0].0, 1_700_000_000 - 5 * 24 * 60 * 60);
+    hub.set_mock_now(1_700_000_000 + 10 * 24 * 60 * 60);
+    let later = hub.addr_response_for_bind(SocketAddr::from(([127, 0, 0, 1], 18445)));
+    assert_eq!(
+        later[0].0,
+        1_700_000_000 - 5 * 24 * 60 * 60,
+        "the backdate is fixed once, not recomputed"
+    );
+}
+
 include!("overlay_addrman_journey.rs");
 
 #[test]
@@ -1942,23 +2129,56 @@ fn try_evict_inbound_disconnects_one_peer() {
     );
 }
 
+/// The netgroup protect orders peers by this hub's secret key, not by the
+/// raw group: 24 inbound peers, each alone in a /16 that rises with its id.
+/// By raw group the newest peer is always among the four protected; keyed,
+/// it is left to evict in most hubs.
 #[test]
-fn slot_eviction_skips_cooldown_only_for_loopback_on_the_onion_bind() {
-    for (bind, onion_bind, source, paused) in [
-        ("127.0.0.1:8334", "127.0.0.1:8334", "127.0.0.1", false),
-        ("127.0.0.1:8333", "127.0.0.1:8334", "127.0.0.1", true),
-        ("10.0.3.2:8334", "10.0.3.2:8334", "10.0.3.1", true),
-    ] {
+fn eviction_orders_netgroups_by_the_hub_key() {
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+    let mut newest_evicted = 0;
+    for _ in 0..32 {
         let hub = PeerHub::new();
-        let bind = bind.parse().unwrap();
-        let source: IpAddr = source.parse().unwrap();
+        let mut newest = None;
+        for i in 0..24u8 {
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(i + 1, 1, 0, 1)), 8333);
+            newest = Some(
+                hub.register_connecting(addr, bind, true, PeerConnType::Inbound)
+                    .id,
+            );
+        }
+        assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
+        let newest = newest.unwrap();
+        if !hub.snapshot().iter().any(|p| p.id == newest) {
+            newest_evicted += 1;
+        }
+    }
+    assert!(
+        newest_evicted > 0,
+        "the newest peer's raw /16 is the highest, and a keyed order leaves it unprotected"
+    );
+}
+
+#[test]
+fn onion_bind_eviction_skips_the_forwarder_group() {
+    for (local, evicted_source, next_source, marked) in [
+        ([127, 0, 0, 1], [127, 0, 0, 1], [127, 0, 0, 1], false),
+        ([127, 0, 0, 1], [127, 0, 0, 1], [127, 0, 0, 1], true),
+        ([10, 0, 3, 2], [10, 0, 3, 1], [10, 0, 3, 1], false),
+        ([10, 0, 3, 2], [10, 0, 3, 1], [10, 0, 3, 1], true),
+        ([10, 0, 3, 2], [10, 0, 4, 9], [10, 0, 3, 1], false),
+    ] {
+        let ordinary = SocketAddr::from((local, 8333));
+        let onion = SocketAddr::from((local, 8334));
+        let bind = if marked { onion } else { ordinary };
+        let hub = PeerHub::new();
         hub.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
-            onion_bind: Some(onion_bind.parse().unwrap()),
+            onion_bind: Some(onion),
             ..Default::default()
         });
         for port in 40000..40030 {
             hub.register_connecting(
-                SocketAddr::new(source, port),
+                SocketAddr::from((evicted_source, port)),
                 bind,
                 true,
                 PeerConnType::Inbound,
@@ -1966,10 +2186,54 @@ fn slot_eviction_skips_cooldown_only_for_loopback_on_the_onion_bind() {
         }
         assert!(hub.try_evict_inbound(), "an inbound session is evicted");
         assert_eq!(hub.snapshot().len(), 29);
+        let next = SocketAddr::from((next_source, 40030));
         assert_eq!(
-            hub.inbound_discouraged(SocketAddr::new(source, 40030)),
-            paused,
-            "unexpected admission decision for {source} on {bind}"
+            hub.inbound_discouraged(next, ordinary),
+            !marked,
+            "unexpected refusal state for eviction on {bind}"
+        );
+        assert!(
+            !hub.inbound_discouraged(next, onion),
+            "the marked listener skips the group cooldown for {next}"
+        );
+    }
+}
+
+#[test]
+fn onion_bind_disconnects_are_session_local() {
+    use rbitcoin_net::error::NetError::Protocol;
+    use rbitcoin_net::peer::{punish_disconnect, rate_limit_disconnect, BAN_SCORE_THRESHOLD};
+
+    let hub = PeerHub::new();
+    let ordinary = "10.0.3.2:8333".parse().unwrap();
+    let onion = "10.0.3.2:8334".parse().unwrap();
+    let source = |port| SocketAddr::from(([10, 0, 3, 1], port));
+    hub.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
+        onion_bind: Some(onion),
+        ..Default::default()
+    });
+    let register =
+        |port, bind| hub.register_connecting(source(port), bind, true, PeerConnType::Inbound);
+    let mut score = 0;
+    punish_disconnect(&mut score, Some(&register(40000, onion)));
+    assert!(score >= BAN_SCORE_THRESHOLD);
+    assert!(hub.snapshot().is_empty());
+    assert!(!hub.inbound_discouraged(source(40001), ordinary));
+
+    for (port, bind) in [(40001, onion), (40002, ordinary), (40003, onion)] {
+        assert!(matches!(
+            rate_limit_disconnect(Some(&register(port, bind))),
+            Protocol("peer rate limit")
+        ));
+    }
+    assert!(matches!(
+        rate_limit_disconnect(Some(&register(40004, ordinary))),
+        Protocol("peer misbehavior threshold")
+    ));
+    for bind in [ordinary, onion] {
+        assert!(
+            hub.inbound_discouraged(source(40005), bind),
+            "an ordinary session's IP refusal still applies at admission on {bind}"
         );
     }
 }
@@ -1993,10 +2257,10 @@ fn slot_eviction_pauses_a_cjdns_slash32_not_its_group() {
     }
     assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
     let paused = (1..=30u16)
-        .filter(|net| hub.inbound_discouraged(cjdns(*net, 2)))
+        .filter(|net| hub.inbound_discouraged(cjdns(*net, 2), bind))
         .count();
     assert_eq!(paused, 1, "only the evicted peer's /32 waits");
-    assert!(!hub.inbound_discouraged(cjdns(0xffff, 1)));
+    assert!(!hub.inbound_discouraged(cjdns(0xffff, 1), bind));
 }
 
 #[test]
@@ -2490,4 +2754,88 @@ fn pong_reads_eight_byte_nonce_and_rejects_short() {
     wrong[0] ^= 0xff;
     let mismatch = p.on_pong(&wrong, 10_201).expect("mismatched pong");
     assert!(mismatch.contains("Nonce mismatch"), "{mismatch}");
+}
+
+/// `--i2p-accept-incoming`, and `--listen-onion` without its own bind,
+/// forward overlay peers from loopback onto the ordinary listen. They share
+/// the forwarder's address, so as on the marked onion bind they skip the
+/// per-address handshake budget and the slot-eviction group cooldown there.
+/// Without forwarding, loopback is an ordinary source and keeps both.
+#[test]
+fn forwarded_loopback_skips_the_address_budget_and_group_cooldown() {
+    use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    let ordinary: SocketAddr = "0.0.0.0:8333".parse().unwrap();
+    let lo = std::net::IpAddr::from([127, 0, 0, 1]);
+    for forward in [true, false] {
+        let hub = PeerHub::new();
+        hub.set_overlay_loopback_forward(forward);
+        let held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
+            .map(|_| hub.try_reserve_incomplete(lo, ordinary).unwrap())
+            .collect();
+        assert_eq!(
+            hub.try_reserve_incomplete(lo, ordinary).is_some(),
+            forward,
+            "a further unfinished loopback handshake, forward={forward}"
+        );
+        drop(held);
+
+        for port in 40000..40030 {
+            hub.register_connecting(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                ordinary,
+                true,
+                PeerConnType::Inbound,
+            );
+        }
+        assert!(hub.try_evict_inbound(), "an inbound session is evicted");
+        assert_eq!(
+            hub.inbound_discouraged(SocketAddr::from(([127, 0, 0, 1], 40030)), ordinary),
+            !forward,
+            "loopback group cooldown, forward={forward}"
+        );
+    }
+}
+
+/// Forwarding is also an operator's hidden service with no marked bind: the
+/// node only knows its onion from `--external-ip`. The exemption stays off
+/// a clearnet source and off a `v1` wallet bind, which forwarders never
+/// reach.
+#[test]
+fn forwarded_loopback_exemption_follows_the_forwarder_only() {
+    use rbitcoin_net::net_permissions::{parse_whitebind, NetPermTable};
+    use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    let ordinary: SocketAddr = "0.0.0.0:8333".parse().unwrap();
+    let wallet: SocketAddr = "127.0.0.1:8335".parse().unwrap();
+    let lo = std::net::IpAddr::from([127, 0, 0, 1]);
+    let clear = std::net::IpAddr::from([10, 0, 3, 1]);
+    let hub = PeerHub::new();
+    let mut t = NetPermTable::default();
+    t.whitebind
+        .push(parse_whitebind("v1,noban@127.0.0.1:8335").unwrap());
+    hub.set_net_perms(t);
+    hub.set_external_endpoints(vec![
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion"
+            .parse()
+            .unwrap(),
+    ]);
+    let capped = |ip, bind| {
+        let held: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
+            .map(|_| hub.try_reserve_incomplete(ip, bind).unwrap())
+            .collect();
+        let over = hub.try_reserve_incomplete(ip, bind).is_none();
+        drop(held);
+        over
+    };
+    assert!(
+        !capped(lo, ordinary),
+        "an external onion forwards from loopback"
+    );
+    assert!(capped(lo, wallet), "the v1 wallet bind keeps its cap");
+    assert!(capped(clear, ordinary), "a clearnet source keeps its cap");
+    hub.set_overlay_loopback_forward(true);
+    assert!(capped(lo, wallet), "forwarding does not reach the v1 bind");
+    assert!(
+        capped(clear, ordinary),
+        "forwarding does not exempt clearnet"
+    );
 }

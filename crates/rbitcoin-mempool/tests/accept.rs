@@ -137,6 +137,68 @@ fn reject_immature_coinbase() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Finality needs only the tip, so a non-final tx is refused before its
+/// inputs resolve: one with an unknown parent is not an orphan (Core
+/// `PreChecks`).
+#[test]
+fn non_final_tx_is_refused_before_its_parent_is_looked_up() {
+    let dir = tmp_dir();
+    let unknown = OutPoint {
+        txid: Txid::from_byte_array([0x33; 32]),
+        vout: 0,
+    };
+    let mut tx = spend_tx(unknown, 49_000);
+    tx.lock_time = LockTime::from_height(1_000).unwrap();
+    let utxos = MapUtxoProvider {
+        map: HashMap::new(),
+    };
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let tip = ChainTipCtx {
+        height: 20,
+        mtp: 1_000_000,
+    };
+    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
+    assert!(matches!(err, AcceptError::NotFinal), "got {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core asks BIP68 before coinbase maturity, so a spend that fails both is
+/// `non-BIP68-final`.
+#[test]
+fn bip68_comes_before_coinbase_maturity() {
+    let dir = tmp_dir();
+    let op = OutPoint {
+        txid: Txid::from_byte_array([0x44; 32]),
+        vout: 0,
+    };
+    let mut map = HashMap::new();
+    map.insert(
+        op,
+        Coin {
+            txout: TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            },
+            create_height: 10,
+            create_mtp: 1_000_000,
+            is_coinbase: true,
+            create_fk: None,
+        },
+    );
+    let utxos = MapUtxoProvider { map };
+    let mut tx = spend_tx(op, 49_000);
+    // A 50-block relative lock and a coinbase 11 blocks deep: both unmet.
+    tx.input[0].sequence = Sequence::from_consensus(50);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let tip = ChainTipCtx {
+        height: 20,
+        mtp: 1_000_000,
+    };
+    let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
+    assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bip68_time_lock_uses_coin_create_mtp() {
     let dir = tmp_dir();
@@ -475,6 +537,8 @@ fn prepare_admit_negative_output_is_check_transaction_not_panic() {
                 report_orphans: false,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .expect_err("overflowing output sum");
@@ -501,10 +565,79 @@ fn prepare_admit_rejects_negative_fee() {
                 report_orphans: false,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .expect_err("outputs exceed inputs");
     assert!(matches!(err, AcceptError::Policy("negative fee")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A vout past a tested member's outputs is a missing input, not an orphan
+/// waiting on a parent the walk already holds.
+#[test]
+fn prepare_admit_refuses_a_vout_past_a_tested_member() {
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(100_000);
+    let parent = spend_tx(op, 99_000);
+    let mut tested = TestedMembers::default();
+    tested.push(Arc::new(parent.clone()));
+    let past = OutPoint::new(parent.compute_txid(), 1);
+    let child = spend_tx(past, 98_000);
+    let mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let err = mp
+        .prepare_admit(
+            &child,
+            &utxos,
+            TIP_OK,
+            PrepareOpts {
+                fee_delta: 0,
+                report_orphans: true,
+                min_relay: None,
+                waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: Some(Arc::new(tested)),
+            },
+        )
+        .expect_err("no such output");
+    assert!(err == AcceptError::MissingPrevout(past), "got {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A package dry-run member may not replace. A conflict that enters the
+/// pool while the member's scripts run is refused after scripts too, not
+/// reported as a replacement.
+#[test]
+fn package_dry_run_member_refuses_a_conflict_that_arrives_during_scripts() {
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(100_000);
+    let low = spend_tx(op, 99_000);
+    let high = spend_tx(op, 50_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let prep = mp
+        .prepare_admit(
+            &high,
+            &utxos,
+            TIP_OK,
+            PrepareOpts {
+                fee_delta: 0,
+                report_orphans: true,
+                min_relay: None,
+                waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: Some(Arc::new(TestedMembers::default())),
+            },
+        )
+        .expect("no conflict yet");
+    mp.accept_tx(&low, &utxos, TIP_OK).unwrap();
+    let err = mp
+        .evaluate_after_script(&high, prep)
+        .expect_err("a dry-run member may not replace");
+    assert!(
+        err == AcceptError::Policy("bip125-replacement-disallowed"),
+        "got {err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -857,7 +990,7 @@ fn truc_sibling_eviction_survives_a_floor_rise_before_commit() {
     mp.accept_tx(&first, &utxos, TIP_OK).unwrap();
     // 10,000 sat on ~60 vB: well above min relay, below the raised floor.
     let paying = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(190_000)]);
-    let mut prep = mp
+    let prep = mp
         .prepare_admit(
             &paying,
             &utxos,
@@ -867,10 +1000,11 @@ fn truc_sibling_eviction_survives_a_floor_rise_before_commit() {
                 report_orphans: false,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::On,
+                tested: None,
             },
         )
         .unwrap();
-    prep.sibling_eviction = SiblingEviction::On;
     mp.note_evicted_feerate(1_000_000);
     let r = mp
         .commit_after_script(std::sync::Arc::new(paying.clone()), prep)
@@ -898,6 +1032,8 @@ fn truc_child_limit_holds_across_staged_admits() {
         report_orphans: false,
         min_relay: None,
         waive: false,
+        sibling_eviction: SiblingEviction::Off,
+        tested: None,
     };
     let prep_a = mp.prepare_admit(&a, &utxos, TIP_OK, opts()).unwrap();
     let prep_b = mp.prepare_admit(&b, &utxos, TIP_OK, opts()).unwrap();
@@ -1150,6 +1286,8 @@ fn evaluate_after_script_rbf_leaves_conflict() {
                 report_orphans: true,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .unwrap();
@@ -1161,10 +1299,11 @@ fn evaluate_after_script_rbf_leaves_conflict() {
 }
 
 /// testmempoolaccept preview enforces cluster count and raw-weight vsize
-/// limits itself (only the accept path re-checks after insert): exactly at
-/// each limit previews Ok, one past is ClusterTooLarge with exact totals.
+/// limits at prepare, before scripts (only the accept path re-checks after
+/// insert): exactly at each limit previews Ok, one past is ClusterTooLarge
+/// with exact totals.
 #[test]
-fn evaluate_after_script_enforces_cluster_limits() {
+fn prepare_and_preview_enforce_cluster_limits() {
     let (op, _, utxos) = chain_utxo(100_000);
     let parent = spend_tx(op, 99_000);
     let pw = parent.weight().to_wu();
@@ -1189,20 +1328,25 @@ fn evaluate_after_script_enforces_cluster_limits() {
         let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
         mp.set_cluster_limits(Some(count), Some(1)); // 1 kvB = 4_000 WU
         mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
-        let prep = mp
-            .prepare_admit(
-                child,
-                &utxos,
-                TIP_OK,
-                PrepareOpts {
-                    fee_delta: 0,
-                    report_orphans: true,
-                    min_relay: None,
-                    waive: false,
-                },
-            )
-            .unwrap();
-        mp.evaluate_after_script(child, prep).map(|r| r.txid)
+        // Prepare alone refuses an over-limit child; one it admits also
+        // passes the same plan after scripts.
+        let prep = mp.prepare_admit(
+            child,
+            &utxos,
+            TIP_OK,
+            PrepareOpts {
+                fee_delta: 0,
+                report_orphans: true,
+                min_relay: None,
+                waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
+            },
+        )?;
+        let r = mp
+            .evaluate_after_script(child, prep)
+            .expect("prepare ran the same plan");
+        Ok::<_, AcceptError>(r.txid)
     };
     let at = pad_child(4_000);
     assert_eq!(preview(2, &at).unwrap(), at.compute_txid());
@@ -1239,6 +1383,8 @@ fn commit_after_script_does_not_take_utxo_provider() {
                 report_orphans: true,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .unwrap();
@@ -1264,6 +1410,8 @@ fn prepare_admit_stashes_txid() {
                 report_orphans: true,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .unwrap();
@@ -1291,6 +1439,8 @@ fn commit_after_script_parent_body_missing_is_durable() {
                 report_orphans: true,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .unwrap();
@@ -1458,7 +1608,7 @@ fn accept_error_display_and_reject_paths() {
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+            script_sig: ScriptBuf::from_bytes(vec![0x51; 2]),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
@@ -1471,6 +1621,14 @@ fn accept_error_display_and_reject_paths() {
         mp.accept_tx(&cb, &utxos, TIP_OK),
         Err(AcceptError::Coinbase)
     ));
+    // Core `CheckTransaction` asks a coinbase's scriptSig length first.
+    let mut short_cb = cb.clone();
+    short_cb.input[0].script_sig = ScriptBuf::new();
+    let err = mp.accept_tx(&short_cb, &utxos, TIP_OK).unwrap_err();
+    assert!(
+        matches!(&err, AcceptError::CheckTransaction(r) if r == "bad-cb-length"),
+        "{err}"
+    );
 
     assert!(matches!(
         mp.accept_package(&[], &utxos, TIP_OK),
@@ -1605,6 +1763,37 @@ fn remove_txid_notes_extra_compact() {
         mp.extra_compact_txs().any(|t| t.compute_txid() == txid),
         "confirm/evict strip must keep the body for compact fill"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A durable removal whose death mark fails reports the failure. The graph
+/// entry is already gone and the death stays queued for the next persist.
+#[cfg(debug_assertions)]
+#[test]
+fn remove_txid_reports_a_failed_death_publication() {
+    let dir = tmp_dir();
+    let (op, txout, utxos) = chain_utxo(100_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let tx = spend_tx(op, txout.value.to_sat() - 1_000);
+    let txid = tx.compute_txid();
+    mp.accept_tx(&tx, &utxos, TIP_OK).unwrap();
+    mp.flush().unwrap();
+    rbitcoin_mempool::store::fail_next_mempool_guard_before_write(&dir);
+    assert!(
+        mp.remove_txid(&txid, BLOCK).is_err(),
+        "the death mark failed but the removal returned Ok"
+    );
+    let mark = dir.join("guard/flush");
+    assert!(mark.is_file(), "the failed death left no armed mark");
+    // A death-only retry: a full flush would publish the slot DEAD from RAM
+    // whether or not the death stayed queued.
+    mp.store.sync_deaths().unwrap();
+    // Open would replay the armed mark's DEAD image without any retry.
+    assert!(!mark.exists(), "the retry did not settle the armed mark");
+    // The process dies here: nothing flushes on the way out.
+    std::mem::forget(mp);
+    let mp = ActiveMempool::open_or_create(&dir).unwrap();
+    assert_eq!(mp.live_count(), 0, "the retried death must reach disk");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2553,6 +2742,8 @@ fn duplicate_commit_after_prepare_is_duplicate() {
                 report_orphans: false,
                 min_relay: None,
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .unwrap();
@@ -2881,6 +3072,8 @@ fn waive_opts() -> PrepareOpts {
         report_orphans: true,
         min_relay: None,
         waive: true,
+        sibling_eviction: SiblingEviction::Off,
+        tested: None,
     }
 }
 
@@ -3322,6 +3515,8 @@ fn review_trust_failed_restore_drops_mark() {
                 report_orphans: false,
                 min_relay: Some(0),
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .expect("replacement prepares");
@@ -3661,6 +3856,120 @@ fn review_trust_applied_tx_logs_after_commit() {
         "a waived script that does not commit must not log: {lost}"
     );
     rbitcoin_log::capture_logs(false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core `MAX_REPLACEMENT_CANDIDATES`: a replacement whose direct conflicts
+/// sit in more than 100 distinct clusters is refused before the conflict
+/// set is walked. 100 clusters is still allowed.
+#[test]
+fn replacement_of_more_than_100_clusters_is_refused() {
+    let coins: Vec<OutPoint> = (0..101u32)
+        .map(|i| {
+            let mut id = [0xcd; 32];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            OutPoint {
+                txid: Txid::from_byte_array(id),
+                vout: 0,
+            }
+        })
+        .collect();
+    let txout = TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+    };
+    let utxos = MapUtxoProvider {
+        map: coins.iter().map(|op| (*op, coin(txout.clone()))).collect(),
+    };
+    let mut replacement = spend_tx(coins[0], 101 * 100_000 - 500_000);
+    replacement.input = coins
+        .iter()
+        .map(|op| TxIn {
+            previous_output: *op,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        })
+        .collect();
+    for victims in [100usize, 101] {
+        let dir = tmp_dir();
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        for op in &coins[..victims] {
+            mp.accept_tx(&spend_tx(*op, 99_000), &utxos, TIP_OK)
+                .expect("one cluster per coin");
+        }
+        let r = mp.accept_tx(&replacement, &utxos, TIP_OK);
+        if victims == 100 {
+            assert_eq!(r.expect("100 clusters").replaced.len(), 100);
+        } else {
+            assert!(
+                matches!(
+                    r,
+                    Err(AcceptError::Policy("too many potential replacements"))
+                ),
+                "{r:?}"
+            );
+            assert_eq!(mp.graph.len(), 101);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The cap counts clusters, not conflicts: 102 direct conflicts that sit in
+/// two clusters (a root and its 50 children each, every one spending its own
+/// chain coin) are replaced. A per-conflict count would refuse this.
+#[test]
+fn replacement_of_many_conflicts_in_few_clusters_is_allowed() {
+    let coin_at = |i: u32| {
+        let mut id = [0xce; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        OutPoint {
+            txid: Txid::from_byte_array(id),
+            vout: 0,
+        }
+    };
+    let coins: Vec<OutPoint> = (0..102u32).map(coin_at).collect();
+    let txout = TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+    };
+    let utxos = MapUtxoProvider {
+        map: coins.iter().map(|op| (*op, coin(txout.clone()))).collect(),
+    };
+    let input = |op: OutPoint| TxIn {
+        previous_output: op,
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+        witness: Witness::new(),
+    };
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    for cluster in coins.chunks(51) {
+        let mut root = spend_tx(cluster[0], 1_000);
+        root.output = vec![
+            TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            };
+            50
+        ];
+        mp.accept_tx(&root, &utxos, TIP_OK).expect("root");
+        for (k, op) in cluster[1..].iter().enumerate() {
+            let mut child = spend_tx(*op, 100_000);
+            child.input.push(input(OutPoint {
+                txid: root.compute_txid(),
+                vout: k as u32,
+            }));
+            mp.accept_tx(&child, &utxos, TIP_OK).expect("child");
+        }
+    }
+    assert_eq!(mp.graph.len(), 102);
+    let mut replacement = spend_tx(coins[0], 102 * 100_000 - 1_000_000);
+    replacement.input = coins.iter().copied().map(input).collect();
+    let r = mp
+        .accept_tx(&replacement, &utxos, TIP_OK)
+        .expect("two clusters");
+    assert_eq!(r.replaced.len(), 102);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

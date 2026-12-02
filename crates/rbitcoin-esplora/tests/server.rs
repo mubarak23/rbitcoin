@@ -60,6 +60,7 @@ async fn stalled_response_write_is_cancelled() {
         app,
         Duration::from_secs(30),
         Duration::from_millis(50),
+        1 << 20,
     ));
     let joined = tokio::time::timeout(Duration::from_secs(2), task).await;
     assert!(
@@ -70,7 +71,9 @@ async fn stalled_response_write_is_cancelled() {
 
 /// A stall followed by a client that starts reading is not cut off by the
 /// first stall's deadline. The write deadline resets when a write progresses.
-#[tokio::test]
+/// The pipe is in memory and every wait is a tokio timer, so the clock is
+/// paused and advances to each one.
+#[tokio::test(start_paused = true)]
 async fn response_write_deadline_resets_after_progress() {
     const BODY: usize = 64 * 1024;
     let (server, mut client) = tokio::io::duplex(128);
@@ -84,6 +87,7 @@ async fn response_write_deadline_resets_after_progress() {
         app,
         Duration::from_secs(30),
         Duration::from_millis(500),
+        16 * 1024,
     ));
     let reader = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -118,16 +122,182 @@ async fn response_write_deadline_resets_after_progress() {
     );
 }
 
-/// The real listener cancels a stalled response write. A client asks for a
-/// body larger than the socket buffers and never reads; after the request
-/// timeout the connection is closed with only part of the body sent. Without
-/// the deadline the client drains the whole response once it starts reading.
+/// Read one HTTP/1.1 response and return its body length, asserting it is
+/// `body` bytes.
+async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, body: usize) -> usize {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("response headers")
+            .unwrap();
+        assert!(n > 0, "connection closed before the response headers");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let len: usize = header_value(&head, "content-length")
+        .expect("content-length")
+        .parse()
+        .expect("content-length number");
+    assert_eq!(len, body, "unexpected content-length");
+    while buf.len() < head_end + len {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("response body")
+            .unwrap();
+        assert!(n > 0, "connection closed before the whole body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(buf.len(), head_end + len, "extra bytes after the body");
+    len
+}
+
+/// A reader that accepts a little before each deadline keeps the no-progress
+/// timer moving but drains far below the minimum rate. The response is
+/// cancelled anyway.
+#[tokio::test]
+async fn trickled_response_write_hits_the_minimum_drain_rate() {
+    const BODY: usize = 16 * 1024;
+    let (server, mut client) = tokio::io::duplex(128);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
+    let server_task = tokio::spawn(serve_http_connection(
+        server,
+        app,
+        Duration::from_secs(30),
+        Duration::from_millis(200),
+        64 * 1024,
+    ));
+    let reader = tokio::spawn(async move {
+        let mut total = 0usize;
+        let mut buf = [0u8; 64];
+        loop {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        total
+    });
+    let total = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("reader")
+        .expect("read task");
+    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    assert!(
+        joined.is_ok(),
+        "a response draining below the minimum rate held the connection"
+    );
+    assert!(
+        total < BODY,
+        "the trickled response was not cut: {total} bytes"
+    );
+}
+
+/// The same trickle is served when it meets the configured minimum rate.
+#[tokio::test]
+async fn trickled_response_write_survives_a_lower_minimum_rate() {
+    const BODY: usize = 16 * 1024;
+    let (server, mut client) = tokio::io::duplex(128);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
+    let server_task = tokio::spawn(serve_http_connection(
+        server,
+        app,
+        Duration::from_secs(30),
+        Duration::from_millis(200),
+        4 * 1024,
+    ));
+    let reader = tokio::spawn(async move {
+        let mut total = 0usize;
+        let mut buf = [0u8; 64];
+        loop {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total += n;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        total
+    });
+    let total = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("reader")
+        .expect("read task");
+    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    assert!(
+        joined.is_ok(),
+        "a response that met the minimum rate was cut"
+    );
+    assert!(total > BODY, "the response was cut: {total} bytes");
+}
+
+/// A keep-alive connection starts a new budget at each response. Three
+/// responses that each stall less than the grace are served; a budget that
+/// carried the stalls over would close the second one. The pipe is in memory
+/// and every wait is a tokio timer, so the clock is paused: each response
+/// stalls exactly the client's 300 ms, and the 64-byte writes after it add
+/// no time a slow runner could push past the grace.
+#[tokio::test(start_paused = true)]
+async fn response_budget_restarts_on_each_keep_alive_response() {
+    const BODY: usize = 128 * 1024;
+    let (server, mut client) = tokio::io::duplex(64);
+    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
+    let server_task = tokio::spawn(serve_http_connection(
+        server,
+        app,
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        1 << 30,
+    ));
+    for _ in 0..3 {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(read_http_response(&mut client, BODY).await, BODY);
+    }
+    client.shutdown().await.unwrap();
+    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    assert!(
+        joined.is_ok(),
+        "a keep-alive connection was cut by an earlier response's stall"
+    );
+}
+
+/// One unix-listener block of 50 txs with 4 KB scripts, and a connected
+/// client that has already asked for the block's tx list. The response is
+/// larger than the socket buffers, so a reader decides how fast it drains.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stalled_response_write_closes_the_esplora_listener() {
+async fn block_txs_listener(
+    label: &str,
+    idle: Duration,
+    min_drain_rate: u64,
+) -> (
+    EsploraHandle,
+    tokio::net::UnixStream,
+    rbitcoin_query::testutil::TempDir,
+    std::path::PathBuf,
+) {
     const TXS: u32 = 50;
     const SCRIPT: usize = 4_000;
-    let (dir, q) = temp_query("esplora-write-stall");
+    let (dir, q) = temp_query(label);
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let mut txs = vec![cb0];
     for i in 0..TXS {
@@ -138,12 +308,13 @@ async fn stalled_response_write_closes_the_esplora_listener() {
     }
     q.connect_block(Height(0), &h0, &txs).unwrap();
 
-    let short = std::path::PathBuf::from(format!("/tmp/rbtc-es-write-{}", std::process::id()));
+    let short = std::path::PathBuf::from(format!("/tmp/rbtc-es-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&short);
     std::fs::create_dir_all(&short).unwrap();
     let sock = short.join("s.sock");
     let mut cfg = EsploraConfig::with_listen(EsploraListen::Unix(sock), Network::Regtest);
-    cfg.limits.idle_timeout = Duration::from_secs(1);
+    cfg.limits.idle_timeout = idle;
+    cfg.min_drain_rate = min_drain_rate;
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
     let path = handle.socket_path.clone().expect("unix socket");
     let mut stream = tokio::net::UnixStream::connect(&path)
@@ -154,6 +325,25 @@ async fn stalled_response_write_closes_the_esplora_listener() {
         block_hash_hex(&h0.hash)
     );
     stream.write_all(req.as_bytes()).await.unwrap();
+    (handle, stream, dir, short)
+}
+
+/// Split a complete response into its head and body.
+fn response_head_and_body(buf: &[u8]) -> (String, &[u8]) {
+    let text = std::str::from_utf8(buf).expect("utf8 response");
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+    (head.to_string(), body.as_bytes())
+}
+
+/// The real listener cancels a stalled response write. A client asks for a
+/// body larger than the socket buffers and never reads; after the request
+/// timeout the connection is closed with only part of the body sent. Without
+/// the deadline the client drains the whole response once it starts reading.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_response_write_closes_the_esplora_listener() {
+    let (handle, mut stream, dir, short) =
+        block_txs_listener("write-stall", Duration::from_secs(1), 1 << 20).await;
 
     tokio::time::sleep(Duration::from_millis(2000)).await;
     let mut buf = Vec::new();
@@ -169,16 +359,61 @@ async fn stalled_response_write_closes_the_esplora_listener() {
     .await;
     handle.shutdown().await;
 
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let (head, body) = response_head_and_body(&buf);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let len: usize = header_value(head, "content-length")
+    let len: usize = header_value(&head, "content-length")
         .expect("content-length")
         .parse()
         .expect("content-length number");
     assert!(
         body.len() < len,
         "stalled response sent {body_len} of {len} bytes",
+        body_len = body.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&short);
+}
+
+/// The configured minimum drain rate reaches the real listener: a client that
+/// accepts a little before each read hangs up is cut even though every write
+/// makes progress. Without the budget the client drains the whole response.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trickled_response_write_closes_the_esplora_listener() {
+    let (handle, mut stream, dir, short) =
+        block_txs_listener("write-trickle", Duration::from_secs(1), 4 << 20).await;
+
+    // 64 KiB per 100 ms is 640 KiB/s, below the 4 MiB/s floor.
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut closed = false;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    handle.shutdown().await;
+    assert!(
+        closed,
+        "the listener did not close a response draining below the minimum rate"
+    );
+
+    let (head, body) = response_head_and_body(&buf);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let len: usize = header_value(&head, "content-length")
+        .expect("content-length")
+        .parse()
+        .expect("content-length number");
+    assert!(
+        body.len() < len,
+        "trickled response sent {body_len} of {len} bytes",
         body_len = body.len()
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -434,6 +669,55 @@ async fn merkleblock_proof_keeps_a_stored_root_that_does_not_match() {
     assert!(mb.extract_matches(&mut matches, &mut indexes).is_err());
 }
 
+/// A reorg that replaces the block while its proof is built does not pair
+/// the new block's header with the old block's txids.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn merkleblock_proof_header_and_txids_are_one_block_across_a_reorg() {
+    use bitcoin::consensus::encode::deserialize;
+    use bitcoin::hashes::Hash;
+    use bitcoin::MerkleBlock;
+
+    let (_dir, q) = temp_query("mb-reorg");
+    let (genesis, genesis_cb) = coinbase(0, Fk::NULL, None);
+    let genesis_fk = q.connect_block(Height(0), &genesis, &[genesis_cb]).unwrap();
+    let (old, old_cb) = coinbase(1, genesis_fk, Some(genesis.hash));
+    let txid = old_cb.tx.txid;
+    q.connect_block(Height(1), &old, &[old_cb]).unwrap();
+    let (new, new_cb) = coinbase(2, genesis_fk, Some(genesis.hash));
+    let new_hash = new.hash;
+    let q = Arc::new(q);
+    let st = join_only_state(
+        Arc::clone(&q),
+        Arc::new(Mutex::new(rbitcoin_esplora::server::JoinCache::default())),
+    );
+    let reorg = Arc::clone(&q);
+    handlers::after_next_merkleblock_block_read(move || {
+        reorg.disconnect_tip().unwrap();
+        reorg.connect_block(Height(1), &new, &[new_cb]).unwrap();
+    });
+
+    let resp = handlers::tx_merkleblock_proof_sync(st, block_hash_hex(&txid));
+    assert_eq!(
+        q.header_at_height(Height(1)).unwrap().unwrap().1.hash,
+        new_hash,
+        "the reorg landed inside the proof"
+    );
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    let mb: MerkleBlock =
+        deserialize(&rbitcoin_primitives::hex_decode(body.trim()).unwrap()).unwrap();
+    assert_eq!(mb.header.block_hash().to_byte_array(), old.hash);
+    let mut matches = Vec::new();
+    let mut indexes = Vec::new();
+    mb.extract_matches(&mut matches, &mut indexes)
+        .expect("the header root is the root of the proof's txids");
+    assert_eq!(matches, vec![bitcoin::Txid::from_byte_array(txid)]);
+}
+
 fn header_value(text: &str, name: &str) -> Option<String> {
     let want = name.to_ascii_lowercase();
     text.split("\r\n\r\n")
@@ -479,8 +763,12 @@ async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String) {
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
+    // One write: a handler that answers without reading the body closes the
+    // socket, and on macOS a body that arrives after that resets the
+    // connection before the answer is read.
+    let mut msg = req.into_bytes();
+    msg.extend_from_slice(body);
+    stream.write_all(&msg).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
     let text = String::from_utf8_lossy(&buf).into_owned();
@@ -701,6 +989,7 @@ fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
         join_header_trusted: true,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     }
 }
@@ -1027,6 +1316,7 @@ fn app_with_join(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>, trusted: bool) -> 
         join_header_trusted: trusted,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     Router::new()
@@ -1181,6 +1471,7 @@ async fn address_without_sh_index_is_503_disabled() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     let app = Router::new()
@@ -1227,6 +1518,7 @@ async fn http_503_chain_view_moved_omits_tip_header() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     async fn die_tip(State(st): State<AppState>) -> &'static str {
@@ -1284,6 +1576,7 @@ async fn asof_of_a_moved_view_is_404() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     async fn pin_then_move(State(st): State<AppState>, AsOf(asof): AsOf) -> Response {
@@ -1316,6 +1609,26 @@ async fn asof_of_a_moved_view_is_404() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The bulk outspends reply carries the view its slots were read on, so the
+/// middleware checks that view, not its own earlier pin, after the body is
+/// built.
+#[test]
+fn bulk_outspends_reply_carries_its_view() {
+    let (dir, q) = temp_query("outspends-view");
+    let (h0, t0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let q = Arc::new(q);
+    let st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
+    let resp = rbitcoin_esplora::internal::outspends_for_txid_opts(&st, vec![Some([0xab; 32])]);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tip = q.pin_chain_view().unwrap().expect("tip view");
+    assert_eq!(
+        resp.extensions().get::<rbitcoin_query::ChainView>(),
+        Some(&tip)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn body_at_max_is_not_413_and_300_slots_fit() {
     // Body length against `max_body`, and the 300-element outs list. The routes call these checks.
@@ -1335,6 +1648,7 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     let at = Bytes::new();
@@ -2084,7 +2398,10 @@ async fn esplora_blocks_waits_on_the_store_budget() {
     let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
-    let hold = q.api_read_budget().acquire_owned().await.expect("permit");
+    let hold = q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
     let addr = handle.local_addr;
     let stalled = tokio::spawn(async move { http_get(addr, "/blocks").await });
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2099,6 +2416,95 @@ async fn esplora_blocks_waits_on_the_store_budget() {
         .expect("join");
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Esplora reads count against Esplora's ceiling of the store budget. With
+/// a budget of two and the other surfaces on, Esplora may hold one permit:
+/// with it held, `/blocks` waits although the budget has room, so Esplora
+/// and BlindBit clients alone cannot hold every permit; it answers once the
+/// permit is free.
+#[tokio::test]
+async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
+    let (dir, q) = temp_query("esplora-share");
+    q.set_api_read_budget(2);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
+        .await
+        .expect("listen");
+    let budget = q.api_read_budget();
+    assert_eq!(
+        budget.ceil(rbitcoin_query::ApiSurface::Esplora),
+        1,
+        "one short of a budget of two"
+    );
+    let hold = budget.acquire(rbitcoin_query::ApiSurface::Esplora).await;
+    let addr = handle.local_addr;
+    let stalled = tokio::spawn(async move { http_get(addr, "/blocks").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !stalled.is_finished(),
+        "GET /blocks ran at Esplora's ceiling"
+    );
+    assert_eq!(budget.available(), 1, "the budget has room");
+    drop(hold);
+    let (st, body) = tokio::time::timeout(Duration::from_secs(5), stalled)
+        .await
+        .expect("GET finishes once Esplora holds a permit less")
+        .expect("join");
+    assert_eq!(st, 200, "{body}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core `getblocktemplate` reuse: on the same tip, a template at least 5 s
+/// old is rebuilt for a mempool change within the 15 s TTL. The journey
+/// `template_build_is_shared_and_keeps_through_pool_churn` covers the
+/// younger template that survives one.
+#[tokio::test]
+async fn block_template_rebuilds_for_pool_churn_after_5s() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-5s").expect("dir");
+    let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let tip = q.header_at_height(Height(0)).unwrap().unwrap().1.hash;
+    let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q)).unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_fn = Arc::clone(&calls);
+    let st = AppState {
+        query: Arc::clone(&q),
+        network: Network::Regtest,
+        mempool: Some(Arc::clone(&mp)),
+        max_body: 1 << 20,
+        sh_join: Arc::new(Mutex::new(JoinCache::default())),
+        join_header_trusted: false,
+        block_template: Some(BlockTemplateFn(Arc::new(move || {
+            calls_fn.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({"height": 1}))
+        }))),
+        gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        send_stall: Duration::from_secs(120),
+    };
+    let updates = mp.template_updates();
+    mp.note_template_update();
+    *st.gbt_cache.lock().unwrap() = Some(GbtCache {
+        at: std::time::Instant::now() - Duration::from_secs(6),
+        tip,
+        updates,
+        body: Arc::new(json!({"height": 1})),
+    });
+    let app = Router::new()
+        .route("/block-template", get(handlers::block_template))
+        .with_state(st);
+    let (status, body) = oneshot_http(&app, get_with_client("/block-template", "c1")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "a 6 s old template after a pool change"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2145,6 +2551,7 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
             Ok(json!({"height": 1}))
         }))),
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     };
     let cache = Arc::clone(&st.gbt_cache);
@@ -2167,6 +2574,174 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     holder.join().unwrap();
     let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A POST keeps its upload permit until it is answered, not just while
+/// its body is read, so bodies waiting for a slot stay under
+/// `max_conn * max_body`. The POST takes the only slot and waits on the
+/// store permit the test holds.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answered_upload_holds_its_permit_until_the_response() {
+    let (_dir, q) = temp_query("upload-held");
+    let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    cfg.limits.max_connections = 1;
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let store = q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
+        .await
+        .expect("listen");
+    let body = br#"{"addresses":[]}"#;
+    let mut post = TcpStream::connect(handle.local_addr).await.unwrap();
+    post.write_all(
+        format!(
+            "POST /addresses/txs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    post.write_all(body).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = handle.admit.notified();
+        if handle.admit.holding() >= 1 {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "the POST did not take the listener slot");
+        if tokio::time::timeout(left, notified).await.is_err() {
+            panic!("the POST did not take the listener slot");
+        }
+    }
+    assert_eq!(
+        handle.uploads.held(),
+        1,
+        "a read body gave its upload permit back before its answer"
+    );
+    drop(store);
+    drop(post);
+    handle.shutdown().await;
+}
+
+/// A POST whose body has not arrived holds an upload permit, not a
+/// listener slot. With every slot's worth of stalled uploads open, a
+/// bodiless request is still served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_request_bodies_do_not_hold_listener_slots() {
+    const SLOTS: usize = 2;
+    let (_dir, q) = temp_query("stalled-bodies");
+    let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    cfg.limits.max_connections = SLOTS;
+    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let addr = handle.local_addr;
+    let mut held = Vec::new();
+    for _ in 0..SLOTS {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n")
+            .await
+            .unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut get = TcpStream::connect(addr).await.unwrap();
+    get.write_all(b"GET /no-such-route HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), get.read_to_end(&mut reply))
+        .await
+        .expect("a bodiless request is served while uploads stall")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 404"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+    assert_eq!(handle.admit.holding(), 0, "stalled uploads hold no slot");
+    drop(held);
+    handle.shutdown().await;
+}
+
+/// POST `head` plus `body` and read the reply, which must come within 3 s.
+async fn post_raw(addr: SocketAddr, head: &str, body: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut reply))
+        .await
+        .unwrap_or_else(|_| panic!("no answer within 3 s to {head:?}"))
+        .unwrap();
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// The body read before admission keeps `max_request_bytes`, while every
+/// listener slot is held: a declared length past it is `413` before any
+/// byte is read, and so is a chunked body once it passes it. After the
+/// slot frees, a body at the limit reaches the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_read_before_admission_keeps_the_size_limit() {
+    const MAX: usize = 64;
+    let (_dir, q) = temp_query("body-limit-wire");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let store = q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
+    let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    cfg.limits.max_request_bytes = MAX;
+    cfg.limits.max_connections = 1;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+    let mut held = TcpStream::connect(addr).await.unwrap();
+    held.write_all(b"GET /blocks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.admit.holding() < 1 {
+        assert!(Instant::now() < deadline, "the GET did not take the slot");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let declared = format!(
+        "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        MAX + 1
+    );
+    let reply = post_raw(addr, &declared, b"").await;
+    assert!(
+        reply.starts_with("HTTP/1.1 413"),
+        "declared, unsent: {reply}"
+    );
+    let reply = post_raw(addr, &declared, &[b'0'; MAX + 1]).await;
+    assert!(reply.starts_with("HTTP/1.1 413"), "declared, sent: {reply}");
+    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", MAX + 1, "0".repeat(MAX + 1));
+    let reply = post_raw(
+        addr,
+        "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        chunk.as_bytes(),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 413"), "chunked: {reply}");
+    assert_eq!(handle.admit.holding(), 1, "the GET still holds the slot");
+    drop(store);
+    drop(held);
+    let at_limit = format!(
+        "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {MAX}\r\n\r\n"
+    );
+    let reply = post_raw(addr, &at_limit, &[b'0'; MAX]).await;
+    assert!(!reply.starts_with("HTTP/1.1 413"), "at the limit: {reply}");
+    handle.shutdown().await;
 }
 
 include!("esplora_sh_journey.rs");

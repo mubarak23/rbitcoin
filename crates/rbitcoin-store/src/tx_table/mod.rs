@@ -720,6 +720,9 @@ pub struct TxTable {
     /// returns 0 because another took the writeback error cannot commit
     /// after that failure.
     class_a_sync: std::sync::Mutex<()>,
+    /// Appends inside a pwrite. A sync on another thread waits for zero
+    /// before it seals, so it sees a failure such an append latched.
+    pub(crate) class_a_writes: std::sync::atomic::AtomicUsize,
     /// Set once a Class A sync or append write failed. The kernel may have
     /// dropped those dirty pages, and RAM may name rows the device does not
     /// hold, so a retry that succeeds proves nothing: every later sync and
@@ -728,7 +731,7 @@ pub struct TxTable {
     /// Told once when [`Self::class_a_failed`] latches.
     class_a_on_fail: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Hot store directory, where [`CLASS_A_SYNCED_NAME`] lives.
-    hot_dir: PathBuf,
+    pub(crate) hot_dir: PathBuf,
     /// The value in [`CLASS_A_SYNCED_NAME`]. Written under the latch.
     synced_named: std::sync::atomic::AtomicU64,
     /// Creates whose every Class A row is written. [`Self::count`] moves
@@ -745,6 +748,9 @@ pub struct TxTable {
     /// Output records materialized from packed bodies (instance stats).
     #[cfg(debug_assertions)]
     pub outputs_decoded: std::sync::atomic::AtomicU64,
+    /// `Store::input_edges_span` reads (instance stats).
+    #[cfg(debug_assertions)]
+    pub input_edge_spans: std::sync::atomic::AtomicU64,
 }
 
 /// Structural-meta backend from env hierarchy.
@@ -811,11 +817,6 @@ pub(crate) fn refuse_below_committed(count: u64, committed: u64) -> Result<(), S
     ))
 }
 
-#[doc(hidden)]
-pub fn open_or_create_create_loc(dir: &Path) -> Result<crate::create_loc::CreateLoc, StoreError> {
-    open_or_create_create_loc_above(dir, 0)
-}
-
 fn open_or_create_create_loc_above(
     dir: &Path,
     floor: u64,
@@ -827,13 +828,6 @@ fn open_or_create_create_loc_above(
     } else {
         crate::create_loc::CreateLoc::create(dir)
     }
-}
-
-#[doc(hidden)]
-pub fn open_or_create_seqsigwit_loc(
-    seqsigwit_dir: &Path,
-) -> Result<crate::delta_loc::DeltaLoc, StoreError> {
-    open_or_create_seqsigwit_loc_above(seqsigwit_dir, 0)
 }
 
 fn open_or_create_seqsigwit_loc_above(
@@ -1241,6 +1235,32 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// A one-shot test hook run inside a Class A seal.
+#[doc(hidden)]
+pub type SealHook = Box<dyn FnOnce(&TxTable)>;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    pub(crate) static BEFORE_SEAL: std::cell::RefCell<Option<SealHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the one-shot hook a test set with
+/// [`crate::testutil::set_before_class_a_seal`]. It runs on the sync thread
+/// after the latch check at entry and before the writer count is read.
+fn run_before_seal_hook(txs: &TxTable) {
+    #[cfg(debug_assertions)]
+    if let Some(hook) = BEFORE_SEAL.with(|c| c.borrow_mut().take()) {
+        hook(txs);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = txs;
+}
+
+thread_local! {
+    pub(crate) static WRITERS_AT_LATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One-shot hook run inside the next Class A append on this thread, after
 /// its bodies and locators publish and before `txid.body`, `txstat`, and
 /// `input`. Tests run a spend commit or scripthash mark in that window.
@@ -1255,6 +1275,63 @@ fn run_after_bodies_hook() {
     if let Some(hook) = AFTER_BODIES.with(|c| c.borrow_mut().take()) {
         hook();
     }
+}
+
+// Which table this thread is inside `class_a_append` for, and how deep.
+// A sync on that thread must not wait out its own pwrite.
+thread_local! {
+    static CLASS_A_WRITER: std::cell::Cell<(*const (), usize)> =
+        const { std::cell::Cell::new((std::ptr::null(), 0)) };
+}
+
+fn class_a_writer_depth(table: *const ()) -> usize {
+    CLASS_A_WRITER.with(|slot| {
+        let (ptr, depth) = slot.get();
+        if ptr == table {
+            depth
+        } else {
+            0
+        }
+    })
+}
+
+/// One counted Class A append. Drop latches a failure unless the append
+/// finished, then releases the count, on `Ok`, `Err`, and unwind alike.
+/// The latch comes first: a sync that samples the count inside the failure
+/// hook must not see zero and seal over a write that failed.
+struct ClassAInFlight<'a> {
+    table: &'a TxTable,
+    done: bool,
+}
+
+impl Drop for ClassAInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.table.latch_class_a_failure();
+        }
+        self.table
+            .class_a_writes
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct ClassAWriterDepth {
+    prev: (*const (), usize),
+}
+
+impl Drop for ClassAWriterDepth {
+    fn drop(&mut self) {
+        CLASS_A_WRITER.with(|slot| slot.set(self.prev));
+    }
+}
+
+fn enter_class_a_writer_depth(table: *const ()) -> ClassAWriterDepth {
+    CLASS_A_WRITER.with(|slot| {
+        let prev = slot.get();
+        let depth = if prev.0 == table { prev.1 } else { 0 };
+        slot.set((table, depth + 1));
+        ClassAWriterDepth { prev }
+    })
 }
 
 fn publish_prepared_body(
@@ -1380,13 +1457,19 @@ impl crate::spend_delta::SpentBody for SpentFold<'_> {
 /// A `spent.body` written up to its published end was filled by an older
 /// schema's Class A: a schema-30 body is sparse, and before its first
 /// commit no fold has extended it. Such a body, and a schema-29 page log if
-/// there is one, become the delta's first generation, and the 29 files are
-/// removed once that commit is durable. A crash before that commit adopts
-/// again at the next open. A populated schema-30 body with no `spent.delta/`
-/// refuses: its spends were only there.
+/// there is one, become the delta's first generation. `Store` removes the 29
+/// files only after `meta` 30 is durable. A crash before that adopts again at
+/// the next open, which skips a delta that already published. A populated
+/// schema-30 body with no `spent.delta/` refuses: its spends were only there. A sparse body can reach its published
+/// end on disk, so the length cannot tell the two apart; `opened_schema` (the
+/// `meta` schema before this open) can. `Store` moves `meta` to 30 only after
+/// this open returns, so a crash before the adoption publishes still opens
+/// as pre-30 and adopts again. A table opened alone (`None`, the suite's bare
+/// `TxTable` opens) keeps the length rule.
 fn open_spend_delta(
     dir: &Path,
     spent: &VarTable,
+    opened_schema: Option<u16>,
 ) -> Result<crate::spend_delta::SpendPageLog, StoreError> {
     let body_end = spent.body_published_len();
     let path = spent.body_file_path();
@@ -1394,7 +1477,9 @@ fn open_spend_delta(
         .map_err(|e| StoreError::io(path, e))?
         .len();
     let populated = body_end > crate::file::FILE_HEADER_LEN as u64;
-    let filled_by_class_a = physical >= body_end;
+    // 30 and 31 both keep a sparse `spent.body`. Only an older meta filled it.
+    let spend_delta_meta = opened_schema.is_some_and(|v| v >= 30);
+    let filled_by_class_a = physical >= body_end && !spend_delta_meta;
     if populated && !filled_by_class_a && !dir.join(crate::spend_delta::SPEND_DELTA_DIR).exists() {
         return Err(StoreError::Corrupt(
             "spent.delta is missing beside a populated spent.body; wipe datadir and redo IBD",
@@ -1410,7 +1495,6 @@ fn open_spend_delta(
         let (images, tip) = v29.map_or((Vec::new(), 0), |v| (v.images, v.tip));
         log.adopt_v29(images, tip, &SpentFold::at_open(spent))?;
     }
-    crate::spend_pages_v29::remove(dir)?;
     Ok(log)
 }
 
@@ -1473,12 +1557,15 @@ impl TxTable {
             body_decodes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(debug_assertions)]
             outputs_decoded: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            input_edge_spans: std::sync::atomic::AtomicU64::new(0),
             rebuild_seal_bits: seal_bits,
             rebuild_workers: workers,
             prune_seqsigwit_mode: std::sync::atomic::AtomicBool::new(false),
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages: crate::spend_delta::SpendPageLog::create(dir)?,
             class_a_sync: std::sync::Mutex::new(()),
+            class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
             hot_dir: dir.to_path_buf(),
@@ -1530,21 +1617,34 @@ impl TxTable {
     pub fn open_with_opts(dir: &Path, opts: HeadOpenOpts) -> Result<Self, StoreError> {
         Self::open_seqsigwit(dir, dir, opts, None)
     }
+}
 
+/// What a [`crate::Store`] knows when it opens its [`TxTable`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct OpenedFromStore {
+    /// The highest create a durable `header_txs` range names.
+    pub committed: u64,
+    /// The schema `meta` held before this open rewrote it.
+    pub schema: u16,
+}
+
+impl TxTable {
     /// Open Class A stems; `seqsigwit` may live in a different directory.
     ///
-    /// `committed` is the highest create a durable `header_txs` range
-    /// names. A `Store` passes it; open keeps exactly the creates through it
+    /// `store` is what the opening [`crate::Store`] knows ([`OpenedFromStore`]).
+    /// Open keeps exactly the creates through its `committed`
     /// or [`CLASS_A_SYNCED_NAME`], whichever is higher. `None` (a table
     /// opened alone) keeps the prefix every file covers. See
     /// [`repair_class_a_count_skew`].
+    #[doc(hidden)]
     pub fn open_seqsigwit(
         dir: &Path,
         seqsigwit_dir: &Path,
         opts: HeadOpenOpts,
-        committed: Option<u64>,
+        store: Option<OpenedFromStore>,
     ) -> Result<Self, StoreError> {
-        crate::class_a_pages::prepare_and_restore(dir, seqsigwit_dir)?;
+        crate::class_a_legacy::replay_and_drop(dir, seqsigwit_dir)?;
         crate::store::rename_legacy_inwit_files(dir)?;
         crate::store::rename_legacy_input_files(dir)?;
         crate::store::rename_legacy_inwit_files(seqsigwit_dir)?;
@@ -1561,7 +1661,7 @@ impl TxTable {
         let had_seqsigwit = seqsigwit_dir.join("seqsigwit.body").exists();
         let had_spent = dir.join("spent.body").exists();
         let synced_named = read_class_a_synced(dir)?;
-        let named = committed.map(|c| c.max(synced_named));
+        let named = store.map(|s| s.committed.max(synced_named));
         let at_least = named.unwrap_or(0);
         let create_loc = open_or_create_create_loc_above(dir, at_least)?;
         // A pruned witness locator is cut on purpose: no floor.
@@ -1729,7 +1829,7 @@ impl TxTable {
             }
         };
         let secret = crate::store_secret::StoreSecret::load_existing(dir)?;
-        let spend_pages = open_spend_delta(dir, &spent)?;
+        let spend_pages = open_spend_delta(dir, &spent, store.map(|s| s.schema))?;
         let t = Self {
             body,
             seqsigwit,
@@ -1746,18 +1846,22 @@ impl TxTable {
             body_decodes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(debug_assertions)]
             outputs_decoded: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            input_edge_spans: std::sync::atomic::AtomicU64::new(0),
             rebuild_seal_bits: seal_bits,
             rebuild_workers: workers,
             prune_seqsigwit_mode: std::sync::atomic::AtomicBool::new(prune_seqsigwit_mode),
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages,
             class_a_sync: std::sync::Mutex::new(()),
+            class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
             hot_dir: dir.to_path_buf(),
             synced_named: std::sync::atomic::AtomicU64::new(synced_named),
             settled: std::sync::atomic::AtomicU64::new(n_bodies),
         };
+        t.sync_open_lengths()?;
         match input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count()) {
             InputOpenTail::Backfill { from } => {
                 // Legacy inline prevouts (and a missing file, which starts at
@@ -2410,6 +2514,7 @@ impl TxTable {
             &mut jobs,
             BodyMode::Outs,
             crate::io_backend::read_io_backend(),
+            self.datadir_hdd(),
         )?;
         let body_ns = t_body.elapsed().as_nanos() as u64;
         let secret = self.store_secret();
@@ -2483,9 +2588,11 @@ impl TxTable {
                 INPUT_BACKFILL_SPAN,
                 &mut buf,
             )?;
-            self.input.append(&edges)?;
+            self.input.append_staged(&edges)?;
             live.set_done(end);
             if backfill_progress_due(end, id) {
+                // A restart resumes from the last publish.
+                self.class_a_latched(|| self.input.publish_staged())?;
                 rbitcoin_log::info!("store: input backfill progress {end}/{n}");
             }
             let next_id = end + 1;
@@ -2499,8 +2606,10 @@ impl TxTable {
         rbitcoin_log::info!("store: input backfill complete n={n}");
         // The witness stem can be cut after this open returns. The edges
         // have to be durable first, or the next open has no way to rebuild them.
-        self.flush_input()?;
-        Ok(())
+        // These creates are already synced Class A, so no open cuts a torn
+        // row: the rows sync before any length that names them, here and at
+        // each progress publish.
+        self.class_a_latched(|| self.input.publish_staged())
     }
 
     /// `seqsigwit.body` range for one create.
@@ -2659,26 +2768,6 @@ impl TxTable {
                 self.get_spender_meta_at_abs_batch_fd(abs_offs, ReadIoBackend::Pread)
             }
         }
-    }
-
-    /// io_uring pread_batch 9B peeks.
-    #[doc(hidden)]
-    pub fn get_spender_meta_at_abs_batch_uring(
-        &self,
-        abs_offs: &[u64],
-    ) -> Result<Vec<Option<SpenderSlot>>, StoreError> {
-        self.get_spender_meta_at_abs_batch_fd(abs_offs, crate::io_backend::ReadIoBackend::Uring)
-            .map(|(slots, _)| slots)
-    }
-
-    /// libc pread_batch 9B peeks (no ring).
-    #[doc(hidden)]
-    pub fn get_spender_meta_at_abs_batch_pread(
-        &self,
-        abs_offs: &[u64],
-    ) -> Result<Vec<Option<SpenderSlot>>, StoreError> {
-        self.get_spender_meta_at_abs_batch_fd(abs_offs, crate::io_backend::ReadIoBackend::Pread)
-            .map(|(slots, _)| slots)
     }
 
     #[doc(hidden)]
@@ -4015,9 +4104,7 @@ impl TxTable {
     /// A failure latches: every later call refuses until restart. Calls run
     /// one at a time (the tip barrier and the spend checkpoint can overlap).
     pub fn sync_class_a_data(&self) -> Result<(), StoreError> {
-        self.class_a_latched(|| {
-            self.sync_class_a_stems(self.synced_named.load(std::sync::atomic::Ordering::Acquire))
-        })
+        self.sync_class_a_quiescent(None)
     }
 
     /// Call `on_fail` once, when a Class A sync or append write first fails.
@@ -4033,20 +4120,45 @@ impl TxTable {
     /// `named` is at most [`Self::settled_count`]: every row of those
     /// creates was written, and a failed write latched before this sync.
     pub fn sync_class_a_named(&self, named: u64) -> Result<(), StoreError> {
+        self.sync_class_a_quiescent(Some(named))
+    }
+
+    /// Seal once no other append is in a pwrite.
+    ///
+    /// The append thread is already inside the pwrite, so it waits out every
+    /// other append and then seals. Waiting for its own count would never
+    /// finish. Any other thread waits until the count is zero, so a failure
+    /// an append latched is seen before the seal.
+    fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
-        self.class_a_latched(|| {
-            self.sync_class_a_stems(named)?;
-            // Synced first, then named: the mark never passes a create the
-            // device may not hold. One writer at a time under the latch.
-            if named > self.synced_named.load(Ordering::Acquire) {
-                crate::file::write_synced_tmp_rename(
-                    &self.hot_dir.join(CLASS_A_SYNCED_NAME),
-                    &named.to_le_bytes(),
-                )?;
-                self.synced_named.store(named, Ordering::Release);
+        loop {
+            self.refuse_if_class_a_failed()?;
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
             }
-            Ok(())
-        })
+            let mut sealed = false;
+            self.class_a_latched(|| {
+                run_before_seal_hook(self);
+                let mine = class_a_writer_depth(self as *const Self as *const ());
+                if self.class_a_writes.load(Ordering::Acquire) != mine {
+                    return Ok(());
+                }
+                // A failed append latches before it drops its count. It may
+                // have done both since the check at entry, so check again
+                // after the count, before the seal.
+                self.refuse_if_class_a_failed()?;
+                // The sidecar only rises: a lower `named` leaves it.
+                let named = named.unwrap_or(0);
+                self.sync_class_a_stems(named)?;
+                sealed = true;
+                Ok(())
+            })?;
+            if sealed {
+                return Ok(());
+            }
+        }
     }
 
     /// Run `sync` on Class A fds under the latch: refuse once one failed,
@@ -4055,10 +4167,32 @@ impl TxTable {
         &self,
         sync: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        self.class_a_latched_if(sync, |_| true)
+    }
+
+    /// A stats stamp after the barrier (`getblockstats` fills unstamped
+    /// rows). It writes and syncs `txstat` files the barrier syncs, so it
+    /// runs under the Class A latch, and a failed write or sync latches. A
+    /// stamp refused before any IO (a create past the count) does not.
+    pub(crate) fn stamp_txstat(
+        &self,
+        stamp: impl FnOnce(&crate::txstat::TxStat) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.class_a_latched_if(
+            || stamp(&self.txstat),
+            |e| matches!(e, StoreError::Io { .. }),
+        )
+    }
+
+    fn class_a_latched_if(
+        &self,
+        sync: impl FnOnce() -> Result<(), StoreError>,
+        latches: impl FnOnce(&StoreError) -> bool,
+    ) -> Result<(), StoreError> {
         let _one = self.class_a_sync.lock().unwrap_or_else(|e| e.into_inner());
         self.refuse_if_class_a_failed()?;
         let synced = sync();
-        if synced.is_err() {
+        if synced.as_ref().is_err_and(latches) {
             self.latch_class_a_failure();
         }
         synced
@@ -4077,7 +4211,11 @@ impl TxTable {
         Ok(())
     }
 
-    fn latch_class_a_failure(&self) {
+    pub(crate) fn latch_class_a_failure(&self) {
+        let writers = self
+            .class_a_writes
+            .load(std::sync::atomic::Ordering::Acquire);
+        WRITERS_AT_LATCH.with(|slot| slot.set(writers));
         let first = !self
             .class_a_failed
             .swap(true, std::sync::atomic::Ordering::AcqRel);
@@ -4095,15 +4233,32 @@ impl TxTable {
         &self,
         write: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.enter_class_a_write()?;
+        let depth = enter_class_a_writer_depth(self as *const Self as *const ());
+        let mut in_flight = ClassAInFlight {
+            table: self,
+            done: false,
+        };
         let written = write();
-        if written.is_err() {
-            self.latch_class_a_failure();
-        }
+        in_flight.done = written.is_ok();
+        drop(in_flight);
+        drop(depth);
         written
     }
 
-    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
-        let files: [&crate::file::TableFile; 16] = [
+    /// Count the write before releasing the sync latch, so a sync on
+    /// another thread waits for it.
+    fn enter_class_a_write(&self) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        let _one = self.class_a_sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.refuse_if_class_a_failed()?;
+        self.class_a_writes.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Every Class A stem file.
+    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
+        [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4120,8 +4275,37 @@ impl TxTable {
             &self.input.loc,
             &self.input.off,
             &self.input.body,
-        ];
-        crate::class_a_pages::write_barrier(&self.hot_dir, &files, named)
+        ]
+    }
+
+    /// Store and sync the lengths open left pending on the stems: the cuts
+    /// to the floor, the `txstat` fit, and a length clamped to a file shorter
+    /// than its header. The first append then writes past every durable end.
+    /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
+    /// so an open that writes no length syncs nothing.
+    fn sync_open_lengths(&self) -> Result<(), StoreError> {
+        for file in self.class_a_files() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        // An append writes past the committed end, so the sectors it shares
+        // with committed rows land unchanged. The sync is the whole barrier.
+        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        // The sidecar moves even with an append in flight: a spend commit
+        // or scripthash mark on this thread names `named`, and open keeps
+        // those creates.
+        if named > self.synced_named.load(Ordering::Acquire) {
+            crate::file::write_synced_tmp_rename(
+                &self.hot_dir.join(CLASS_A_SYNCED_NAME),
+                &named.to_le_bytes(),
+            )?;
+            self.synced_named.store(named, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

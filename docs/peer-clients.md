@@ -35,7 +35,7 @@ Sources at write time:
 | Store | Class A/B/C tables, spent annotations ([`SCHEMA.md`](../SCHEMA.md)) | Age-stratified UTXO LSM, `ChainTree` + sidecars | RocksDB coins + Core-shaped flat files |
 | IBD | Multi-peer, lookup→load→scripts→write ([`concurrency.md`](./concurrency.md)); default mainnet milestone anchored at block 966143 | Single-peer concurrent UTXO pipeline; claims ~15 min assumevalid on 32 cores | “Swarm” parallel download + speculative verify |
 | Wallet APIs | Native Electrum + Esplora. SH is optional and can lag the tip. BIP158 basic filters while `--block-filter-index` is on. `--prune-seqsigwit` is a witness window, not Core `-prune` ([`COMPAT.md`](../COMPAT.md)) | None yet | Native Electrum + Esplora + BIP 157; indexes **atomic** with `connect_block` |
-| Maturity | In-tree 0.9.99 toward 0.10. Published release 0.9.0. Format unstable until 1.0. Core functional `run` set is still **Q-41** | Spec + IBD node; mempool/multi-peer still future | Operator-facing 0.3–0.4, Docker signet demo |
+| Maturity | In-tree 0.10.99 toward 0.11. Published release 0.10.0. Format unstable until 1.0. Core functional `run` set is still **Q-41** | Spec + IBD node; mempool/multi-peer still future | Operator-facing 0.3–0.4, Docker signet demo |
 
 The Hornet and satd columns are the 2026-09-04 snapshot, except the Hornet
 spec pin above. The rbitcoin column matches this tree.
@@ -175,7 +175,7 @@ than a TUI.
 | **Explicit reorg log** (`reorg.log` + `getreorghistory`) | Tip-follow already disconnects hopeless forks ([`ibd-memory.md`](./ibd-memory.md)); a durable ring is cheap evidence. | Webhooks / MCP / TUI are satd product, not ours. |
 | **SIGHUP for hot mempool/relay knobs** | Useful once we have more policy flags. | We already log to stdout; do not cargo-cult Core `debug.log` reopen. satd’s split (`SIGHUP` config, `SIGUSR1` TLS) is the right shape **if** we add native TLS. |
 | **Config: unknown keys fatal, unsupported-but-recognized warned** | Honest operator surface. We already lean this way. | Full Core `bitcoin.conf` drop-in is a satd goal, not ours. |
-| **BIP 157/158** | Basic filters are served while `--block-filter-index` is on. [`COMPAT.md`](../COMPAT.md) slots 22–27 are that surface. Neutrino still cannot connect: it does not speak BIP324 ([`lightning.md`](./lightning.md)). | Do not add a v1 listener so Neutrino can attach. |
+| **BIP 157/158** | Basic filters are served while `--block-filter-index` is on. [`COMPAT.md`](../COMPAT.md) slots 22–27 are that surface. Neutrino does not speak BIP324. A private `--net-permission-bind v1@` listener can serve it on loopback or a private address ([`lightning.md`](./lightning.md)). The public listener stays v2. | Do not open a public v1 listener so Neutrino can attach. |
 
 ### From Hornet (clarity), not the UTXO engine
 

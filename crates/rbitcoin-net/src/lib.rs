@@ -3,6 +3,8 @@
 #[doc(hidden)]
 pub mod asmap;
 #[doc(hidden)]
+pub mod broadcast_reject;
+#[doc(hidden)]
 pub mod cache;
 #[doc(hidden)]
 pub mod chain;
@@ -20,6 +22,8 @@ pub mod eviction;
 pub mod fee_history;
 #[doc(hidden)]
 pub mod fee_history_file;
+#[doc(hidden)]
+pub mod fee_look;
 #[doc(hidden)]
 pub mod i2p_sam;
 #[doc(hidden)]
@@ -55,7 +59,11 @@ pub mod serve_perf;
 #[doc(hidden)]
 pub mod service;
 #[doc(hidden)]
+pub mod sha3_256;
+#[doc(hidden)]
 pub mod socks;
+#[doc(hidden)]
+pub mod test_accept;
 #[doc(hidden)]
 pub mod tip_accept;
 #[doc(hidden)]
@@ -66,12 +74,15 @@ pub mod v1;
 pub mod v2;
 #[doc(hidden)]
 pub mod versionbits_warn;
+#[doc(hidden)]
+pub mod write_deadline;
 
 pub use asmap::{
     AsMap, ASMAP_EIGHT_TRAILING_ZEROS, ASMAP_JUMP_OFF_END, ASMAP_JUMP_PAST_FILE,
     ASMAP_JUMP_SHORT_TAIL, ASMAP_MATCH_PAST_END, ASMAP_SECOND_DEFAULT, ASMAP_TRAILING_ONE,
     ASMAP_TWO_SHORT_MATCHES, LONE_RETURN_ASMAP, LOOPBACK_ASMAP, TWO_PREFIX_ASMAP,
 };
+pub use broadcast_reject::BroadcastReject;
 pub use cache::BlockCache;
 pub use chain::{check_block_proposal_with, AcceptOutcome, ChainHub, ChainTipInfo, TipEvent};
 pub use compact::{
@@ -81,6 +92,9 @@ pub use compact::{
 pub use ephemeral::spawn_isolated_broadcast_loop;
 pub use error::NetError;
 pub use eviction::{select_inbound_eviction, InboundEvictCandidate};
+pub use fee_look::{
+    fold_tx_fee_sat, package_tx_fee_exceeds_max, tx_fee_exceeds_max, tx_output_sum_sat, TxFeeLook,
+};
 pub use i2p_sam::{
     i2p_addr_from_sam_b64, I2pBackoff, I2pKeeper, I2pRole, I2pSam, SAM_RETRY, SAM_RETRY_TEST,
 };
@@ -109,13 +123,13 @@ pub use peers::{
 pub use perf_meter::RequestMeter;
 pub use rbitcoin_mempool::MempoolGraphStats;
 pub use rbitcoin_mempool::{
-    AcceptError, AcceptResult, CoreDatTx, CoreMempoolDat, Removal, RemovalReason, RemovedRow,
-    RemovedRows, SelectBudget, Selected, UtxoProvider,
+    check_transaction, AcceptError, AcceptResult, CoreDatTx, CoreMempoolDat, Removal,
+    RemovalReason, RemovedRow, RemovedRows, SelectBudget, Selected, UtxoProvider,
 };
 pub use reactor::{
-    acquire_armed_store_budget, finish_join, hold_store_permit, is_join_error, off_pool,
-    off_pool_budgeted, release_store_permit, spawn_with_store_budget, with_store_budget,
-    BlockingRegion, StorePermitGuard,
+    acquire_armed_store_budget, armed_blocking, blocking_heavy_turn, finish_join,
+    hold_store_permit, is_join_error, off_pool, off_pool_budgeted, release_store_permit,
+    spawn_with_store_budget, with_heavy_turn, with_store_budget, BlockingRegion, StorePermitGuard,
 };
 #[cfg(debug_assertions)]
 pub use reactor::{with_store_budget_waiters, StoreBudgetWait};
@@ -128,10 +142,14 @@ pub use serve_perf::{
 };
 pub use service::{P2PNode, REDIAL_INTERVAL, REDIAL_INTERVAL_TEST};
 pub use socks::{Dialer, NetProxies};
+pub use test_accept::{
+    package_has_conflicts, submit_tx_version_nonstandard, TestAcceptRow, TestAcceptVerdict,
+};
 pub use tx_relay::{
-    arm_template_prev_sample, sample_template_prev_for_build, CoreDatImport, ElectrumMempoolItem,
-    FeeHistoryBackfillStats, LocalBroadcast, MempoolAnnounce, MempoolHub, MempoolPerfSample,
-    MempoolTxSnapEntry, MempoolTxSnapshot, QueryUtxoProvider, TemplateBuildSample, TxOrigin,
+    arm_template_prev_sample, pool_settle, require_settled, sample_template_prev_for_build,
+    CoreDatImport, ElectrumMempoolItem, FeeHistoryBackfillStats, LocalBroadcast, MempoolAnnounce,
+    MempoolHub, MempoolPerfSample, MempoolTxSnapEntry, MempoolTxSnapshot, QueryUtxoProvider,
+    SettleWaitMeter, TemplateBuildSample, TxOrigin, SETTLE_WAITS, SETTLE_WAIT_MAX,
 };
 pub use v2::{encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named, WireBytes};
 pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};

@@ -796,9 +796,7 @@ impl Query {
 
         let write = rbitcoin_store::ClassCWrite::new();
         if !header_ranges.is_empty() {
-            self.store
-                .header_txs
-                .put_ranges_batch(&write, header_ranges)?;
+            self.store.put_header_ranges(&write, header_ranges)?;
         }
 
         let t_strong = std::time::Instant::now();
@@ -950,6 +948,18 @@ impl Query {
         if !self.enqueues_sh_writebehind() {
             return Ok(());
         }
+        self.enqueue_sh_jobs(items, create_pins)
+    }
+
+    /// [`Self::enqueue_sh_pending`] without the degraded gate, for
+    /// [`Self::requeue_sh_writebehind`]: the open-time recovery (behind its
+    /// own degraded check) and the rebuild's re-arm, which runs before it
+    /// lets readers back in.
+    fn enqueue_sh_jobs(
+        &self,
+        items: &[ConfirmPrepared],
+        create_pins: Option<&crate::FkMap<CreatePin>>,
+    ) -> Result<(), QueryError> {
         let through = self.sh_indexed_through_height();
         let mut jobs = Vec::new();
         for item in items {
@@ -1293,6 +1303,14 @@ impl Query {
         if self.sh_degraded() {
             return Ok(());
         }
+        self.requeue_sh_writebehind()
+    }
+
+    /// [`Self::recover_sh_writebehind`] while the index may still be
+    /// degraded. The rebuild runs it under the appender lock before it
+    /// clears the flag, so the first reader it admits already sees the
+    /// heights connected after its Class A collect in the RAM head.
+    pub(crate) fn requeue_sh_writebehind(&self) -> Result<(), QueryError> {
         let recovered = self.recover_sh_indexed_through()?;
         self.set_sh_indexed_through_height(recovered);
         if !self.store.scripthash.has_durable_index() {
@@ -1342,8 +1360,8 @@ impl Query {
                 hash,
             });
         }
-        if !items.is_empty() {
-            self.enqueue_sh_pending(&items, None)?;
+        if !items.is_empty() && self.sh_writebehind_wanted() {
+            self.enqueue_sh_jobs(&items, None)?;
             if let Some(last) = items.last() {
                 self.release_index_writebehind(last.height);
             }
@@ -1461,6 +1479,31 @@ impl Query {
         Ok(outs)
     }
 
+    /// Drop `height` from `confirmed[]`, publish the new tip, and make the
+    /// shrink durable.
+    fn shrink_tip_for_disconnect(
+        &self,
+        write: &rbitcoin_store::ClassCWrite,
+        height: Height,
+    ) -> Result<(), QueryError> {
+        self.store.confirmed.disconnect_tip(write, height)?;
+        self.store.height_fence_pop_tip(height);
+        self.note_disconnect_height(height.0);
+        let _ = self.on_load_pack();
+        if let Some(new_tip) = self.tip_height() {
+            let (_, rec) = self
+                .header_at_height(new_tip)?
+                .ok_or(StoreError::Corrupt("disconnect left a tip with no header"))?;
+            self.publish_confirmed_tip(new_tip.0, rec.hash);
+            let _ = self.ensure_height_by_hash_index(new_tip);
+        } else {
+            self.clear_published_tip();
+            self.invalidate_height_by_hash_index();
+        }
+        self.store.flush_confirmed_only()?;
+        Ok(())
+    }
+
     /// Disconnect the current tip (Class C + scripthash create unlink; archive remains).
     ///
     /// Durable point edges remain for archive history; strong bits cleared below.
@@ -1488,14 +1531,8 @@ impl Query {
         self.disconnect_tip_body(true)
     }
 
-    /// Class C disconnect without dropping RAM SH pending (reorg reaccept first).
-    pub fn disconnect_tip_keep_pending(&self) -> Result<(), QueryError> {
-        let _commit = self.lock_tip_commit()?;
-        self.disconnect_tip_body(false)
-    }
-
-    /// [`Self::disconnect_tip_keep_pending`] for a caller that already holds
-    /// [`Self::lock_tip_commit`].
+    /// Class C disconnect without dropping RAM SH pending (reorg reaccept
+    /// first), for a caller that already holds [`Self::lock_tip_commit`].
     pub fn disconnect_tip_keep_pending_in_commit(&self) -> Result<(), QueryError> {
         self.disconnect_tip_body(false)
     }
@@ -1567,21 +1604,16 @@ impl Query {
         };
 
         let write = rbitcoin_store::ClassCWrite::new();
-        self.store.confirmed.disconnect_tip(&write, height)?;
-        self.store.height_fence_pop_tip(height);
-        self.note_disconnect_height(height.0);
-        let _ = self.on_load_pack();
-        if let Some(new_tip) = self.tip_height() {
-            let (_, rec) = self
-                .header_at_height(new_tip)?
-                .ok_or(StoreError::Corrupt("disconnect left a tip with no header"))?;
-            self.publish_confirmed_tip(new_tip.0, rec.hash);
-            let _ = self.ensure_height_by_hash_index(new_tip);
-        } else {
-            self.clear_published_tip();
-            self.invalidate_height_by_hash_index();
+        let shrunk = self.shrink_tip_for_disconnect(&write, height);
+        if shrunk.is_err() && sh_window.is_some() {
+            // The unlinks name a block the disk tip may still hold. A later
+            // sync would make that index look whole, so only a rebuild may
+            // clear the mark.
+            if let Err(e) = self.store.scripthash.hold_dirty() {
+                self.mark_sh_degraded(&format!("disconnect h={} hold mark: {e}", height.0));
+            }
         }
-        self.store.flush_confirmed_only()?;
+        shrunk?;
         self.sealed_tip.shrunk_to(self.tip_height());
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {

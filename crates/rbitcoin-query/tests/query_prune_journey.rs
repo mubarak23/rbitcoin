@@ -647,7 +647,8 @@ fn cut_without_a_watermark_refuses_tweaks() {
     );
     assert!(!rbitcoin_store::SpTweaksTable::files_present(
         q.store().cold_files_dir()
-    ));
+    )
+    .unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -658,6 +659,7 @@ fn already_committed_batch(
     use rbitcoin_query::confirm_run::Prepared;
     let hash = q.get_header(header_fk).unwrap().hash;
     rbitcoin_query::confirm_run::ScriptOkBatch {
+            epoch: 0,
         prepared: vec![Prepared {
             height: Height(0),
             header_fk,

@@ -6,7 +6,7 @@
 //!   tx.head/
 //!     meta                       # segment descriptors
 //!     000000                     # shutdown snapshot of the open tail (absent while live)
-//!     000000.mphf + .fuse8     # sealed: value-assigned MPHF + fuse8
+//!     000000.mphf + .fuse8 + .mlt  # sealed: value-assigned MPHF, fuse8, multi-list
 //!     …
 //! ```
 //!
@@ -23,7 +23,7 @@
 //! **Lookup:** unsealed OAs newest-first; then sealed newest→oldest gated by fuse8;
 //! candidates are absolute fks for body-verify by the caller.
 
-use crate::address_head::{AddressHead, HeadLayout, HEAD_LOAD_START, MAINNET_BITS};
+use crate::address_head::{AddressHead, HeadLayout, SnapshotImage, HEAD_LOAD_START, MAINNET_BITS};
 use crate::error::StoreError;
 use crate::fuse8_filter::{fuse_key_from_mixed, open_file, SealedFuse8};
 use crate::tx_head_mphf::TxHeadMphf;
@@ -43,6 +43,10 @@ const SEG_DESC_LEN: usize = 32;
 const FLAG_SEALED: u32 = 1;
 /// Every slot of this unsealed OA carries its key's fingerprint.
 const FLAG_TAGGED: u32 = 2;
+/// Seal wrote `NNNNNN.mlt`. A sealed segment with this bit and no file, or a
+/// short file, is corrupt. A segment without the bit still treats a missing
+/// file as an empty map. Meta stays v2.
+const FLAG_MLT: u32 = 4;
 
 /// Collect `(fuse_key, rel)` for a sealed range (`first_fk`, `count`).
 ///
@@ -62,6 +66,8 @@ pub struct Segment {
     /// Unsealed OA whose slots all carry fingerprints (false only for a
     /// meta v1 head until `TxTable` writes them).
     pub tagged: AtomicBool,
+    /// `FLAG_MLT` was persisted for this segment. Set only after `write_mlt`.
+    pub mlt_present: bool,
     pub head: Option<Arc<AddressHead>>,
     /// Snapshot footer generation loaded for this unsealed segment, and only
     /// when it matched `count` at open. `None` when the slots started empty.
@@ -86,6 +92,30 @@ pub struct SegmentedTxHead {
     pub write: Mutex<()>,
     /// Background seal of the previous open segment (not joined on insert).
     pub seal_rx: Mutex<Option<Receiver<Result<SealPublish, StoreError>>>>,
+}
+
+#[cfg(debug_assertions)]
+struct SealedTipProbeHook {
+    file_id: u32,
+    run: Box<dyn FnOnce()>,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static SEALED_TIP_PROBE: std::cell::RefCell<Option<SealedTipProbeHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run a one-shot hook on this thread before the named sealed segment's tip probe.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_sealed_tip_probe(file_id: u32, hook: impl FnOnce() + 'static) {
+    SEALED_TIP_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some(SealedTipProbeHook {
+            file_id,
+            run: Box::new(hook),
+        });
+    });
 }
 
 impl SegmentedTxHead {
@@ -116,6 +146,7 @@ impl SegmentedTxHead {
             let path = segment_head_path(&dir, d.file_id);
             let sealed = d.flags & FLAG_SEALED != 0;
             let tagged = sealed || d.flags & FLAG_TAGGED != 0;
+            let mlt_present = d.flags & FLAG_MLT != 0;
             let (head, pack) = if sealed {
                 if !TxHeadMphf::exists(&path) {
                     return Err(StoreError::Corrupt("tx.head sealed segment missing mphf"));
@@ -128,7 +159,12 @@ impl SegmentedTxHead {
                     );
                     let _ = std::fs::remove_file(&path);
                 }
-                (None, Some(Arc::new(TxHeadMphf::open(&path)?)))
+                let mphf = if mlt_present {
+                    TxHeadMphf::open_requiring_mlt(&path)?
+                } else {
+                    TxHeadMphf::open(&path)?
+                };
+                (None, Some(Arc::new(mphf)))
             } else {
                 // The tail is loaded below. An unsealed non-tail is loaded
                 // only when a snapshot's generation matches its count (a
@@ -152,6 +188,7 @@ impl SegmentedTxHead {
                 file_id: d.file_id,
                 sealed,
                 tagged: AtomicBool::new(tagged),
+                mlt_present,
                 head,
                 loaded_generation: None,
                 pack,
@@ -171,6 +208,7 @@ impl SegmentedTxHead {
                     file_id: last.file_id,
                     sealed: false,
                     tagged: AtomicBool::new(last.tagged.load(Ordering::Relaxed)),
+                    mlt_present: last.mlt_present,
                     head: Some(Arc::new(table)),
                     loaded_generation,
                     pack: None,
@@ -200,6 +238,7 @@ impl SegmentedTxHead {
                 file_id,
                 sealed: false,
                 tagged: AtomicBool::new(tagged),
+                mlt_present: seg.mlt_present,
                 head: Some(Arc::new(table)),
                 loaded_generation,
                 pack: None,
@@ -589,6 +628,62 @@ impl SegmentedTxHead {
         Ok(out)
     }
 
+    /// Visit candidates newest first on one segment snapshot, returning the
+    /// first match. A seal publishing during the walk cannot move a segment
+    /// from the open wave to the sealed wave of the same lookup.
+    pub(crate) fn find_candidate<T>(
+        &self,
+        mixed: &[u8; 32],
+        mut accept: impl FnMut(Fk) -> Result<Option<T>, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let mut find = |candidates: Vec<Fk>| {
+            for fk in candidates {
+                if let Some(hit) = accept(fk)? {
+                    return Ok(Some(hit));
+                }
+            }
+            Ok::<_, StoreError>(None)
+        };
+
+        let segments = self.segments_snapshot();
+        let keys = std::slice::from_ref(mixed);
+        let mut open = [Vec::new()];
+        Self::probe_unsealed_segments(&segments, keys, None, &mut open);
+        let [open] = open;
+        if let Some(hit) = find(open)? {
+            return Ok(Some(hit));
+        }
+
+        let mut ctx = crate::IoCtx::none();
+        for segment in segments.iter().rev() {
+            #[cfg(debug_assertions)]
+            if segment.sealed {
+                let hook = SEALED_TIP_PROBE.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|hook| hook.file_id == segment.file_id)
+                    {
+                        slot.take()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(hook) = hook {
+                    (hook.run)();
+                }
+            }
+            for (_, candidates) in
+                Self::sealed_segment_cands(segment, keys, [0].into_iter(), &mut ctx)?
+            {
+                if let Some(hit) = find(candidates)? {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// One sealed segment for the `active` key indices (ascending): each key
     /// with candidates, with them. Unsealed `si` returns none (the open wave
     /// already probed those OAs). The cost follows `active`, not the wave.
@@ -603,10 +698,10 @@ impl SegmentedTxHead {
             return Ok(Vec::new());
         }
         let segs = self.segments_snapshot();
-        if si >= segs.len() {
+        let Some(segment) = segs.get(si) else {
             return Ok(Vec::new());
-        }
-        self.sealed_segment_cands(&segs, si, mixed, active.iter().copied(), ctx)
+        };
+        Self::sealed_segment_cands(segment, mixed, active.iter().copied(), ctx)
     }
 
     #[doc(hidden)]
@@ -616,7 +711,15 @@ impl SegmentedTxHead {
         active: Option<&[bool]>,
         out: &mut [Vec<Fk>],
     ) {
-        let segs = self.segments_snapshot();
+        Self::probe_unsealed_segments(&self.segments_snapshot(), mixed, active, out);
+    }
+
+    fn probe_unsealed_segments(
+        segs: &[Arc<Segment>],
+        mixed: &[[u8; 32]],
+        active: Option<&[bool]>,
+        out: &mut [Vec<Fk>],
+    ) {
         let key_on = |i: usize| active.map(|a| a[i]).unwrap_or(true);
         for seg in segs.iter().rev() {
             if seg.sealed {
@@ -658,9 +761,9 @@ impl SegmentedTxHead {
     ) -> Result<(), StoreError> {
         let segs = self.segments_snapshot();
         let key_on = |i: usize| active.map(|a| a[i]).unwrap_or(true);
-        for si in (0..segs.len()).rev() {
+        for segment in segs.iter().rev() {
             let keys = (0..mixed.len()).filter(|&i| key_on(i));
-            for (i, cands) in self.sealed_segment_cands(&segs, si, mixed, keys, ctx)? {
+            for (i, cands) in Self::sealed_segment_cands(segment, mixed, keys, ctx)? {
                 out[i].extend(cands);
             }
         }
@@ -670,14 +773,11 @@ impl SegmentedTxHead {
     /// Fuse-filter `keys`, then one MPHF batch (or the sealed OA). Returns
     /// each key with candidates, in `keys` order.
     fn sealed_segment_cands(
-        &self,
-        segs: &[Arc<Segment>],
-        si: usize,
+        seg: &Segment,
         mixed: &[[u8; 32]],
         keys: impl Iterator<Item = usize>,
         ctx: &mut crate::IoCtx<'_>,
     ) -> Result<Vec<(usize, Vec<Fk>)>, StoreError> {
-        let seg = &segs[si];
         if !seg.sealed {
             return Ok(Vec::new());
         }
@@ -840,6 +940,7 @@ impl SegmentedTxHead {
             file_id,
             sealed: false,
             tagged: AtomicBool::new(true),
+            mlt_present: false,
             head: Some(Arc::new(head)),
             loaded_generation: None,
             pack: None,
@@ -930,6 +1031,7 @@ impl SegmentedTxHead {
                 file_id,
                 sealed: true,
                 tagged: AtomicBool::new(true),
+                mlt_present: true,
                 head: None,
                 loaded_generation: None,
                 pack: Some(Arc::new(p.pack)),
@@ -1086,6 +1188,7 @@ impl SegmentedTxHead {
                 file_id: p.file_id,
                 sealed: true,
                 tagged: AtomicBool::new(true),
+                mlt_present: true,
                 head: None,
                 loaded_generation: None,
                 pack: Some(Arc::new(p.pack)),
@@ -1136,6 +1239,7 @@ impl SegmentedTxHead {
                     file_id: last.file_id,
                     sealed: false,
                     tagged: AtomicBool::new(last.tagged.load(Ordering::Relaxed)),
+                    mlt_present: last.mlt_present,
                     head: Some(Arc::new(AddressHead::empty(self.layout))),
                     loaded_generation: None,
                     pack: None,
@@ -1164,6 +1268,9 @@ impl SegmentedTxHead {
                 let mut flags = if s.sealed { FLAG_SEALED } else { 0 };
                 if s.tagged.load(Ordering::Relaxed) {
                     flags |= FLAG_TAGGED;
+                }
+                if s.mlt_present {
+                    flags |= FLAG_MLT;
                 }
                 (
                     s.first_fk,
@@ -1197,17 +1304,24 @@ fn load_trusted_snapshot(
     if !path.is_file() {
         return Ok(None);
     }
-    match AddressHead::open(path) {
-        Ok(h) if h.bits() != layout.bits => {
-            Err(StoreError::Corrupt("tx.head segment layout mismatch"))
-        }
-        Ok(h) if h.snapshot_generation() == Some(count) => Ok(Some(h)),
-        Ok(_) => Ok(None),
-        Err(e) => {
-            rbitcoin_log::warn!("store: tx.head snapshot ignored ({e})");
-            Ok(None)
-        }
+    // The footer decides before any slot is allocated: an image from a
+    // writer that died before its footer commit is generation 0.
+    let image = match SnapshotImage::open(path) {
+        Ok(image) => image,
+        Err(e) => return Ok(ignored_snapshot(&e)),
+    };
+    if image.layout().bits != layout.bits {
+        return Err(StoreError::Corrupt("tx.head segment layout mismatch"));
     }
+    if image.generation() != count {
+        return Ok(None);
+    }
+    Ok(image.load().map_or_else(|e| ignored_snapshot(&e), Some))
+}
+
+fn ignored_snapshot(e: &StoreError) -> Option<AddressHead> {
+    rbitcoin_log::warn!("store: tx.head snapshot ignored ({e})");
+    None
 }
 
 /// Load the open tail when the snapshot footer names `count`. Anything else

@@ -16,8 +16,8 @@ reset, and the cursor fields. Red / Green, and cargo log redirect:
 [`docs/how-we-plan.md`](../../../docs/how-we-plan.md#agent-contract).
 Worktree, push, and poll:
 [ship-pr](../ship-pr/SKILL.md).
-`rearden-grok[bot]` also follows
-[`rearden-vm-HOST.md`](../../../rearden-vm-HOST.md).
+`rearden-grok[bot]` on the operator VM also follows
+`~/.config/rbitcoin-grok/HOST.md` (not in this repo).
 
 One gap, one branch, one PR. Do not merge unless asked.
 

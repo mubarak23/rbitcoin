@@ -488,6 +488,66 @@ async fn listen_onion_loopback_inbound_handshake() {
     assert_eq!(inbound.version, rbitcoin_net::peer::OUR_PROTOCOL_VERSION);
 }
 
+#[tokio::test]
+async fn onion_bind_admission_skips_group_cooldown() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("onion-bind-admission");
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut node = P2PNode::start(
+        listen,
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let ordinary = node.local_addr;
+    let onion = node.add_listen(listen).await.unwrap();
+    node.peers.set_net_perms(NetPermTable {
+        onion_bind: Some(onion),
+        ..Default::default()
+    });
+
+    for port in 40000..40030 {
+        node.peers.register_connecting(
+            SocketAddr::from(([127, 0, 4, 9], port)),
+            ordinary,
+            true,
+            PeerConnType::Inbound,
+        );
+    }
+    assert!(node.peers.try_evict_inbound());
+
+    let mut stream = TcpStream::connect(ordinary).await.unwrap();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0]))
+        .await
+        .expect("the ordinary listener should refuse the connection before handshake")
+        .unwrap();
+    assert_eq!(bytes, 0);
+
+    let stream = TcpStream::connect(onion).await.unwrap();
+    connect_and_handshake_timed(
+        Duration::from_secs(5),
+        stream,
+        Magic::REGTEST,
+        onion,
+        onion,
+        0,
+        false,
+        "/rbitcoin:test/",
+        HandshakePolicy::plain(),
+    )
+    .await
+    .expect("the marked listener should admit the forwarder during the group cooldown");
+    node.shutdown().await;
+}
+
 /// The 2 s redial pass must not stack a dial that is still connecting,
 /// and must not lose the target to one that never finishes. A SOCKS
 /// proxy that accepts and never answers holds the first dial in
@@ -711,18 +771,237 @@ async fn listener_cap_silent_inbound_releases_the_slot() {
         );
     }
     let cap = rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    // The listener drops each connect past the cap at accept, so that
+    // socket reads EOF. Wait until every one of those has, with the cap's
+    // worth of handshakes holding slots.
     let wait = std::time::Instant::now();
-    let mut saw = 0usize;
-    while wait.elapsed() < Duration::from_secs(2) {
+    let mut refused = vec![false; parked.len()];
+    loop {
         let n = node.peers.snapshot().len();
         assert!(n <= cap, "one address held {n} unfinished handshakes");
-        saw = saw.max(n);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (s, r) in parked.iter().zip(refused.iter_mut()) {
+            let mut b = [0u8; 1];
+            *r |= matches!(s.try_read(&mut b), Ok(0));
+        }
+        let closed = refused.iter().filter(|r| **r).count();
+        if n == cap && closed == parked.len() - cap {
+            break;
+        }
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "{n} slots held and {closed} of {} over-cap connects closed",
+            parked.len() - cap
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(saw > 0, "no unfinished handshake took a slot");
     drop(parked);
     node.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node started with `hold_inbound` binds its listener but accepts
+/// nothing until `publish_local_endpoints` installs the permission table and
+/// endpoints. Tor or I2P inbound that arrives while start is still wiring
+/// forwarding comes from loopback; it must be judged as forwarded, not
+/// against the per-source handshake cap (#2099).
+#[tokio::test]
+async fn held_inbound_waits_for_the_forwarding_facts() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    use tokio::net::TcpStream;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("held-inbound");
+    let mut node = P2PNode::start_inner(
+        Some("127.0.0.1:0".parse().unwrap()),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test-held-inbound/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        rbitcoin_net::socks::Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+        true,
+    )
+    .await
+    .unwrap();
+    // An `add_listen` bind is held too: here the marked onion listener.
+    let onion = node
+        .add_listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let n = MAX_INCOMPLETE_INBOUND_PER_ADDR + 2;
+    let mut early = Vec::new();
+    for target in [node.local_addr, onion] {
+        for _ in 0..n {
+            early.push(TcpStream::connect(target).await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        node.peers.snapshot().iter().all(|p| !p.inbound),
+        "nothing is accepted before the endpoints are published"
+    );
+
+    node.peers.set_overlay_loopback_forward(true);
+    node.peers.publish_local_endpoints(
+        node.local_addr.port(),
+        Vec::new(),
+        NetPermTable {
+            onion_bind: Some(onion),
+            ..Default::default()
+        },
+    );
+    let mut inbound = 0;
+    for _ in 0..200 {
+        inbound = node.peers.snapshot().iter().filter(|p| p.inbound).count();
+        if inbound == 2 * n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    node.shutdown().await;
+    assert_eq!(
+        inbound,
+        2 * n,
+        "every early loopback inbound on either listener is admitted as forwarded"
+    );
+}
+
+#[tokio::test]
+async fn marked_onion_listener_ignores_the_ordinary_source_cap() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
+    use tokio::net::TcpStream;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("onion-inbound-limit");
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let mut node = P2PNode::start_with_agent(
+        loopback,
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test-onion-listener/".into(),
+        2,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let ordinary = node.local_addr;
+    let onion = node.add_listen(loopback).await.unwrap();
+    node.peers.set_net_perms(NetPermTable {
+        onion_bind: Some(onion),
+        ..Default::default()
+    });
+
+    let _ordinary_reservations: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
+        .map(|_| {
+            node.peers
+                .try_reserve_incomplete(loopback.ip(), ordinary)
+                .unwrap()
+        })
+        .collect();
+    let handshake = |target| async move {
+        let stream = TcpStream::connect(target).await.unwrap();
+        V2PlainSession::outbound_regtest(stream, "/rbitcoin:test-client/", Duration::from_secs(3))
+            .await
+    };
+    let source_capped = handshake(ordinary).await;
+    let marked = handshake(onion).await;
+    node.shutdown().await;
+    assert!(source_capped.is_err(), "ordinary source cap");
+    marked.expect("marked onion listener has room under the shared inbound limit");
+}
+
+#[test]
+fn marked_onion_reservations_leave_the_forwarder_ip_budget_to_ordinary_tcp() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::{PeerHub, MAX_INCOMPLETE_INBOUND_PER_ADDR};
+
+    let peers = PeerHub::new();
+    let source = "10.0.3.1".parse().unwrap();
+    let ordinary = "10.0.3.2:8333".parse().unwrap();
+    let onion = "10.0.3.2:8334".parse().unwrap();
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(onion),
+        ..Default::default()
+    });
+    let marked = peers.try_reserve_incomplete(source, onion).unwrap();
+    let mut ordinary_reservations: Vec<_> = (0..MAX_INCOMPLETE_INBOUND_PER_ADDR)
+        .map(|_| peers.try_reserve_incomplete(source, ordinary).unwrap())
+        .collect();
+    assert!(peers.try_reserve_incomplete(source, ordinary).is_none());
+    assert!(peers.try_reserve_incomplete(source, onion).is_some());
+    drop(marked);
+    assert!(peers.try_reserve_incomplete(source, ordinary).is_none());
+    drop(ordinary_reservations.pop());
+    assert!(peers.try_reserve_incomplete(source, ordinary).is_some());
+}
+
+#[tokio::test]
+async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
+    use rbitcoin_net::chain::{tiny_regtest_hub_labeled, ChainHub};
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::peers::PeerHub;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use tokio::net::TcpStream;
+    use tokio::sync::{watch, Semaphore};
+    use tokio::time::timeout;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let onion = listener.local_addr().unwrap();
+    let (dir, hub) = tiny_regtest_hub_labeled("onion-shared-inbound-slot");
+    let peers = PeerHub::new();
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(onion),
+        ..Default::default()
+    });
+    peers.set_peer_timeout_secs(10);
+    let inbound_slots = Arc::new(Semaphore::new(1));
+    let occupied = inbound_slots.try_acquire().unwrap();
+    let (stop, stop_rx) = watch::channel(false);
+    let accept = spawn_inbound_accept(
+        listener,
+        onion,
+        ChainHub::into_arc(hub),
+        Arc::clone(&peers),
+        "/rbitcoin:test-onion-slot/".into(),
+        Magic::REGTEST,
+        1,
+        Arc::clone(&inbound_slots),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(Vec::new())),
+        stop_rx,
+    );
+
+    let open_transport = || async {
+        let stream = TcpStream::connect(onion).await.unwrap();
+        timeout(
+            Duration::from_secs(3),
+            V2PlainSession::outbound_bip324(stream),
+        )
+        .await
+        .expect("marked listener answers within the test deadline")
+    };
+    assert!(
+        open_transport().await.is_err(),
+        "the shared slot is occupied"
+    );
+    drop(occupied);
+    let _pending = open_transport().await.expect("the shared slot is free");
+    tokio::time::pause();
+    assert_eq!(inbound_slots.available_permits(), 0, "VERSION is pending");
+    let _released = timeout(Duration::from_secs(11), inbound_slots.acquire())
+        .await
+        .expect("the handshake deadline releases the shared slot")
+        .unwrap();
+    assert!(peers.snapshot().is_empty(), "the timed-out peer is removed");
+
+    stop.send(true).unwrap();
+    accept.await.unwrap();
+    drop(dir);
 }
 
 #[test]
@@ -964,4 +1243,138 @@ async fn dual_stack_inbound_ipv4_keeps_a_mapped_whitelist_grant() {
         Some(true),
         "noban@::ffff:127.0.0.1 on a dual-stack 127.0.0.1 inbound"
     );
+}
+
+/// A full outbound handshake refreshes the row we dialed; an inbound
+/// session leaves its row alone. Both run through a node's real connection
+/// paths, not the registration helper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshakes_refresh_only_outbound_rows() {
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::seeds::AddrMan;
+    use rbitcoin_net::socks::Dialer;
+    use std::sync::Mutex;
+
+    let (_srv_dir, srv_query) =
+        rbitcoin_query::testutil::tiny_query_labeled("handshake-refresh-srv");
+    let srv = P2PNode::start_with_dialer(
+        "127.0.0.1:0".parse().unwrap(),
+        srv_query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:srv/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .expect("server node");
+    let (_cli_dir, cli_query) =
+        rbitcoin_query::testutil::tiny_query_labeled("handshake-refresh-cli");
+    let cli = P2PNode::start_with_dialer(
+        "127.0.0.1:0".parse().unwrap(),
+        cli_query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:cli/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .expect("client node");
+
+    let now = 1_700_000_000u64;
+    cli.peers.set_mock_now(now);
+    let target = rbitcoin_net::NetAddr::from_socket(srv.local_addr);
+    let mut book = AddrMan::new();
+    assert!(book.add_learned_addr_at(target, target, 1_690_000_000, 0, now, 8));
+    let book = Arc::new(Mutex::new(book));
+    cli.peers.set_addrman(Arc::clone(&book));
+
+    let prepared = prepare_outbound_session(
+        DialTarget::from_net(target),
+        None,
+        Magic::REGTEST,
+        cli.local_addr,
+        Arc::clone(&cli.hub),
+        Arc::clone(&cli.peers),
+        cli.user_agent.clone(),
+        Arc::clone(&cli.follow_live),
+        PeerConnType::OutboundFullRelay,
+        Dialer::Direct,
+    )
+    .await
+    .expect("outbound handshake");
+    let live = first_handshaken(cli.peers.clone(), false);
+    let task = tokio::spawn(run_prepared_outbound(prepared));
+    live.await.unwrap().expect("live outbound row");
+    assert_eq!(
+        book.lock().unwrap().last_seen_of(&target),
+        1_690_000_000,
+        "a live outbound is not advertised as just seen"
+    );
+
+    // Inbound: bind a fixed source, put that row in the book, handshake in.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let src = sock.local_addr().unwrap();
+    let src_net = rbitcoin_net::NetAddr::from_socket(src);
+    assert!(book
+        .lock()
+        .unwrap()
+        .add_learned_addr_at(src_net, src_net, 1_690_000_000, 0, now, 8));
+    let watch = first_handshaken(cli.peers.clone(), true);
+    let stream = sock.connect(cli.local_addr).await.unwrap();
+    let hs = rbitcoin_net::peer::connect_and_handshake_timed(
+        Duration::from_secs(5),
+        stream,
+        Magic::REGTEST,
+        src,
+        cli.local_addr,
+        0,
+        false,
+        "/rbitcoin:inbound/",
+        rbitcoin_net::peer::HandshakePolicy::plain(),
+    )
+    .await
+    .expect("inbound handshake");
+    let row = watch.await.unwrap().expect("handshaken inbound row");
+    assert!(row.inbound);
+    assert_eq!(
+        book.lock().unwrap().last_seen_of(&src_net),
+        1_690_000_000,
+        "a live inbound does not refresh its row"
+    );
+
+    // Close the outbound peer: Core `FinalizeNode` refreshes at disconnect.
+    srv.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("outbound session ends")
+        .expect("outbound task")
+        .expect("outbound session result");
+    assert_eq!(
+        book.lock().unwrap().last_seen_of(&target),
+        now as u32,
+        "the outbound row refreshes when the session ends"
+    );
+
+    // Close the inbound peer: an inbound session never refreshes a row.
+    drop(hs);
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while cli.peers.snapshot().iter().any(|p| p.inbound) && std::time::Instant::now() < end {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !cli.peers.snapshot().iter().any(|p| p.inbound),
+        "the inbound session closed before the row-time check"
+    );
+    assert_eq!(
+        book.lock().unwrap().last_seen_of(&src_net),
+        1_690_000_000,
+        "an inbound session never refreshes its row"
+    );
+
+    cli.shutdown().await;
 }

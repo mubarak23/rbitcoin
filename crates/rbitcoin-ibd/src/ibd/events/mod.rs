@@ -176,6 +176,13 @@ pub fn note_header_path(
     height: u32,
     prev: BlockHash,
 ) {
+    // An abandoned header can be announced again by the peer we keep. Its
+    // reply still gets written, but it must not take the path slot at this
+    // height back: a stored reply that continues the cut-back walk tip would
+    // otherwise queue the same body and start the loop over (#1811).
+    if st.unservable.contains(&hash) {
+        return;
+    }
     let tip = hub.tip_height().zip(hub.tip_hash());
     if st.try_set_path_slot(hash, height, prev, tip) {
         st.max_peer_height = st.max_peer_height.max(height);
@@ -199,7 +206,10 @@ fn try_enqueue_ordered_header(
         st.known_headers.insert(hash);
         return false;
     }
-    if st.body.is_rejected(&hash) || st.reorg.invalid.contains(hash.to_byte_array()) {
+    if st.body.is_rejected(&hash)
+        || st.reorg.invalid.contains(hash.to_byte_array())
+        || st.unservable.contains(&hash)
+    {
         return false;
     }
     let prev_ok = st.known_headers.contains(&prev)
@@ -474,9 +484,28 @@ pub fn apply_peer_event(
                 local_addr,
                 from,
                 peer,
+                hub.clock.now_secs(),
             );
         }
-        PeerEvent::Dead { peer, reason } => apply_peer_dead(st, peer_book, peer, reason),
+        PeerEvent::Dead { peer, reason } => {
+            // Core `FinalizeNode` refreshes an outbound full-relay row's
+            // time after the peer is gone. The catch-up slot ending is that
+            // point; the dial success only set the flags.
+            if let Some(s) = st.slots.iter().find(|s| s.id == peer) {
+                if matches!(
+                    s.conn_type,
+                    rbitcoin_net::peers::PeerConnType::OutboundFullRelay
+                        | rbitcoin_net::peers::PeerConnType::Manual
+                ) {
+                    let net = s.net;
+                    peer_book.note_disconnected_addr(
+                        net,
+                        hub.clock.now_secs().min(u64::from(u32::MAX)) as u32,
+                    );
+                }
+            }
+            apply_peer_dead(st, peer_book, peer, reason)
+        }
     }
 }
 
@@ -549,7 +578,7 @@ pub fn run_header_batch(
         HeaderPlan::Resume => {
             let exclude: Vec<[u8; 32]> = {
                 let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-                st.reorg.invalid.iter().collect()
+                super::path::resume_exclude(&st)
             };
             let path = super::path::load_resume_entries(hub, &exclude);
             {
@@ -626,7 +655,9 @@ pub fn plan_header_batch(
         challenger_work_before: st.header_walk.challenger.as_ref().map(|ch| ch.tip.work),
         outer_len: headers.len(),
     };
-    if answer_probe(st, hub, peer, &headers) {
+    if super::header_walk::answer_witness_ask(st, hub, peer, &headers)
+        || answer_probe(st, hub, peer, &headers)
+    {
         return (mark, HeaderPlan::Done);
     }
     if mark.outer_len > 0 {
@@ -713,6 +744,63 @@ pub fn plan_header_reply(
     if super::header_walk::refuse_invalid_linked(st, peer, &headers, linked) {
         return HeaderPlan::Done;
     }
+    // Before the batch is judged: a fork or alternate that starts at an
+    // abandoned header is refused while it stays abandoned. A header the
+    // plan then does not store would be left off the path with a reopen
+    // spent, so it is abandoned again.
+    let reopened = reopen_announced(st, peer, &headers);
+    let hashes: Vec<BlockHash> = headers.iter().map(|h| h.block_hash()).collect();
+    let before = super::header_walk::candidate_tip(st);
+    let challenger = st.header_walk.challenger.clone();
+    let plan = plan_linked(st, hub, peer, ask, headers, linked, inflight);
+    // A candidate that moved onto the batch holds it up to its new tip, at
+    // the soft cap with nothing stored.
+    let after = super::header_walk::candidate_tip(st);
+    let held = match after.filter(|_| after != before) {
+        Some(tip) => hashes
+            .iter()
+            .position(|h| *h == tip)
+            .map_or(&[][..], |at| &hashes[..=at]),
+        None => &[],
+    };
+    // A batch whose reopens are given back is refused through those
+    // headers, so a challenger it recorded through them goes too.
+    if settle_reopens(st, reopened, &plan, held) {
+        st.header_walk.challenger = challenger;
+    }
+    plan
+}
+
+/// Abandon again each header [`reopen_announced`] reopened that neither
+/// `plan` stores nor the walk's candidate `held`, with its record as it was.
+/// True when one was.
+#[doc(hidden)]
+pub fn settle_reopens(
+    st: &mut IbdWorkState,
+    mut reopened: Vec<(BlockHash, super::state::MutatedCopies)>,
+    plan: &HeaderPlan,
+    held: &[BlockHash],
+) -> bool {
+    reopened.retain(|(hash, _)| !held.contains(hash));
+    // A stored plan can keep only a prefix of the batch (`proven_header_prefix`).
+    if let HeaderPlan::Store { headers, .. } = plan {
+        reopened.retain(|(hash, _)| !headers.iter().any(|h| h.block_hash() == *hash));
+    }
+    let closed = !reopened.is_empty();
+    close_reopened(st, reopened);
+    closed
+}
+
+/// [`plan_header_reply`] for a batch past its proof and validity checks.
+fn plan_linked(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    peer: usize,
+    ask: super::header_walk::HeaderAsk,
+    headers: Vec<bitcoin::block::Header>,
+    linked: bool,
+    inflight: super::header_walk::InFlight,
+) -> HeaderPlan {
     let class = super::header_walk::classify_linked(st, hub, ask, &headers, linked);
     let mut headers = headers;
     let keep = match class {
@@ -837,17 +925,45 @@ pub fn apply_block_framed(
     if st.body.is_rejected(&hash) || hub.has_block(&hash) {
         return;
     }
-    let header_fk = if let Some(&fk) = st.header_fks.get(&hash) {
-        fk
-    } else {
-        st.body.mark_missing(hash);
-        return;
-    };
-    let tip_h = hub.tip_height().unwrap_or(0);
     let Some(height) = st.hash_height.get(&hash).copied() else {
         st.body.mark_missing(hash);
         return;
     };
+    let header_fk = match st.header_fks.get(&hash) {
+        Some(&fk) => {
+            st.header_write_misses.remove(&hash);
+            fk
+        }
+        None => {
+            // A recorded sibling's header is not written with its
+            // announcement, and the body cannot be queued without its fk.
+            // Write the 80-byte header here (not the body) and keep going.
+            // A store that keeps refusing it is bounded by
+            // `SIBLING_HEADER_WRITE_TRIES`; the follow-up issue moves this
+            // write to the ibd-header thread so it leaves the drain lock.
+            let Some(header) = header_from_body(&payload, hash) else {
+                st.body.mark_missing(hash);
+                return;
+            };
+            let fks = prepare_header_store(hub, &[header]);
+            match fks.first() {
+                Some(&fk) => {
+                    st.header_fks.insert(hash, fk);
+                    st.header_write_misses.remove(&hash);
+                    fk
+                }
+                None => {
+                    if note_header_write_miss(st, hash) {
+                        abandon_unwritable_sibling(st, hub, hash, height);
+                        return;
+                    }
+                    st.body.mark_missing(hash);
+                    return;
+                }
+            }
+        }
+    };
+    let tip_h = hub.tip_height().unwrap_or(0);
     let write_next = archive_write_next.load(Ordering::Relaxed);
     let tip_hi = tip_h.saturating_add(CONTIG_DENSIFY_AHEAD);
     let densify_hi = write_next.saturating_add(CONTIG_DENSIFY_AHEAD);
@@ -899,6 +1015,15 @@ pub fn apply_block_framed(
     if let Some(feed) = confirm_feed {
         feed.note(height, hash);
     }
+}
+
+/// The header a delivered body carries, when it hashes to `hash`. Decodes the
+/// 80-byte header only; the body itself is not decoded here.
+fn header_from_body(payload: &[u8], hash: BlockHash) -> Option<bitcoin::block::Header> {
+    use bitcoin::consensus::Decodable;
+    let mut cursor = std::io::Cursor::new(payload);
+    let header = bitcoin::block::Header::consensus_decode(&mut cursor).ok()?;
+    (header.block_hash() == hash).then_some(header)
 }
 
 /// Undecodable wire is the sender's block. Any other store refusal stays a
@@ -1017,12 +1142,31 @@ fn answer_probe(
                 linked,
             );
         }
+        // An abandoned header this peer may reopen is not reopened here: this
+        // reply is kept from the walk, so nothing would settle the reopen. The
+        // walk asks the peer again, and its batch reopens the header where a
+        // refused batch gives the reopen back.
+        let ip = st
+            .slots
+            .iter()
+            .find(|s| s.id == peer)
+            .map(|s| s.copy_sender());
+        let reopenable = ip.is_some_and(|ip| {
+            headers.iter().any(|h| {
+                let hash = h.block_hash();
+                st.unservable.contains(&hash)
+                    && st
+                        .mutated_copies
+                        .get(&hash)
+                        .is_some_and(|c| c.may_reopen(ip))
+            })
+        });
         // A header this node has not seen: the peer's chain leaves this one
         // or runs past the path. The walk asks it, as after a block inv.
         let last = headers[headers.len() - 1].block_hash();
         let seen = st.hash_height.contains_key(&last)
             || matches!(hub.query.height_of_hash(&last.to_byte_array()), Ok(Some(_)));
-        if !seen {
+        if reopenable || !seen {
             super::header_walk::note_block_inv(st, peer);
         }
     }
@@ -1146,33 +1290,36 @@ pub fn apply_peer_dead(
 pub fn learn_peer_addrs(
     trust_peer: bool,
     book: &mut AddrMan,
-    addrs: &[rbitcoin_net::NetAddr],
+    addrs: &[(u32, rbitcoin_net::NetAddr)],
     local_addr: SocketAddr,
     source: rbitcoin_net::NetAddr,
     from_peer: usize,
+    now: u64,
 ) {
     if trust_peer {
         return;
     }
-    inject_learned_addrs(book, addrs, local_addr, source, from_peer);
+    inject_learned_addrs(book, addrs, local_addr, source, from_peer, now);
 }
 
 /// Grow the IBD dial book from peer-advertised addresses (getaddr responses).
 ///
 /// `source` is the peer at `from_peer`; its netgroup bounds how much of a
-/// full book it may replace.
+/// full book it may replace. `now` is the node clock; each row keeps its
+/// claimed time, sanitized and charged as `learn_addrv2` does.
 pub fn inject_learned_addrs(
     book: &mut AddrMan,
-    addrs: &[rbitcoin_net::NetAddr],
+    addrs: &[(u32, rbitcoin_net::NetAddr)],
     local_addr: SocketAddr,
     source: rbitcoin_net::NetAddr,
     from_peer: usize,
+    now: u64,
 ) {
     if addrs.is_empty() {
         return;
     }
     let mut added = 0usize;
-    for &a in addrs {
+    for &(time, a) in addrs {
         if a.port() == 0 || rbitcoin_net::netaddr::netaddr_unroutable_gossip(a) {
             continue;
         }
@@ -1180,7 +1327,7 @@ pub fn inject_learned_addrs(
             rbitcoin_net::NetAddr::Ip(s) if s == local_addr => continue,
             _ => {}
         }
-        if book.add_learned_addr(a, source, MAX_PEER_POOL) {
+        if book.add_gossiped_addr(a, source, time, now, MAX_PEER_POOL) {
             tally_learned_addr(&mut added);
         }
     }
@@ -1262,7 +1409,15 @@ pub fn take_confirm_events(
                 st.confirm_stuck_since = None;
                 remove_from_ordered(&mut st.ordered, &mut st.ordered_set, hash);
                 st.body.mark_archived(hash);
+                // A valid copy arrived after all (another peer, or the same
+                // one on retry): this hash is servable and keeps its path.
+                st.unservable.remove(&hash);
+                st.mutated_copies.remove(&hash);
+                st.tip_siblings.retain(|h| *h != hash);
                 let tip = hub.tip_height().unwrap_or(0);
+                // A confirmed block at or above a recorded sibling's height
+                // makes that sibling moot; a walk move does not.
+                super::header_walk::forget_tip_siblings(st, tip);
                 // The write recorded this height. Do not look it up: a fork
                 // promotion can drop `hash_height` first, and a header read
                 // here runs while the coordinator holds `shared`. A rewind
@@ -1447,7 +1602,8 @@ pub(crate) fn note_archived_body_clear(
 
 /// Post-clear reject updates. Skips them when `height` changed hands while
 /// the coordinator lock was down, so the new occupant is not marked missing.
-pub(crate) fn finish_deferred_archived_clear(
+#[doc(hidden)]
+pub fn finish_deferred_archived_clear(
     st: &mut IbdWorkState,
     hub: Option<&rbitcoin_net::chain::ChainHub>,
     item: &DeferredArchivedClear,
@@ -1467,8 +1623,34 @@ pub(crate) fn finish_deferred_archived_clear(
         // `hash` is the block that failed and `sender` sent that copy. The
         // live pending sender may be a replacement's.
         if !retry_tip_child && rbitcoin_net::chain::reject_is_mutated(err) {
-            if let Some(peer) = sender {
-                punish_mutated_sender(st, peer, hash);
+            // A dropped sender is a different peer next round, so only the
+            // copies from peers we keep count toward the abandon bound.
+            let sender_ip = sender
+                .and_then(|id| st.slots.iter().find(|s| s.id == id))
+                .map(|s| s.copy_sender());
+            let dropped = sender.is_some_and(|peer| punish_mutated_sender(st, peer, hash));
+            if dropped {
+                cap_tracked(&mut st.mutated_copies, hash, MUTATED_TRACK_CAP);
+                st.mutated_copies
+                    .entry(hash)
+                    .or_default()
+                    .note_sender(sender_ip);
+            }
+            // The sender is still connected (`-connect` / noban), so the hash
+            // re-opens and is asked for again on every copy. Past
+            // `MUTATED_COPIES_BEFORE_ABANDON` copies no peer we keep can serve
+            // it: stop the re-get and take the header off the path, or
+            // `ordered` never empties and IBD never leaves catch-up (#1811).
+            if !dropped && note_mutated_copy(st, hash, sender_ip) {
+                abandon_mutated(st, hash);
+                if !st.is_on_path(&hash, height) {
+                    super::header_walk::forget_sibling_rows(st, hash);
+                    return;
+                }
+                if let Some(hub) = hub {
+                    super::header_walk::retire_unservable(st, hub, hash, height);
+                }
+                return;
             }
         }
         // A batched soft reject was isolated as a cascade. It landed here on
@@ -1645,24 +1827,181 @@ pub fn bad_prev_parent(
     }
 }
 
+/// Bodies for one hash whose header write produced no fk before the header is
+/// abandoned. Bounds a store that keeps refusing the header; the hash is then
+/// dropped from the sibling lane instead of re-asked forever.
+#[doc(hidden)]
+pub const SIBLING_HEADER_WRITE_TRIES: u8 = 4;
+
+/// Tracked hashes with failed sibling header writes. Bounds the map a peer can
+/// grow.
+const HEADER_WRITE_TRACK_CAP: usize = 256;
+
+/// Count one delivered body whose header could not be written (`None` fk).
+/// True once [`SIBLING_HEADER_WRITE_TRIES`] is reached.
+#[doc(hidden)]
+pub fn note_header_write_miss(st: &mut IbdWorkState, hash: BlockHash) -> bool {
+    cap_tracked(&mut st.header_write_misses, hash, HEADER_WRITE_TRACK_CAP);
+    let misses = st.header_write_misses.entry(hash).or_insert(0);
+    *misses = misses.saturating_add(1);
+    *misses >= SIBLING_HEADER_WRITE_TRIES
+}
+
+/// The header write for `hash` failed its bound. Stop the sibling lane and take
+/// the hash off the path: a planted sibling keeps its slot otherwise, `ordered`
+/// never empties, and the next recorded sibling is never planted.
+#[doc(hidden)]
+pub fn abandon_unwritable_sibling(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    hash: BlockHash,
+    height: u32,
+) {
+    st.unservable.insert(hash);
+    // Abandoned for a failed write, not for mutated copies: an older
+    // mutated-copy record must not let an announcer reopen it.
+    st.mutated_copies.remove(&hash);
+    st.body.stop_reget(hash);
+    st.tip_siblings.retain(|h| *h != hash);
+    st.header_write_misses.remove(&hash);
+    if st.is_on_path(&hash, height) {
+        super::header_walk::retire_unwritable_header(st, hub, hash, height);
+    } else {
+        super::header_walk::forget_sibling_rows(st, hash);
+    }
+}
+
+/// Mutated copies of one hash before its header is abandoned. Three matches
+/// `TIP_CHILD_HALT_AFTER`: one can be a fluke, two a peer still resending the
+/// same bad copy, three means the kept peers that answered cannot serve it.
+/// A peer that sent none of them reopens it ([`reopen_for_announcer`]).
+#[doc(hidden)]
+pub const MUTATED_COPIES_BEFORE_ABANDON: u8 = 3;
+
+/// Tracked hashes with mutated copies. Bounds the map a peer can grow.
+const MUTATED_TRACK_CAP: usize = 256;
+
+/// Make room for one more count without growing past `cap`: drop an arbitrary
+/// tracked hash. A dropped count only costs that hash more retries; it can
+/// never retire a hash that has not been copied that often.
+fn cap_tracked<V>(counts: &mut crate::ibd::state::BlockHashMap<V>, hash: BlockHash, cap: usize) {
+    if counts.len() >= cap && !counts.contains_key(&hash) {
+        if let Some(victim) = counts.keys().next().copied() {
+            counts.remove(&victim);
+        }
+    }
+}
+
+/// Count one mutated body copy for `hash` from a kept peer at `sender`. True
+/// once the abandon limit is reached (see [`MUTATED_COPIES_BEFORE_ABANDON`]).
+///
+/// Dropping a count at the tracking cap only costs retries for that hash; it
+/// can never retire a hash that has not been copied that often.
+pub fn note_mutated_copy(
+    st: &mut IbdWorkState,
+    hash: BlockHash,
+    sender: Option<rbitcoin_net::NetAddr>,
+) -> bool {
+    cap_tracked(&mut st.mutated_copies, hash, MUTATED_TRACK_CAP);
+    let copies = st.mutated_copies.entry(hash).or_default();
+    copies.note(sender);
+    copies.copies >= MUTATED_COPIES_BEFORE_ABANDON
+}
+
+/// A header abandoned for mutated copies (#1811) goes back on the path when
+/// `peer` announces it and sent none of those copies, kept or dropped
+/// (#1992). The peers that did are kept off it by address for one stall window,
+/// on any connection ([`super::header_walk::may_serve`]), so the re-get
+/// goes to `peer`. The count stays: the next mutated copy abandons it again.
+/// At most `MUTATED_REOPENS` reopens per hash keep #1811 bounded. A header
+/// abandoned for another reason stays abandoned.
+pub fn reopen_for_announcer(st: &mut IbdWorkState, peer: usize, hash: BlockHash) {
+    if !st.unservable.contains(&hash) {
+        return;
+    }
+    let Some(ip) = st
+        .slots
+        .iter()
+        .find(|s| s.id == peer)
+        .map(|s| s.copy_sender())
+    else {
+        return;
+    };
+    let Some(copies) = st.mutated_copies.get_mut(&hash) else {
+        return;
+    };
+    let until = super::peer_io::ibd_mono_ms().saturating_add(super::peer_chain::STALL_WINDOW_MS);
+    if copies.take_reopen(ip, until) {
+        st.unservable.remove(&hash);
+    }
+}
+
+/// [`reopen_for_announcer`] for each header `peer` sent. Each reopened hash
+/// comes back with its record as it was, for [`close_reopened`].
+fn reopen_announced(
+    st: &mut IbdWorkState,
+    peer: usize,
+    headers: &[bitcoin::block::Header],
+) -> Vec<(BlockHash, super::state::MutatedCopies)> {
+    let mut reopened = Vec::new();
+    for hdr in headers {
+        let hash = hdr.block_hash();
+        if !st.unservable.contains(&hash) {
+            continue;
+        }
+        let before = st.mutated_copies.get(&hash).copied();
+        reopen_for_announcer(st, peer, hash);
+        if let (false, Some(before)) = (st.unservable.contains(&hash), before) {
+            reopened.push((hash, before));
+        }
+    }
+    reopened
+}
+
+/// Abandon again the headers [`reopen_announced`] reopened, and give back
+/// the reopens it counted.
+fn close_reopened(st: &mut IbdWorkState, reopened: Vec<(BlockHash, super::state::MutatedCopies)>) {
+    for (hash, before) in reopened {
+        abandon_mutated(st, hash);
+        if let Some(copies) = st.mutated_copies.get_mut(&hash) {
+            *copies = before;
+        }
+    }
+}
+
+/// Abandon `hash` for mutated copies: off the path, no re-get, and no ask
+/// lane. A tip+1 sibling is never on the path, so a walk cut does not reach
+/// it; its lane is dropped here or assign keeps asking for a body the peer
+/// always sends mutated, or for a header a refused batch briefly reopened.
+fn abandon_mutated(st: &mut IbdWorkState, hash: BlockHash) {
+    st.unservable.insert(hash);
+    st.body.stop_reget(hash);
+    st.tip_siblings.retain(|h| *h != hash);
+}
+
 /// Core `MaybePunishNodeForBlock` (`BLOCK_MUTATED`): drop the sender and
 /// cool down its address so the re-get goes to another peer. Redial falls
 /// back to a cooling address when no other is dialable. A noban peer stays,
 /// and so does a manual one (`--connect`): Core `MaybeDiscourageAndDisconnect`
 /// never drops a manual peer for misbehavior.
+///
+/// False when the peer is kept (`-connect` / noban), which is the case the
+/// re-get bound in [`note_mutated_copy`] exists for.
 #[doc(hidden)]
-pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash) {
+pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash) -> bool {
     let Some((addr, conn_type)) = st
         .slots
         .iter()
         .find(|s| s.id == peer && s.alive)
         .map(|s| (s.addr, s.conn_type))
     else {
-        return;
+        // The slot is gone: this copy is a stale answer from a peer that is
+        // no longer kept, so it does not count toward the abandon bound.
+        return true;
     };
     if conn_type == rbitcoin_net::peers::PeerConnType::Manual {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing manually connected peer");
-        return;
+        return false;
     }
     // IBD dials outbound only. A bind address only matters for inbound
     // (`-whitebind`), so the peer address fills that slot.
@@ -1673,10 +2012,11 @@ pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash
     });
     if noban {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing noban peer");
-        return;
+        return false;
     }
     warn!("ibd: peer[{peer}] sent mutated block {hash}; dropping peer");
     disconnect_peer(st, peer);
+    true
 }
 
 fn apply_tip_child_bad_prev(
@@ -1819,6 +2159,7 @@ pub fn apply_consensus_invalid_reject(
     }
     st.body.mark_rejected(hash);
     st.reorg.invalid.mark(hash.to_byte_array());
+    st.tip_siblings.retain(|h| *h != hash);
     if let Some(h) = hub {
         // The failure goes to disk before the retired walk does: a walk saved
         // with its failure lost would resume onto the invalid chain, and

@@ -1,12 +1,25 @@
 //! A listening port stays ours against a `SO_REUSEADDR` socket (Core #36169,
 //! #36305).
 
-use std::net::Ipv4Addr;
 #[cfg(windows)]
 use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rbitcoin_net::listen::bind_tcp;
 use tokio::net::TcpSocket;
+
+#[tokio::test]
+async fn ipv6_wildcard_probe_matches_bound_listener() {
+    if TcpSocket::new_v6().is_err() {
+        return;
+    }
+    let listener = bind_tcp((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+    let bound_accepts_ipv4 = !socket2::SockRef::from(&listener).only_v6().unwrap();
+    assert_eq!(
+        rbitcoin_net::listen::ipv6_wildcard_accepts_ipv4().unwrap(),
+        bound_accepts_ipv4
+    );
+}
 
 /// Windows only: a default listener there lets a `SO_REUSEADDR` socket from
 /// the same user bind a specific address on its wildcard port. BSD allows

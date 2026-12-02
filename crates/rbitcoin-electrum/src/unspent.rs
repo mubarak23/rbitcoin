@@ -9,28 +9,51 @@ use rbitcoin_store::script_hash;
 use std::sync::Arc;
 
 /// Confirmed SH UTXOs plus mempool funding, minus mempool spends (Electrum rules).
+/// A non-empty list is refused while the pool is not settled: a coin whose
+/// spend was disconnected and is not back in the mempool would read unspent.
+/// `settled` is that check, [`rbitcoin_net::require_settled`] against a
+/// [`rbitcoin_net::pool_settle`] sampled before any view the read uses was
+/// pinned.
 pub fn scripthash_utxos_with_mempool_slot(
     query: &Query,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
+    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let mut out = query.scripthash_listunspent_slot(sh, slot)?;
-    overlay_mempool_utxos(&mut out, mempool, sh);
+    settled_overlay(&mut out, mempool, sh, settled)?;
     Ok(out)
 }
 
 /// Slot UTXOs at a caller-pinned view, then the same mempool overlay.
+/// `settled` checks a sample taken before `view` was pinned: a read that
+/// waited out a connect must pin the tip that connect left.
 pub fn scripthash_utxos_with_mempool_slot_in(
     query: &Query,
     mempool: Option<&MempoolHub>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
     view: &ChainView,
+    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let mut out = query.scripthash_listunspent_slot_in(sh, slot, view)?;
-    overlay_mempool_utxos(&mut out, mempool, sh);
+    settled_overlay(&mut out, mempool, sh, settled)?;
     Ok(out)
+}
+
+/// [`overlay_mempool_utxos`], then refuse a non-empty list `settled` refuses.
+fn settled_overlay(
+    out: &mut Vec<ScriptHashUtxo>,
+    mempool: Option<&MempoolHub>,
+    sh: &[u8; 32],
+    settled: impl FnOnce() -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    overlay_mempool_utxos(out, mempool, sh);
+    if out.is_empty() {
+        return Ok(());
+    }
+    settled()
 }
 
 #[doc(hidden)]
@@ -85,7 +108,8 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
     script_hash(script) == *sh && !rbitcoin_consensus::policy::is_unspendable(script)
 }
 
-/// Esplora `mempool_stats` for a scripthash (same funding/spend loops as listunspent).
+/// Esplora `mempool_stats` for a scripthash (the funding/spend loops of
+/// [`overlay_mempool_utxos`]; the settle check is the caller's).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MempoolShStats {
     pub tx_count: u32,

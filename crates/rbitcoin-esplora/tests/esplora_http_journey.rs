@@ -954,20 +954,25 @@ async fn esplora_max_connections_spans_every_route() {
     q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = MAX;
-    let handle = run_esplora(cfg, Arc::new(q), None)
+    // A GET /blocks takes a listener slot, then waits on the one store
+    // permit the test holds. A stalled body no longer holds a slot: it is
+    // read before the request is admitted.
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
     let addr = handle.local_addr;
 
-    // A POST /tx whose body never arrives holds its slot in the extractor.
     let mut held = Vec::new();
     for _ in 0..MAX {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n";
+        let req = "GET /blocks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         stream.write_all(req.as_bytes()).await.unwrap();
         held.push(stream);
     }
-    // Every held POST has a slot before the GET starts. A late POST must
+    // Every held GET has a slot before the probe starts. A late holder must
     // not be the request that bumps `waiting`.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -976,9 +981,9 @@ async fn esplora_max_connections_spans_every_route() {
             break;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "stalled POSTs did not fill the listener");
+        assert!(!left.is_zero(), "held GETs did not fill the listener");
         if tokio::time::timeout(left, notified).await.is_err() {
-            panic!("stalled POSTs did not fill the listener");
+            panic!("held GETs did not fill the listener");
         }
     }
     let before = handle.admit.waiting();
@@ -1002,8 +1007,9 @@ async fn esplora_max_connections_spans_every_route() {
         }
     }
     let tip = get;
-    // Freeing one slot serves that same request.
-    drop(held.pop());
+    // Releasing the store permit lets the held requests finish, and a freed
+    // slot serves that same request.
+    drop(store);
     let (st, body) = tokio::time::timeout(Duration::from_secs(10), tip)
         .await
         .expect("a freed slot serves the waiting request")
@@ -1022,17 +1028,23 @@ async fn esplora_request_timeout_covers_the_wait_for_a_slot() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = 1;
     cfg.limits.idle_timeout = Duration::from_secs(1);
-    let handle = run_esplora(cfg, Arc::new(q), None)
+    // A GET /blocks takes a listener slot, then waits on the one store
+    // permit the test holds. A stalled body no longer holds a slot: it is
+    // read before the request is admitted.
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
     let addr = handle.local_addr;
 
-    // Five POST /tx whose bodies never arrive queue for the one slot; each
-    // holds it until the timeout once admitted.
+    // Five GET /blocks queue for the one slot; each holds it until the
+    // timeout once admitted.
     let mut held = Vec::new();
     for _ in 0..5 {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n";
+        let req = "GET /blocks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         stream.write_all(req.as_bytes()).await.unwrap();
         held.push(stream);
         let want = held.len();
@@ -1089,13 +1101,19 @@ async fn dropped_admit_waiter_clears_waiting() {
     q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = 1;
-    let handle = run_esplora(cfg, Arc::new(q), None)
+    // A GET /blocks takes a listener slot, then waits on the one store
+    // permit the test holds. A stalled body no longer holds a slot: it is
+    // read before the request is admitted.
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
     let addr = handle.local_addr;
 
     let mut held = TcpStream::connect(addr).await.unwrap();
-    held.write_all(b"POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n")
+    held.write_all(b"GET /blocks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1105,9 +1123,9 @@ async fn dropped_admit_waiter_clears_waiting() {
             break;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "stalled POST did not take the listener slot");
+        assert!(!left.is_zero(), "held GET did not take the listener slot");
         if tokio::time::timeout(left, notified).await.is_err() {
-            panic!("stalled POST did not take the listener slot");
+            panic!("held GET did not take the listener slot");
         }
     }
     let before = handle.admit.waiting();
@@ -1195,10 +1213,12 @@ async fn tx_routes(addr: SocketAddr, txid: &str) -> Vec<(String, u16, String)> {
 }
 
 /// A transaction that was in a block, is no longer on the active chain, and is
-/// not in the mempool is gone: 404 on every `/tx/:txid` route. It answers
-/// `confirmed: false` only while the mempool holds it.
+/// not in the mempool is gone: 404 on every `/tx/:txid` route that returns
+/// the transaction. On `/status` it answers `200 {"confirmed":false}`, as a
+/// txid that is neither stored nor in the mempool does, and as electrs does
+/// for both.
 #[tokio::test(flavor = "current_thread")]
-async fn reorged_out_tx_is_404_unless_the_mempool_holds_it() {
+async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
@@ -1294,15 +1314,27 @@ async fn reorged_out_tx_is_404_unless_the_mempool_holds_it() {
         .connect_block(Height(h), &alt, &[alt_cb, stored_spend(&other, cbs[0])])
         .unwrap();
 
-    let (st, _) = http_get(pad.addr, &format!("/tx/{}/status", ids[0])).await;
-    assert_eq!(st, 404, "conflicted, not in the mempool");
     for id in &ids {
         for (path, st, body) in tx_routes(pad.addr, id).await {
-            assert_eq!(st, 404, "reorged out, not in the mempool: {path}: {body}");
+            if path.ends_with("/status") {
+                assert_eq!(
+                    (st, body.as_str()),
+                    (200, r#"{"confirmed":false}"#),
+                    "reorged out, not in the mempool: {path}"
+                );
+            } else {
+                assert_eq!(st, 404, "reorged out, not in the mempool: {path}: {body}");
+            }
         }
     }
-    let (st, body) = http_get(pad.addr, &format!("/tx/{}/status", "ee".repeat(32))).await;
-    assert_eq!((st, body.as_str()), (404, "Not Found"));
+    let unknown = "ee".repeat(32);
+    for (path, st, body) in tx_routes(pad.addr, &unknown).await {
+        if path.ends_with("/status") {
+            assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
+        } else {
+            assert_eq!((st, body.as_str()), (404, "Not Found"), "never seen: {path}");
+        }
+    }
 
     // The mempool takes the non-conflicting one back: pending, not gone.
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&dropped).as_bytes()).await;
@@ -1323,13 +1355,17 @@ async fn reorged_out_tx_is_404_unless_the_mempool_holds_it() {
     let full: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(full["status"]["confirmed"], false, "{body}");
     // The conflicted one stays gone.
-    let (st, _) = http_get(pad.addr, &format!("/tx/{}/status", ids[0])).await;
+    let (st, body) = http_get(pad.addr, &format!("/tx/{}/status", ids[0])).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
+    let (st, _) = http_get(pad.addr, &format!("/tx/{}", ids[0])).await;
     assert_eq!(st, 404);
 
     // A pinned `asof` view never reads the mempool, so it keeps its answer.
     let asof = block_hash_hex(&pad.hashes[0]);
     let (st, body) = http_get(pad.addr, &format!("/tx/{}/status?asof={asof}", ids[1])).await;
     assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
+    let (st, _) = http_get(pad.addr, &format!("/tx/{unknown}/status?asof={asof}")).await;
+    assert_eq!(st, 404, "asof never answers for a txid the store never saw");
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -1365,6 +1401,70 @@ async fn reorg_pad(
         pad.connect(Vec::new());
     }
     (dir, pad, handle)
+}
+
+/// On a pruned node the by-txid batch serves a pruned tx as the same
+/// partial `GET /tx` gives, and still lists every other found tx: a pruned
+/// spend, a pruned coinbase, and a live child of the pruned spend.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
+    use bitcoin::hashes::Hash;
+    let (dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
+    let spend = spend_tx(&pad, 0);
+    let spend_id = spend.compute_txid().to_byte_array();
+    pad.connect(vec![stored_spend(&spend, pad.cbs[0])]);
+    while pad.hashes.len() < 420 {
+        pad.connect(vec![]);
+    }
+    let mut child = spend_tx(&pad, 0);
+    child.input[0].previous_output = bitcoin::OutPoint {
+        txid: spend.compute_txid(),
+        vout: 0,
+    };
+    child.output.truncate(1);
+    child.output[0].value = bitcoin::Amount::from_sat(20_0000_0000 - 1_000);
+    let child_id = child.compute_txid().to_byte_array();
+    pad.connect(vec![stored_spend(&child, spend_id)]);
+    pad.q.set_prune_seqsigwit(true).unwrap();
+    pad.q.apply_prune_seqsigwit_tip().unwrap();
+
+    let ids = [spend_id, pad.cbs[0], [0x11; 32], child_id];
+    let hex: Vec<String> = ids.iter().map(|id| format!("\"{}\"", block_hash_hex(id))).collect();
+    let body = format!("[{}]", hex.join(","));
+    let resp = rbitcoin_esplora::internal::post_internal_txs(
+        State(app_state(&pad)),
+        axum::body::Bytes::from(body),
+    )
+    .await;
+    let st = resp.status();
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(st, 200, "pruned by-txid batch: {text}");
+    let rows: Value = serde_json::from_str(&text).unwrap();
+    let got: Vec<_> = rows.as_array().unwrap().iter().map(|r| r["txid"].clone()).collect();
+    let want_ids = [spend_id, pad.cbs[0], child_id];
+    let want: Vec<Value> = want_ids
+        .iter()
+        .map(|id| Value::from(block_hash_hex(id)))
+        .collect();
+    assert_eq!(got, want, "{text}");
+    assert_eq!(rows[0]["pruned"], true, "the spend is pruned: {text}");
+    assert_eq!(rows[1]["pruned"], true, "the coinbase is pruned: {text}");
+    assert_eq!(rows[1]["vin"][0]["is_coinbase"], true, "{text}");
+    assert!(rows[2].get("pruned").is_none(), "the child is live: {text}");
+    assert_eq!(rows[2]["vin"][0]["txid"], block_hash_hex(&spend_id), "{text}");
+    for (row, id) in rows.as_array().unwrap().iter().zip(&want_ids) {
+        let (st, one) = http_get(pad.addr, &format!("/tx/{}", block_hash_hex(id))).await;
+        assert_eq!(st, 200, "{one}");
+        let one: Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(&one, row, "batch row matches GET /tx");
+    }
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-output spend of coinbase `cb`.
@@ -1449,6 +1549,7 @@ fn app_state(pad: &HttpPad) -> AppState {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
         send_stall: Duration::from_secs(120),
     }
 }
@@ -1512,8 +1613,8 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
 /// While a connect, disconnect or reorg holds the pool (`template_hold`, odd
 /// settle generation), a transaction of a disconnected block is neither
 /// confirmed nor in the mempool yet. Every tx route answers 503 for it, not
-/// the 404 that tells a client the tx was dropped, and 404 once the pool has
-/// settled.
+/// the answer for a dropped tx, and once the pool has settled the routes
+/// that return the transaction answer 404 and `/status` `confirmed: false`.
 #[tokio::test(flavor = "current_thread")]
 async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
     let (dir, mut pad, handle) = reorg_pad("reorg-window").await;
@@ -1522,29 +1623,195 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
     pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
     pad.q.disconnect_tip().unwrap();
 
+    // Past the wait bound: a hold this long is answered 503.
+    pad.hub.set_settle_wait_max(std::time::Duration::ZERO);
     let hold = pad.hub.template_hold();
     for (path, st, body) in tx_routes(pad.addr, &id).await {
         assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
     }
-    // A txid the store never saw is a plain 404 at any time.
-    let (st, _) = http_get(pad.addr, &format!("/tx/{}/status", "ee".repeat(32))).await;
-    assert_eq!(st, 404);
+    // A txid the store never saw is unconfirmed at any time.
+    let (st, body) = http_get(pad.addr, &format!("/tx/{}/status", "ee".repeat(32))).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
     drop(hold);
     for (path, st, body) in tx_routes(pad.addr, &id).await {
-        assert_eq!((st, body.as_str()), (404, "Not Found"), "{path}");
+        if path.ends_with("/status") {
+            assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");
+        } else {
+            assert_eq!((st, body.as_str()), (404, "Not Found"), "{path}");
+        }
     }
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `tx_status` reads the status on the view it pinned and asks the mempool
-/// only for an unconfirmed answer. A tip change after the row was found must
-/// not turn into `200 {"confirmed":false}` for a tx the mempool lacks: it is a
-/// 404 once the pool is unchanged, and a 503 when the pool moved since the
-/// request began.
+/// In the same window the disconnected spend of a coin is neither confirmed
+/// nor back in the mempool. Outspends and the script's UTXO list answer 503
+/// instead of calling the coin unspent, and answer once the pool settles.
 #[tokio::test(flavor = "current_thread")]
-async fn status_of_a_tx_dropped_mid_request_is_never_200_unconfirmed() {
+async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
+    let (dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
+    let tx = spend_tx(&pad, 0);
+    use bitcoin::hashes::Hash;
+    let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
+    let sh = hex_encode(script_hash(&[0x51]));
+    pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
+    pad.q.disconnect_tip().unwrap();
+    let routes = [
+        format!("/tx/{cb}/outspend/0"),
+        format!("/tx/{cb}/outspends"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/scripthash/{sh}"),
+    ];
+
+    pad.hub.set_settle_wait_max(std::time::Duration::ZERO);
+    let hold = pad.hub.template_hold();
+    for path in &routes {
+        let (st, body) = http_get(pad.addr, path).await;
+        assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+    }
+    drop(hold);
+    let (st, body) = http_get(pad.addr, &routes[0]).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"spent":false}"#));
+    let (st, body) = http_get(pad.addr, &routes[2]).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(&cb), "the coin is back: {body}");
+
+    pad.hub.admit(&tx).expect("the spend re-enters the pool");
+    let (st, body) = http_get(pad.addr, &routes[0]).await;
+    assert_eq!(st, 200, "{body}");
+    let slot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(slot["spent"], true, "{body}");
+    assert_eq!(slot["status"]["confirmed"], false, "{body}");
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read at a named block (`?asof=`) answers from that block and never meets
+/// the pool, so a connect hold does not make it wait.
+#[tokio::test(flavor = "current_thread")]
+async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
+    use bitcoin::hashes::Hash;
+    let (dir, pad, handle) = reorg_pad("asof-hold").await;
+    let asof = block_hash_hex(&pad.hashes[pad.hashes.len() - 1]);
+    let sh = hex_encode(script_hash(&[0x51]));
+    let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
+    for path in [
+        format!("/scripthash/{sh}/utxo?asof={asof}"),
+        format!("/scripthash/{sh}?asof={asof}"),
+        format!("/tx/{cb}/outspend/0?asof={asof}"),
+        format!("/tx/{cb}/outspends?asof={asof}"),
+        format!("/tx/{cb}/status?asof={asof}"),
+    ] {
+        let hold = pad.hub.template_hold();
+        let t0 = std::time::Instant::now();
+        let (st, body) = http_get(pad.addr, &path).await;
+        let took = t0.elapsed();
+        drop(hold);
+        assert_eq!(st, 200, "{path}: {body}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "{path} waited out the hold: {took:?}"
+        );
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `/utxo` read that arrives while a connect holds the pool waits, then
+/// pins the tip that connect left. Pinning first and waiting after joined the
+/// old tip's coins with the new pool, so a coin spent in the connected block
+/// read unspent (#2147 review).
+#[tokio::test(flavor = "current_thread")]
+async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
+    use bitcoin::hashes::Hash;
+    let (dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
+    let tx = spend_tx(&pad, 0);
+    let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
+    let path = format!("/scripthash/{}/utxo", hex_encode(script_hash(&[0x51])));
+    let (st, body) = http_get(pad.addr, &path).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(&cb), "the coin is unspent before: {body}");
+
+    let hub = Arc::clone(&pad.hub);
+    let hold = hub.template_hold();
+    let addr = pad.addr;
+    let read = tokio::spawn(async move { http_get(addr, &path).await });
+    // The read parks in its settle wait on a blocking thread.
+    let t0 = std::time::Instant::now();
+    while hub.settle_waiters() == 0 {
+        assert!(
+            !read.is_finished() && t0.elapsed() < std::time::Duration::from_secs(5),
+            "the read did not park in its settle wait"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
+    drop(hold);
+    let (st, body) = read.await.unwrap();
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        !body.contains(&cb),
+        "a coin spent in the connected block read unspent: {body}"
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block connected after the view was pinned spends the coin above the
+/// view, and its spend has already left the pool. An outspend read on that
+/// view once the pool has settled again is a 503, not unspent.
+#[cfg(all(unix, debug_assertions))]
+#[tokio::test(flavor = "current_thread")]
+async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_esplora::handlers::write_outspends;
+    let (dir, pad, handle) = reorg_pad("outspend-after-pin").await;
+    let tx = spend_tx(&pad, 0);
+    let cb = pad.cbs[0];
+    let settle0 = pad.hub.pool_settle_gen();
+    let view = pad.q.pin_chain_view().unwrap().expect("tip");
+    let h = u32::try_from(pad.hashes.len()).unwrap();
+    let (header, coinbase_tx) = coinbase(h, pad.tip_fk, pad.hashes.last().copied());
+    let txs = vec![coinbase_tx, stored_spend(&tx, cb)];
+    let (q, hub) = (Arc::clone(&pad.q), Arc::clone(&pad.hub));
+    rbitcoin_esplora::internal::set_outspends_pin_hook_for_test(
+        &pad.q,
+        Box::new(move || {
+            let hold = hub.template_hold();
+            q.connect_block(Height(h), &header, &txs).unwrap();
+            drop(hold);
+        }),
+    );
+    let outpoint = format!("{}:0", display_txid(bitcoin::Txid::from_byte_array(cb)));
+    let resp = rbitcoin_esplora::internal::post_outspends_by_outpoint(
+        State(app_state(&pad)),
+        Bytes::from(json!([outpoint]).to_string()),
+    )
+    .await;
+    assert_eq!(resp.status(), 503);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"chain view moved");
+
+    let mut body = Vec::new();
+    let err = write_outspends(&mut body, &pad.q, Some(&pad.hub), &cb, 1, Some(&view), settle0)
+        .expect_err("outspends on the pinned view");
+    assert_eq!(err.to_string(), "chain view moved", "{err}");
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `tx_status` reads the status on the view it pinned and asks the mempool
+/// only for an unconfirmed answer. A tx dropped after the row was found is
+/// `200 {"confirmed":false}` once the pool is unchanged, as any txid the
+/// mempool lacks, and a 503 when the pool moved since the request began.
+#[tokio::test(flavor = "current_thread")]
+async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
     let (dir, mut pad, handle) = reorg_pad("status-mid-request").await;
     let st = app_state(&pad);
     let ran = std::cell::Cell::new(0u32);
@@ -1562,7 +1829,11 @@ async fn status_of_a_tx_dropped_mid_request_is_never_200_unconfirmed() {
         ran.set(ran.get() + 1);
         q.disconnect_tip().unwrap();
     });
-    assert_eq!(resp.status(), 404, "gone, pool unchanged");
+    assert_eq!(resp.status(), 200, "gone, pool unchanged");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), br#"{"confirmed":false}"#);
     forget_tip(&mut pad);
 
     // The pool moves (a disconnect holds and releases it) in the same gap.

@@ -209,7 +209,7 @@ Wasabi's RPC filter path is above. These are different:
 | Client | What it needs | On this node |
 |--------|---------------|--------------|
 | bitcoinj wallets (Schildbach Bitcoin Wallet, older Mycelium) | P2P v1 and BIP37 bloom filters (`filterload`) | P2P is BIP324 v2, except a `v1@` listener for a local indexer. `filterload` disconnects the peer. |
-| LND Neutrino, Zeus embedded LND in Neutrino mode | BIP157 to a peer | Filters are served with `--block-filter-index`. Neutrino does not speak v2, so it cannot connect. Detail: [`lightning.md`](./lightning.md#neutrino). |
+| LND Neutrino, Zeus embedded LND in Neutrino mode | BIP157 to a peer | Filters are served with `--block-filter-index`. Neutrino does not speak v2, so it cannot use the public listener. A private `v1@` bind can serve it locally. Detail: [`lightning.md`](./lightning.md#neutrino). |
 
 ## Hardware-wallet apps
 

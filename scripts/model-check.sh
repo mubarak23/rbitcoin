@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Model-checked concurrency. loom explores claim order, the UTXO view stamp,
-# the Class C sequence counter, and Class C flush exclusion. shuttle runs
+# the Class C sequence counter, Class C flush exclusion, and a failed
+# scripthash publish against `flush`. shuttle runs
 # the script-pool idle turn.
 # The engine is a `--cfg`, not a feature, so each engine builds in its own
 # target dir (TESTING.md, Artifact silos).

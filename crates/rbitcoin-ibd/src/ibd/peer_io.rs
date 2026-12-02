@@ -80,7 +80,8 @@ pub enum PeerEvent {
     Addrs {
         peer: usize,
         from: rbitcoin_net::NetAddr,
-        addrs: Vec<rbitcoin_net::NetAddr>,
+        /// `(claimed time, address)` as gossiped; the time is untrusted.
+        addrs: Vec<(u32, rbitcoin_net::NetAddr)>,
     },
     /// Peer failed or closed.
     Dead {
@@ -397,6 +398,21 @@ impl PeerSlot {
     /// Alive and not paused: assign may send this peer block getdata.
     pub fn takes_block_requests(&self) -> bool {
         self.alive && self.block_download_paused_until.is_none()
+    }
+
+    /// Who this peer is for mutated-copy records: its network address without
+    /// the port, so a reconnect from a new port is the same sender. An onion,
+    /// I2P or `--proxy` peer has no socket address (`addr` is `0.0.0.0`), so
+    /// its own address keeps it apart from every other overlay peer.
+    pub fn copy_sender(&self) -> rbitcoin_net::NetAddr {
+        use rbitcoin_net::NetAddr;
+        match self.net {
+            NetAddr::Ip(s) => NetAddr::Ip(SocketAddr::new(s.ip().to_canonical(), 0)),
+            NetAddr::Onion { pk, .. } => NetAddr::Onion { pk, port: 0 },
+            NetAddr::I2p { dest, .. } => NetAddr::I2p { dest, port: 0 },
+            NetAddr::Cjdns { ip, .. } => NetAddr::Cjdns { ip, port: 0 },
+            NetAddr::Name { id, .. } => NetAddr::Name { id, port: 0 },
+        }
     }
 
     /// Assign may ask this peer for `hash`: it takes block requests and did
@@ -1368,14 +1384,14 @@ pub async fn spawn_peer(
     })
 }
 
-/// IPv4/IPv6 sockets that advertise full/limited network **and** `P2P_V2`.
+/// IPv4/IPv6 rows that advertise full/limited network **and** `P2P_V2`.
 #[doc(hidden)]
 pub fn net_addrs_from_addr(
     list: &[(u32, bitcoin::p2p::address::Address)],
-) -> Vec<rbitcoin_net::NetAddr> {
+) -> Vec<(u32, rbitcoin_net::NetAddr)> {
     socket_addrs_from_addr(list)
         .into_iter()
-        .map(rbitcoin_net::NetAddr::from_socket)
+        .map(|(time, sa)| (time, rbitcoin_net::NetAddr::from_socket(sa)))
         .collect()
 }
 
@@ -1383,7 +1399,7 @@ pub fn net_addrs_from_addr(
 #[doc(hidden)]
 pub fn net_addrs_from_addrv2(
     list: &[bitcoin::p2p::address::AddrV2Message],
-) -> Vec<rbitcoin_net::NetAddr> {
+) -> Vec<(u32, rbitcoin_net::NetAddr)> {
     let mut out = Vec::with_capacity(list.len().min(32));
     for a in list {
         if !services_useful_for_ibd(a.services) {
@@ -1394,23 +1410,26 @@ pub fn net_addrs_from_addrv2(
         };
         match addr {
             rbitcoin_net::NetAddr::Ip(sa) if !usable_dial_addr(&sa) => {}
-            ok => out.push(ok),
+            ok => out.push((a.time, ok)),
         }
     }
     out
 }
 
-/// IPv4/IPv6 sockets that advertise full/limited network **and** `P2P_V2`.
+/// IPv4/IPv6 sockets that advertise full/limited network **and** `P2P_V2`,
+/// with the time each row claimed.
 #[doc(hidden)]
-pub fn socket_addrs_from_addr(list: &[(u32, bitcoin::p2p::address::Address)]) -> Vec<SocketAddr> {
+pub fn socket_addrs_from_addr(
+    list: &[(u32, bitcoin::p2p::address::Address)],
+) -> Vec<(u32, SocketAddr)> {
     let mut out = Vec::with_capacity(list.len().min(32));
-    for (_ts, a) in list {
+    for (ts, a) in list {
         if !services_useful_for_ibd(a.services) {
             continue;
         }
         if let Ok(sa) = a.socket_addr() {
             if usable_dial_addr(&sa) {
-                out.push(sa);
+                out.push((*ts, sa));
             }
         }
     }

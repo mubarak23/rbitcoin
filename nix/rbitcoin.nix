@@ -20,6 +20,7 @@
   lib,
   craneLib,
   pkg-config,
+  cmake,
   stdenv,
   # pkgsStatic is cross-like: build scripts need the *build* platform cc.
   buildPackages,
@@ -129,10 +130,11 @@ let
   commonArgs = {
     inherit src;
     pname = "rbitcoin";
-    version = "0.9.99";
+    version = "0.10.99";
     strictDeps = true;
     nativeBuildInputs = [
       pkg-config
+      cmake
       # Prefer build-platform cc on PATH so cargo's default `cc` for build
       # scripts is dynamic gnu when cross/static.
       buildCc

@@ -98,8 +98,9 @@ Clean smoke:
 | `--datadir-hdd` | `datadir_hdd=` | **off** — main datadir is rotating media. The node does not probe the device. On: each Class A body stem is its own pwrite wave; the write thread holds the spindle across those pwrites. Spend annotate does not. The spend delta checkpoint's folds do not take it. `tx.head` insert starts after annotate. Lookup and load wait before each bulk read. Script threads, RPC, scripthash extract, and the index builder do not. Off keeps one shared wave and overlaps the head insert. When `--store-read-budget` is omitted or `0`, this also selects 1 API store read |
 | `--prune-seqsigwit-ram-threshold-bytes N` | `prune_seqsigwit_ram_threshold_bytes=` | `268435456` (256 MiB). `0` keeps nothing in RAM: every height, including tiny IBD blocks, is read from its file |
 | `--electrum-max-subs N` | `electrum_max_subs=` | **10000** — `blockchain.scripthash.subscribe` per Electrum connection (>= 1). Wallets subscribe every receive/change address up to their gap limit. |
+| `--electrum-idle-timeout SECS` | `electrum_idle_timeout=` | **600** — an Electrum connection that sends no request for SECS is closed (1 to 86400). Pushes to it do not count, so a wallet that subscribes and waits must ping within SECS. Writes to a client that stops reading still stall out at 120 s. NixOS `services.rbitcoin.electrum.idleTimeout` (null omits the flag) |
 | `--electrum-max-sp-subs N` | `electrum_max_sp_subs=` | **16** — `blockchain.silentpayments.subscribe` addresses per Electrum connection (>= 1). One address is one Silent Payments wallet. Each scans every new block, and each subscribe may scan the chain from its start. |
-| `--max-sh-creates N` | `max_sh_creates=` | **10000** — unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A page that closes before reading every create still returns; a full newest-first page or a `from_height` window takes the cap. |
+| `--max-sh-creates N` | `max_sh_creates=` | **10000** — unpaged SH join above N is refused (503 / JSON-RPC error). **0** is unlimited. A height-ascending page that closes before reading every create still returns, and so does a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a `from_height` window, take the cap and, above it, are refused. |
 | `--heavy-sh-creates N` | `heavy_sh_creates=` | **10000**: an unpaged SH join above N waits until no other such join runs, across every Electrum and Esplora client. **0** turns the wait off. Matters once `--max-sh-creates` is raised above it. NixOS `services.rbitcoin.heavyShCreates` (null omits the flag) |
 | `--sp-tweaks` | `sp_tweaks=` | **off** — thin BIP-352 tweak index (`sp_tweaks.*`). IBD seals it from the taproot origin when the flag is on from the start. A later enable still materializes after catch-up on `rbtc-idx-wb` (with block filters, one read of Class A). New tips are sealed on the confirm write thread once the watermark has caught the chain. Heights not yet sealed are served by the naive walk. With `--prune-seqsigwit`, a later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still in the last 288 blocks. It is refused when the watermark does not already cover every height that has been dropped or will be dropped. Prune can be turned on after the index is built when that watermark already covers every height the cut will drop. Confirm then seals tweaks from the wire block even when the filter watermark is behind. Omitting this flag while the index files exist and `--prune-seqsigwit` is on logs how many blocks remain before the index cannot be enabled again. A caught-up index has 288. The error that refuses prune over a short index says to delete `store/sp_tweaks.idx` and `store/sp_tweaks.body`, or to catch the index up without `--prune-seqsigwit` and then turn prune on. An unpruned node logs a tweak enable failure and still starts. With prune on, a silent-payment scan and `blockchain.tweaks.subscribe` read the sealed index. An unsealed tip still in the keep window is built from that window. A height the index does not cover is an error. Neither falls through to the witness walk. Unpruned, a later enable still backfills on `rbtc-idx-wb` from `seqsigwit.body` |
 | `--sp-tweaks-dust SATS` | `sp_tweaks_dust=` | **1000** — omit served P2TR outs with `value <= SATS` (`0` = serve all; **545** matches Cake electrs at its 546 floor) |
@@ -112,6 +113,7 @@ Clean smoke:
 | `--health-listen [ADDR]` | `health_listen=` | disabled; omit ADDR → `127.0.0.1:9332`. Unauthenticated `GET /healthz`, `/readyz`, and `/progress`, bound before the store opens ([Health probes and metrics](#health-probes-and-metrics)). A bind failure stops the node |
 | `--metrics[=0\|1]` | `metrics=` | **off** — Prometheus `GET /metrics` on the health listener. Refused without `--health-listen` |
 | `--esplora-max-inflight N` | `esplora_max_inflight=` | **256** — Esplora requests in flight across the whole listener (>= 1, at most tokio's semaphore limit). Accepted TCP is 8× that, and a further socket is closed. A socket that sends no headers is closed at the idle timeout. Further requests wait for a slot rather than being refused; the wait counts against the 120 s request timeout (**408**). One wallet rescan can fill it; raise it for a busy public listener. |
+| `--esplora-min-drain-rate BYTES` | `esplora_min_drain_rate=` | **16384** — minimum average rate an Esplora response write must sustain, in bytes per second (>= 1). A write may stall for the request timeout; its total stalled time must stay under that timeout plus bytes-written/rate, so a client that accepts a little before each no-progress deadline is still closed. Lower it for slow clients on large histories; raise it on a busy public listener. |
 | `--esplora-block-template` | `esplora_block_template=` | **off** — `GET /block-template` is 404; on = GBT JSON (same as RPC template mode) |
 | `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600) |
 | `--rpc-listen [ADDR]` | `rpc_listen=` | disabled — implies `--rpc`; omit ADDR → `127.0.0.1` and Core-matching RPC port |
@@ -119,7 +121,7 @@ Clean smoke:
 | `--rpc-token-file PATH` | `rpc_token_file=` | `{datadir}/rpc.token` (CSPRNG hex; TCP Bearer). Created mode 0600. An existing file must stay owner-only on Unix. Delete a wider file and start again. A new token is minted only when the file is gone or zero-length. chmod 0600 keeps a secret that may already have been readable. Windows has no mode bits |
 | `--rpc-cookie-file PATH` | `rpc_cookie_file=` | disabled — existing Core `username:password` cookie (no trailing newline) enables TCP HTTP Basic alongside Bearer |
 | `--rpc-cookie-perms owner\|group\|all` | `rpc_cookie_perms=` | **owner** — Unix mode ceiling. `group` is at most 0640. `all` is at most 0644. Windows ignores the flag. The node does not chmod the file. NixOS `services.rbitcoin.rpc.cookiePerms` |
-| `--store-read-budget N` | `store_read_budget=` | omitted — concurrent API store reads across RPC, REST, Electrum, Esplora, and BlindBit. `N >= 1` is that many and overrides `--datadir-hdd`. Omitted or `0` is 1 when `--datadir-hdd` is set, otherwise one less than the core count, minimum 1. Waiters do not hold a blocking-pool thread. A permit stays held until that read finishes. A call that does not read the store, including `getblockcount`, does not take one. NixOS `services.rbitcoin.storeReadBudget` (null omits the flag) |
+| `--store-read-budget N` | `store_read_budget=` | omitted — concurrent API store reads across RPC, REST, Electrum, Esplora, and BlindBit. `N >= 1` is that many and overrides `--datadir-hdd`. Omitted or `0` is 1 when `--datadir-hdd` is set, otherwise one less than the core count, minimum 1. The surfaces you enable (RPC, REST, Electrum, and Esplora with BlindBit) are each sure of an even split of it when it has a permit for each (each split is at least 1), and a busy surface borrows idle permits up to one short of the budget, or all of it when it is the only surface on. A surface that is off reserves nothing. A freed permit goes first to a surface below its split, and when several surfaces are below their split they take freed permits in turn; a running read is never taken back, so a surface whose split a borrower holds waits for running reads to finish. On a 4-core node (budget 3) with all four surfaces on, each may hold 2, and a freed permit goes first to a surface holding none. With a budget of 1 every surface takes turns at the one permit. Waiters do not hold a blocking-pool thread. A permit stays held until that read finishes. A call that does not read the store, including `getblockcount`, does not take one. NixOS `services.rbitcoin.storeReadBudget` (null omits the flag) |
 | `--rpc-work-queue N` | `rpc_work_queue=` | **16** in-flight HTTP RPC (Core `-rpcworkqueue`). One POST is one slot (array batches still run). Full permit is HTTP **503** `Work queue depth exceeded`. **0** is the default queue of 16. A call holds its work-queue slot while it waits for `--store-read-budget`. A long-poll does not hold either slot while it waits. A `getblocktemplate` without a `longpollid` is not a long-poll. After a long-poll, the next call in that POST waits for a work-queue slot. A POST that has not run a call is still HTTP 503 before the long-poll tip poll. The template build confirms the tip after the disk permit and does not wait on connect while it holds that permit. Transaction selection runs after that permit is dropped |
 | `--rpc-client-version N` | `rpc_client_version=` | **190000** — integer `getnetworkinfo.version` reports (`1`–`1000000`). Adds no RPC. Bark captaind needs `310000` |
 | `--min-relay-tx-fee BTC` | `min_relay_tx_fee=` | unset — Libre default 100 sat/kvB; `0` = no floor; garbage/negatives fail start |
@@ -131,7 +133,7 @@ Clean smoke:
 | `--always-relay` | `always_relay=` | off — always announce inbound txs |
 | `--relay` | `relay=` | off — permit tx relay to inbound while `--blocks-only` |
 | `--net-permission SPEC` | `net_permission=` | empty — repeatable CIDR grant (`noban@1.2.3.4`, `noban@::1`, `noban@2001:db8::/32`, bare IP, …) |
-| `--net-permission-bind SPEC` | `net_permission_bind=` | empty — repeatable bind grant (`noban@127.0.0.1:8333`). `v1` (not Core) takes plain v1 P2P on that listener for a local wallet indexer: `v1,noban@127.0.0.1:8335`. It needs its own port, not the `--listen`, `--electrum-listen`, or `--esplora-listen` port, because Tor and I2P inbound arrive from loopback on those. The address must be loopback, RFC 1918, 100.64/10, or `fd00::/8`; prefer loopback, since v1 is plaintext and another address is reachable from its whole network. With `--listen=0` the v1 bind is the only listener and keeps `--max-inbound`; a v1 grant left without its listener, or with `--max-inbound 0`, fails at start. `--net-permission` refuses `v1` |
+| `--net-permission-bind SPEC` | `net_permission_bind=` | empty — repeatable bind grant (`noban@127.0.0.1:8333`). `v1` (not Core) takes plain v1 P2P on that listener for a local wallet indexer: `v1,noban@127.0.0.1:8335`. It needs its own port, not the `--listen`, `--electrum-listen`, or `--esplora-listen` port, because those listeners can receive forwarded Tor or I2P traffic. The address must be loopback, RFC 1918, 100.64/10, or `fd00::/8`; prefer loopback, since v1 is plaintext and another address is reachable from its whole network. With `--listen=0` the v1 bind is the only listener and keeps `--max-inbound`; a v1 grant left without its listener, or with `--max-inbound 0`, fails at start. `--net-permission` refuses `v1` |
 | `--net-permission-relay[=0\|1]` | `net_permission_relay=` | **on** — implicit relay on a bare CIDR grant |
 | `--net-permission-force-relay[=0\|1]` | `net_permission_force_relay=` | **off** — implicit forcerelay on a bare CIDR grant |
 | `--limit-cluster-count N` | `limit_cluster_count=` | unset — hub default |
@@ -212,32 +214,45 @@ sent again.
 `--onion HOST:PORT` stores a separate SOCKS endpoint for onion destinations.
 `--only-net onion` (repeatable with `ipv4`/`ipv6`/`i2p`/`cjdns`) filters dial and learn;
 onion requires `--proxy` or `--onion`. `--connect foo.onion:8333` is a start
-error when the v3 checksum is invalid. The peers file is `rbitcoin-peers-v2`
-(v1 IPv4/IPv6 still loads).
+error when the v3 checksum is invalid. `{datadir}/peers` is written as
+`rbitcoin-peers-v3` (v1 and v2 still load). A 0.9.x binary does not know
+that header, starts with an empty book, and its next save replaces the
+file. Copy `peers` before rolling back.
 
-`--listen=0` / `--no-listen` starts without a P2P TCP bind (no ISP port
-forward). `--listen-onion` still binds **127.0.0.1** (ephemeral port) and
-`ADD_ONION`s the network default P2P port (8333 / signet 38333 / …) to
-that loopback (`{datadir}/onion/p2p.priv`, 0600). Needs `--tor-control`
+`--listen=0` / `--no-listen` disables the regular P2P bind. `--listen-onion`
+uses an explicit `=onion` bind when supplied. Otherwise it opens a dedicated
+marked listener on `127.0.0.1`. With automatic P2P listening this uses the
+network's default P2P port plus one (8334 on mainnet). Check that the port
+is free before upgrading. If it is occupied, the node stops at startup and
+names the address. If RPC, Electrum, Esplora, health, or
+SV2 is configured to overlap that TCP socket, the startup error names both
+listeners. A wildcard that includes IPv4 loopback overlaps the Tor socket
+even on systems that allow both binds. Set an ordinary `--listen ADDR:PORT`
+to keep ordinary P2P listening. The OS then picks a free Tor port. To choose
+both ports, supply both the ordinary bind and `--listen ADDR:PORT=onion`.
+An explicit `=onion` bind by itself serves Tor only. With `--no-listen`,
+the OS picks a free port for the implicit Tor listener.
+Tor's `ADD_ONION` exposes the network default P2P port (8333 / signet 38333 / …).
+The key is saved at `{datadir}/onion/p2p.priv` (0600). This needs `--tor-control`
 and `--max-inbound` > 0. `--no-discover` still gossips that onion via
 `addrv2` and lists it in `getnetworkinfo.localaddresses`; it does not
-gossip `--external-ip`. `--max-inbound 0` refuses `--listen-onion`.
-`--max-inbound 0` refuses inbound slots. `--no-discover` does not
-self-announce even when `--external-ip` is set. A later onion inbound bind
-does not require a public clearnet listen.
+gossip `--external-ip`. `--max-inbound 0` refuses inbound slots and cannot
+be combined with `--listen-onion`.
 
 A self-announce carries only the address of the link's own network. The
 onion goes to `.onion` peers and to outbound dials through `--proxy`.
-The native onion also goes to peers on the marked Tor listener, or to
-loopback inbound when Tor is the only overlay sharing the listener. The I2P
-destination goes to I2P peers and to loopback inbound when I2P is the only
-overlay on that listener. A clearnet `--external-ip` goes
+The native onion also goes to peers on the marked Tor listener. The I2P
+destination goes to I2P peers and to forwarded loopback inbound on the
+ordinary listener once SAM has published it. With an automatic native Tor
+listener, only the SAM target receives the I2P announcement. If both
+forwarders target the same marked socket, its loopback peers receive no
+self-announcement. A clearnet `--external-ip` goes
 to direct clearnet peers, and an `fc00::/8` address (`--external-ip` or the
 CJDNS listen) only to CJDNS peers. An explicit port overrides the default
 for the same host. With `--discover-from-peers` and no
 clearnet `--external-ip`, a direct outbound clearnet peer is told the IP
-it reports reaching us at, with the listen port. When Tor and I2P share a
-loopback listener, inbound peers there receive no self-announcement.
+it reports reaching us at, with the listen port. If an external onion
+may share a loopback listener, inbound peers there receive no self-announcement.
 Neither a `getaddr` reply nor `addrv2` relay passes on the
 node's own onions (P2P and wallet), I2P, CJDNS or `--external-ip`
 addresses when a peer gossips them back, nor the last eight peer-reported
@@ -249,20 +264,57 @@ connections, including inbound peers on the marked listener.
 An external address without a port uses the P2P listen port. With Tor-only
 listening, a portless onion uses the network's default P2P port.
 
-Use a dedicated `listen=127.0.0.1:8334=onion` entry as the local target for
-Tor forwarding. `--listen-onion` uses it automatically when present.
-Inbound I2P needs a separate primary P2P listener reachable at `127.0.0.1`.
-Source-IP permission rules skip the marked listener. Ordinary listeners
-keep their normal source-IP rules. If an external onion is configured
-without a marked listener, inbound loopback peers skip source-IP grants
-and self-announcements.
-Explicit bind grants still apply.
+`=onion` marks the local TCP destination for Tor forwarding.
+`--listen-onion` uses the marked bind when configured. For same-host Tor,
+use `listen=127.0.0.1:8334=onion`. On a container bridge, a forwarder with
+source IP `10.0.3.1` could connect to a node using `listen=10.0.3.2:8334=onion`.
+Restrict access to the marked listener to the Tor forwarder. For a
+non-loopback bind, enforce this restriction with a firewall or network policy.
+Inbound I2P uses a separate primary P2P listener reachable at `127.0.0.1`.
+With an implicit native Tor listener and `--no-listen`, SAM gets a separate
+ephemeral loopback listener.
+Source-IP permission rules skip the marked listener. Bind grants apply to
+an explicit `=onion` listener when configured. The automatic Tor listener
+receives no bind grants. Inbound peers on the marked listener do
+not trigger IP discouragement or eviction group cooldowns. Every listener
+enforces existing refusals for the exact TCP source IP. Only ordinary
+listeners enforce eviction group cooldowns at admission.
+Inbound loopback skips source-IP grants, including
+`noban,relay,download@127.0.0.1`, when `--i2p-accept-incoming` is on or when
+an onion `--external-ip` has no explicit `=onion` bind. A
+`--net-permission-bind` on that loopback port keeps them, and it applies
+them to every inbound peer on that listener, including a forwarded onion
+or I2P peer. Put the wallet grant on a listener the forwarder does not
+use. An onion `--external-ip` with no explicit `=onion` bind also withholds
+self-announcements from that loopback peer.
 
-On NixOS, append the Tor listener alongside the module-managed P2P listener:
+Before upgrading, check where any separately managed Tor service forwards
+P2P traffic. Peers forwarded to ordinary loopback can receive the source-IP
+grants intended for local peers if rbitcoin has no configured external
+onion and SAM inbound is off. As part of the upgrade, move that forward to
+an explicit `=onion` listener and keep wallet grants on a separate ordinary
+listener.
+
+Unfinished handshakes on the marked listener use the shared `--max-inbound`
+limit and the normal handshake timeout. So do loopback handshakes on the
+other P2P listeners with `--i2p-accept-incoming` or with an onion
+`--external-ip` and no explicit `=onion` bind:
+every forwarded peer arrives from the forwarder's address. A `v1` wallet
+bind keeps the per-IP limit. Those peers also skip the ten-minute netgroup wait after an
+inbound eviction, as on the marked listener. Other TCP sources allow up to
+eight unfinished handshakes per IP.
+
+On NixOS, set the Tor listener beside the module-managed P2P listener.
+It needs `listenOnion`, or an onion `externalIp` for a hidden service you
+run yourself:
 
 ```nix
-services.rbitcoin.extraArgs = [ "--listen" "127.0.0.1:8334=onion" ];
+services.rbitcoin.p2p.listenOnion = true;
+services.rbitcoin.p2p.onionListen = "127.0.0.1:8334";
 ```
+
+The module refuses a `v1` bind on that port and never opens it in the
+firewall.
 
 `--tor-control [HOST:PORT]` talks to **system tor** (SAFECOOKIE/COOKIE or password). Omit
 ADDR for `127.0.0.1:9051`. Failed AUTH is a start error. Unset: no control
@@ -298,8 +350,10 @@ that wallet listener its own destination and forward (`i2p/electrum.priv`,
 the same `127.0.0.1` reach as the onion switches. The P2P destination is published as
 `{52}.b32.i2p:0` (SAM 3.1 has no ports; Core refuses any other I2P port)
 on `getnetworkinfo.localaddresses` and in addrv2, including with
-`--no-discover`. With `--listen=0` that is a start error
-unless `--listen-onion` provides a loopback accept. NixOS:
+`--no-discover`. SAM needs an ordinary P2P listener. With `--listen=0`
+and an implicit native Tor listener, rbitcoin opens a separate loopback
+listener for SAM. An explicit `=onion` bind reserves that socket for Tor
+and requires a separate `--listen` address for SAM. NixOS:
 `services.rbitcoin.i2p.sam` / `i2p.acceptIncoming`; the unit `After`/`Wants`
 `i2pd.service` when SAM is set. Do not start i2pd from this module.
 If i2pd closes a SAM session (for example it restarts), or a dial gets a reply
@@ -437,10 +491,12 @@ Requires **tip mode** (`node: catch-up complete … tip tracking`). During IBD u
 | Line | Level | Category | Cadence | Use |
 |------|-------|----------|---------|-----|
 | `ibd: progress` | INFO | — | ~5s | Tip rate, `loadq`/`scriptq`/`writeq`, `txs=` (Class A create count), horizon, tip ETA, **`bq soft=n/win RAM=`** (in-RAM body queue; soft densify: under ~100 MiB free ahead, over that only ~1 min confirm window, at/over 1 GiB assign-stop holes within that window and not past fetched_hi) |
+| `ibd: confirm waiting on the unproven lead` | INFO | — | ~30s while confirm is held | Cap height, matched height, header-walk height, and either walk work as a percent of minimum chain work, `clock behind`, or `no anchor`. `bytes` means the byte lead stopped confirm before the height cap |
 | `ibd: perf {json}` | DEBUG | `ibd` | ~5s | Compact headline: `dominant`, confirm pace, queues, BQ/hole/peers, `load`/`script`/`write`, `class_c`, `tip_flush_wait`, `spend`, RSS |
 | `ibd: perf_full {json}` | DEBUG | `ibd` | ~30s or slow | Full `IbdPerfSample`: every retained stage timer, RSS split, `work`/`owned`/`conf_pipe`. Zeros are included; `load_ms` is pin+assemble only |
 | `store: spend delta gen=` | INFO | — | per checkpoint | Compact checkpoint summary: `gen`, `since_ms`, new/dense bytes, carried, segments, written, `notes_ram`, `total_ms` |
-| `store: spend delta … timing` | DEBUG (INFO when slow) | `store` | per checkpoint | Detailed checkpoint timing. Promoted to INFO when `total_ms >= 1000` or body+segment syncs >= 500ms |
+| `store: spend delta … timing` | DEBUG | `store` | per checkpoint | Detailed checkpoint timing, plus `bytes`, `live`, `spent_body`, the lifetime counters, and `written_per_body_permille` |
+| `store: spend delta open` | INFO | — | once, at open | `segments`, `bytes`, `live`, `spent_body`, `written`, `records`, `idx`, `folded`, `fold_records`, `notes_ram` |
 
 Default INFO is `ibd: progress` plus the compact spend checkpoint line. `--log-level debug` adds the compact/full JSON and the DEBUG checkpoint detail. `logging exclude ["ibd"]` hides the perf lines while leaving INFO intact; `logging exclude ["store"]` hides the checkpoint detail. `tip: accept` is the same kind of JSON line at DEBUG; `tip: best` stays INFO. Pipeline roles: [`docs/concurrency.md`](../concurrency.md). Head files: [`docs/heads.md`](../heads.md).
 
@@ -660,6 +716,7 @@ lock on the progress registry. NixOS:
 | `rbitcoin_scripthash_lag_blocks` | gauge | `tip: accept` JSON `sh_lag` (with `--sh-index`) |
 | `rbitcoin_esplora_requests_total` / `_request_seconds_total` | counter | Lifetime sum of `tip: perf` JSON `esplora_n`, and of that handler's wall time in seconds. The DEBUG line is the last ~5s window (`esplora_avg_us` in microseconds) |
 | `rbitcoin_electrum_requests_total` / `_request_seconds_total` | counter | Lifetime sum of `tip: perf` JSON `electrum_n`, and of that handler's wall time in seconds. The DEBUG line is the last ~5s window (`electrum_avg_us` in microseconds) |
+| `rbitcoin_api_settle_waits_total` / `_wait_seconds_total` / `_gave_up_total` / `_refused_total` | counter | Esplora and Electrum reads that met a block connect, disconnect or reorg holding the pool: how many waited, for how long in total, how many holds outlasted the 5 s bound (one per hold, however many reads gave up), and how many read attempts the settle check refused as `chain view moved` (a bound reached, or a tip move during the read). An Electrum `get_balance` or `listunspent` a tip move refused pins once more on a new sample, so its refused attempt counts even when that read then answers. Each 5 s window with a wait or a refusal also logs one INFO `api: settle waits=` line. Once a read gives up on a hold, the other reads during that hold answer at once. Reads at a named block (`asof`) never wait |
 | `rbitcoin_block_serve_total` / `_bytes_total` | counter | Lifetime sum of `tip: perf` JSON `serve_n` / `serve_bytes`. That line is the last ~5s window |
 | `rbitcoin_sv2_fee_checks_total` | counter | Lifetime sum of `tip: perf` JSON `sv2_checks` (with `--sv2-tp-listen`): about one per SV2 session per `--sv2-tp-template-interval` |
 | `rbitcoin_sv2_template_builds_total` / `_template_build_seconds_total` | counter | Lifetime sum of `tip: perf` JSON `sv2_builds`, and of the build wall time in seconds. Every template sent is a build; a fee check whose gain is under the delta builds one it does not send |

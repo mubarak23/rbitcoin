@@ -480,6 +480,7 @@ impl Query {
 
     fn wipe_sh_for_rebuild(&self) -> Result<(), QueryError> {
         self.sh_run.prepare_force_full_rebuild(&self.store)?;
+        self.store.scripthash.clear_dirty_after_wipe()?;
         rbitcoin_store::clear_unsorted_shard_dir(&rbitcoin_store::unsorted_shard_dir(
             self.store.path(),
         ));
@@ -537,6 +538,29 @@ impl Query {
         self.clear_sh_degraded_marker()
     }
 
+    /// Why the node must not start: the last run stopped with scripthash
+    /// writes not yet synced ([`rbitcoin_store::scripthash::SH_DIRTY_NAME`]),
+    /// and no wipe was asked for. Some of those writes land in place over
+    /// bytes a durable head still points at, so the index can read as valid
+    /// and be wrong. The operator chooses the rebuild; it is not started here.
+    pub fn sh_dirty_refusal(&self, shindex: bool) -> Option<String> {
+        let dirty = self
+            .store
+            .path()
+            .join(rbitcoin_store::scripthash::SH_DIRTY_NAME);
+        if !shindex
+            || !dirty.is_file()
+            || self.sh_degraded_marker_present()
+            || self.sh_force_rebuild()
+        {
+            return None;
+        }
+        Some(format!(
+            "scripthash index: {} is present, so the node stopped while index writes were not yet synced. The index may hold a torn write that reads as valid and answers address and scripthash queries wrongly. Start once with RBITCOIN_SH_FORCE_REBUILD=1 to wipe and rebuild it (those queries answer 503 until the rebuild finishes at tip), or start without --sh-index.",
+            dirty.display()
+        ))
+    }
+
     /// Open-time wipe. Runs before IBD / resume, so a node whose SH head is
     /// broken (marker left by a previous run, or `RBITCOIN_SH_FORCE_REBUILD`)
     /// never has to reach tip to start the rebuild. The start then proceeds as
@@ -568,9 +592,10 @@ impl Query {
     ///
     /// Waits for every in-flight reader, wipes the SH tables under the
     /// appender lock, runs the Class A collect + pack (SH enqueue is off while
-    /// degraded), syncs the new head's SEAL and `include_hwm`, then re-arms
-    /// write-behind from the new `include_hwm` exactly as a restart does and
-    /// removes the marker. Returns `Ok(false)` when there was nothing to do.
+    /// degraded), syncs the new head's SEAL and `include_hwm`, re-arms
+    /// write-behind from the new `include_hwm` as a restart does, and only
+    /// then clears the flag and removes the marker. Returns `Ok(false)` when
+    /// there was nothing to do.
     /// On error the node stays degraded and the caller may retry. Cancel
     /// leaves it degraded.
     pub fn rebuild_sh_if_degraded(&self, cancel: Option<&AtomicBool>) -> Result<bool, QueryError> {
@@ -605,16 +630,27 @@ impl Query {
             self.sh_run.refresh_seal();
             self.sync_sh_seal_from_include_hwm()?;
             self.sync_sh_publish()?;
-            let through = self.recover_sh_indexed_through()?;
-            self.set_sh_indexed_through_height(through);
+            // Re-arm while still degraded: readers are admitted only once
+            // the heights after the collect are in the RAM head, and the
+            // held appender cannot drop those jobs as degraded first.
+            if let Err(e) = self.requeue_sh_writebehind() {
+                drop(appender);
+                // Still flagged: this drops what the walk queued. Name the
+                // re-arm, since the flag being set skips the reason update.
+                let reason = format!("rebuild re-arm failed: {e}");
+                self.mark_sh_degraded(&reason);
+                *self
+                    .sh_degraded
+                    .reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                return Err(e);
+            }
             self.sh_bump_generation();
             self.sh_degraded.flag.store(false, Ordering::Release);
             drop(appender);
-            if let Err(e) = self.recover_sh_writebehind() {
-                // Re-arm failed: serve nothing and let the next pass retry.
-                self.mark_sh_degraded(&format!("rebuild re-arm failed: {e}"));
-                return Err(e);
-            }
+            #[cfg(debug_assertions)]
+            sh_stage_hook("serving", self);
             if let Err(e) = self.clear_sh_degraded_marker() {
                 // Kept: the next open wipes a healthy index, which is safe.
                 rbitcoin_log::warn!("scripthash degraded marker not removed: {e}");
@@ -662,7 +698,9 @@ fn rebuild_test_hook(stage: &str, q: &Query) -> Result<(), QueryError> {
 /// about to wait for it), `"build_wait"` (another thread owns the SH build and
 /// this one is about to wait for it) and `"unlink_frozen"` (a disconnect froze readers
 /// and is about to run its unlink batch). `"before_unstrong"` (the tip has shrunk,
-/// the strong bits are not yet cleared) also ignores it.
+/// the strong bits are not yet cleared) also ignores it, and so does
+/// `"serving"` (the rebuild has just admitted readers again). It still holds
+/// the tip commit lock there, so that hook may only read.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn set_sh_rebuild_hook_for_test(hook: Option<RebuildHook>) {

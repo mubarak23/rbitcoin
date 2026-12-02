@@ -1,5 +1,22 @@
 # Storage and indexes
 
+## Drives
+
+Run the datadir on an SSD that keeps flushed writes on power loss. NVMe
+promises a power-fail atomic write only for a command no larger than the
+drive's atomic write unit (`awupf` in `nvme id-ctrl`, at least one logical
+block). The kernel can write back larger commands, and for those the
+specification promises nothing, whatever the format: the store then relies
+on the drive keeping each block old or new. A 4 KiB logical block format
+(`nvme id-ns`) keeps each block a whole page; prefer it where the drive
+offers one. Whether a
+consumer drive honors a flush varies by model: in a 2022 power-cut test the
+Samsung 970 EVO Plus and WD Red SN700 kept flushed data, while the SK hynix
+Gold P31 and Sabrent Rocket lost it. Drives with power-loss protection are
+safe by design. A drive that loses flushed writes can leave a store that
+refuses to open after a power cut, and recovery is a reindex. See
+[`../crash-recovery.md`](../crash-recovery.md) (the sector rule).
+
 ## Bulk store IO backends
 
 **Bulk batch** uses a **single** switch: `RBITCOIN_IO=uring|pool|iocp|pread` (default uring
@@ -43,12 +60,14 @@ Long IBD runs can be interrupted if the host auto-suspends. Pass
 `systemd-inhibit` is missing or logind rejects the request, the node logs a
 warning and continues without inhibit.
 
-**Peers file:** `{datadir}/peers` stores discovered addresses and **PeerFlags**
-(connected / fast / slow / incompatible / last-fail) between runs. Loaded at
-start (before seeds), updated after IBD and on shutdown. Seeds are merged in
-without clearing known flags. New writes are `rbitcoin-peers-v2` (IPv4, IPv6,
-and Tor v3 `.onion:port` tokens). `rbitcoin-peers-v1` IPv4/IPv6 files still
-load.
+**Peers file:** `{datadir}/peers` stores discovered addresses, **PeerFlags**
+(connected / fast / slow / incompatible / last-fail), and each row's last-seen
+Unix time between runs. Loaded at start (before seeds), updated after IBD and
+on shutdown. Seeds are merged in without clearing known flags. New writes are
+`rbitcoin-peers-v3` (IPv4, IPv6, Tor v3 `.onion:port`, and the row time).
+`rbitcoin-peers-v1` and `-v2` files still load; their rows have no time.
+A 0.9.x binary does not know the v3 header, starts with an empty book, and
+its next save replaces this file. Copy `{datadir}/peers` before rolling back.
 
 **Index modes:** Direct vs Tip: [`docs/concurrency.md`](../concurrency.md).
 IBD finishes Class A + `tx.head` + spend annotations **before** tip; tip entry
@@ -110,11 +129,13 @@ checkpoint at the cap peaks near 170 MiB of notes, and more when a failed
 checkpoint left sorted notes behind. `notes_ram` is logged after the
 commit and does not show that peak.
 
-Every checkpoint logs two lines:
+Every checkpoint logs a compact INFO summary and a DEBUG timing line
+(category `store`). Open logs the size totals once, at INFO:
 
 ```text
-store: spend delta gen=… new_record_bytes=… dense_record_bytes=… folded_segments=… carried=… carried_bytes=… durable=… folds_through=… reclaim_below_permille=… segments=… bytes=… live=… spent_body=… written=… records=… idx=… folded=… fold_records=… written_per_body_permille=… notes_ram=…
-store: spend delta gen=… timing total_ms=… since_ms=… sealed_pages=… sealed_edges=… merge_reads=… merge_read_bytes=… merge_ms=… hot_folds=… hot_fold_record_bytes=… dense_kept_gen=… dense_kept_tail=… reclaim_read_bytes=… reclaim_read_ms=… folded_now=… dropped=… fold_rounds=… fold_compose_ms=… fold_file_ms=… body_write_ms=… body_sync_ms=… record_bytes=… seg_write_ms=… seg_sync_ms=… idx_entries=… idx_write_ms=… idx_sync_ms=… commit_ms=… install_ms=… unlink_ms=…
+store: spend delta gen=… since_ms=… new_record_bytes=… dense_record_bytes=… carried=… segments=… written=… notes_ram=… total_ms=…
+store: spend delta gen=… timing total_ms=… since_ms=… sealed_pages=… sealed_edges=… merge_reads=… merge_read_bytes=… merge_ms=… hot_folds=… hot_fold_record_bytes=… dense_kept_gen=… dense_kept_tail=… reclaim_read_bytes=… reclaim_read_ms=… folded_now=… dropped=… fold_rounds=… fold_compose_ms=… fold_file_ms=… body_write_ms=… body_sync_ms=… record_bytes=… seg_write_ms=… seg_sync_ms=… idx_entries=… idx_write_ms=… idx_sync_ms=… commit_ms=… install_ms=… unlink_ms=… folded_segments=… carried_bytes=… durable=… folds_through=… reclaim_below_permille=… bytes=… live=… spent_body=… records=… idx=… folded=… fold_records=… written_per_body_permille=…
+store: spend delta open segments=… bytes=… live=… spent_body=… written=… records=… idx=… folded=… fold_records=… notes_ram=…
 ```
 
 `bytes` is the delta on disk and `spent_body` the published `spent.body` length.
@@ -127,13 +148,12 @@ the records this checkpoint copied forward; they count in `records`.
 datadir was created (record bytes, directory bytes, and the composed pages a
 fold wrote, to `spent.body` and, for a page a fold already wrote, to `spent.delta/fold` first), and `written_per_body_permille` is that total per thousand
 bytes of `spent.body`. `notes_ram` is the RAM the open and sealed slot notes
-allocate. Open logs the same totals once.
+allocate. `bytes`, `live`, `spent_body`, `records`, `idx`, `folded`, and
+`fold_records` are on the timing line and on open. `written_per_body_permille`
+is only on the timing line. The compact summary has `segments`, `written`,
+and `notes_ram`, and not those size fields.
 
-A checkpoint emits one compact INFO line:
-`store: spend delta gen= since_ms= new_record_bytes= dense_record_bytes=
-carried= segments= written= notes_ram= total_ms=`. The detailed `timing` line
-(category `store`) is DEBUG for a fast checkpoint and INFO when `total_ms >=
-1000` or `body_sync_ms + seg_sync_ms >= 500`. The `timing` line is one
+The `timing` line is one
 checkpoint: `since_ms` since the previous one started, the sealed pages and
 slot notes, the preads and bytes that read back the committed records they
 merge into (records touching in a segment share one pread), `hot_folds`
@@ -155,7 +175,7 @@ stops instead of stalling.
 
 ## Schema upgrade
 
-Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 30`). This section is
+Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`). This section is
 the operator copy-paste only — do not treat it as a second layout map.
 
 Open **never silently wipes** a populated store (policy:
@@ -163,23 +183,30 @@ Open **never silently wipes** a populated store (policy:
 rewrites `meta` (payload-only) or **refuses** with a one-line message that
 names the dirs. Corrupt files are **not** repaired in-process.
 
+Schema 31 adds page-guard marks under `store/guard/` and changes no table.
+Meta **30** is rewritten to 31 before anything else is written. Meta **below
+29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 31
+only after that adoption. A kill before the second rewrite opens again and
+adopts again. After it, a 30 binary refuses the directory.
+
 | Incoming `meta` | What this binary does |
 |-----------------|------------------------|
-| **30** | Open. `spent.delta/` records every spend; `spent.body` holds only folded pages. A datadir from an earlier build of schema 30 refuses with a wipe line. |
-| **29** | Rewrite `meta` to 30, read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log as the first spend delta generation, and remove the 29 files. `spent.body` is not written. No Class A rewrite. |
-| **28** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log, if any, as the first spend delta generation, and remove the 28 files. No table rewrite. A schema-28 binary then refuses the directory. |
-| **27** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. A schema-27 binary then refuses the directory. |
-| **26** | Rewrite `meta` to 30 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. A 0.9.0 binary then refuses the directory. |
-| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight. An 88 B body is left alone. Then rewrite `meta` to 30. |
-| **24** | Same header shrink as 25. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Rewrite `meta` to 30. |
-| **23** | Headers stay 88 B. Rewrite `meta` to 30. `txstat.body` is created and aligned to the loc count when it is missing or short. |
-| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite and `txstat` align as 23. |
-| **22**, empty Class A | Rewrite `meta` to 30, then open. |
+| **31** | Open. Page-guard marks may exist under `store/guard/`. No table change. |
+| **30** | Rewrite `meta` to 31 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
+| **29** | Read `spent.body` once to take its pages as folded, publish them with a committed `spend.pages` log as the first spend delta generation, then rewrite `meta` to 31 and remove the 29 files. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
+| **28** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded and publish them with a committed `spend.pages` log, if any, as the first spend delta generation. No table rewrite. Then rewrite `meta` to 31 and remove the 28 files. A schema-28 binary then refuses the directory. |
+| **27** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.2 binary then refuses the directory. |
+| **26** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.0 binary then refuses the directory. |
+| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight, before any `meta` write. An 88 B body is left alone. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
+| **24** | Same header shrink as 25, before any `meta` write. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
+| **23** | Headers stay 88 B. Rewrite `meta` to 29. `txstat.body` is created and aligned to the loc count when it is missing or short. Then adopt the spend delta and rewrite `meta` to 31. |
+| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite, `txstat` align, spend adoption, and `meta` 31 as 23. |
+| **22**, empty Class A | Rewrite `meta` to 29, then to 31, and open. |
 | **Below 22**, empty or occupied | **Refuse.** One line: `schema before 22 refuses this datadir; wipe datadir and redo IBD`. Wipe the datadir and redo IBD. No per-version rewrite. |
 
 On every open of meta 22–25 the node also renames leftover `inwit.*` to `seqsigwit.*` and `inputs.*` to `input.*`. A missing `input.loc` with seqsigwit prevouts backfills parent edges. A crash during the 96 B→88 B rewrite leaves the old `meta`; the next open retries the shrink. Size and weight after that come from `txstat`.
 
-A `txstat.body` cell written as four ULEBs starting with `n_in` (an unreleased 25 experiment) is not detected and is not rewritten. Resync that datadir. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
+A `txstat.body` cell written as four ULEBs starting with `n_in` (an unreleased 25 experiment) is not detected and is not rewritten. Resync that datadir. A **30 binary** refuses 31 `meta`. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
 
 When meta is below 22, the log line is:
 
@@ -228,6 +255,24 @@ Core `-txindex` (we always keep Class A + `tx.head` for by-txid lookup).
 | **off (default)** | No SH run enqueue during IBD; no tip bulk materialize. Tip follow + mempool relay + JSON-RPC work without SH. |
 | **on** (`--sh-index` / `sh_index=1`) | Direct IBD defers SH. Tip entry runs two Class A scans, then pack and seal; write-behind follows. Address/scripthash Electrum/Esplora methods work after that seal. |
 
+**A crash during an index write refuses the next start.** Some index writes
+land in place, so a scripthash commit marks `store/scripthash.dirty` before
+it writes and removes the mark once that commit is synced. An unlink leaves
+the mark until the next index flush (about every second while the index
+catches up, and at a clean shutdown). A later append does not clear it.
+If the process dies while the mark is
+present (a kill -9, an out-of-memory kill or a power cut), the next start
+with `--sh-index` exits with a "torn write" error, because the index can
+read as valid and be wrong. A mark left by an index write that failed (a
+full disk, say) is the exception to the sync: no sync removes it, so a clean
+shutdown keeps it and the next start refuses the same way. Start once with
+`RBITCOIN_SH_FORCE_REBUILD=1` to rebuild it from Class A. That takes hours on
+mainnet, but the chain is not touched.
+Under systemd, `Restart=always` repeats any failed start, so check the log
+for the "torn write" error before forcing a rebuild. Give a
+clean stop room to finish (`TimeoutStopSec`): the shutdown flush syncs the
+index first.
+
 Electrum/Esplora **start without** `--sh-index`. Address/scripthash methods then fail closed (`scripthash index disabled`). Txid/outpoint/block/fees still work. Matrix: [`docs/lightning.md`](../../docs/lightning.md).
 
 `--esplora-block-template` (conf `esplora_block_template=1`) enables
@@ -240,14 +285,14 @@ before Class A expand: Esplora **503** / Electrum JSON-RPC error
 `scripthash join exceeds --max-sh-creates (<creates> creates, cap <N>)`. **0** is unlimited.
 A create is a transaction that pays the script, not an output: the index
 keeps one transaction key per create, so two outputs to the script in one
-transaction count once. A history request that names a page (Esplora's 25, or
-any caller that sets a limit) is served when the page closes before reading
-every create. A newest-first page that reaches its full limit reads every
-create at or below the page bound, and an Electrum `from_height` window reads
-every create to match spends in that window; both take the same cap and
-heavy-join turn as an unpaged join. An explorer that must page a busy address
-above the cap needs a higher `--max-sh-creates` or **0**; without that, the
-first full newest-first page is refused even when its newest rows are recent.
+transaction count once. A height-ascending page is served when it closes
+before reading every create. A newest-first page (Esplora's 25) of a script
+with no more creates than the page limit is served. One with more creates,
+at any cursor, and an Electrum `from_height` window take the same cap and
+heavy-join turn as an unpaged join, checked from the create count before the
+list is read. An explorer that must page a busy address above the cap needs a
+higher `--max-sh-creates` or **0**; without that, every newest-first page of
+that address is refused even when its newest rows are recent.
 
 On the Esplora unix socket, `GET /internal/address/:address` and
 `GET /internal/scripthash/:hash` answer the totals of `/address/:address` and
@@ -279,8 +324,10 @@ for the listener idle timeout ends the response, and its body fails.
 `--heavy-sh-creates N` (conf `heavy_sh_creates=`, default **10000**, **0** off)
 lets one unpaged join with more than N creates run at a time across the
 node. One join near a raised cap of 100000 was measured at 2.1 GiB peak RSS,
-so several at once can push a small box into swap. A waiting join holds a
-blocking-pool thread; lighter joins and paged history do not wait.
+so several at once can push a small box into swap. A waiting join holds no
+blocking-pool thread and no store-read permit: it waits on its request, then
+runs again holding the turn for that whole request. Lighter joins and paged
+history do not wait.
 
 Order-of-magnitude costs (mainnet-class SSD; not a warranty):
 
@@ -311,7 +358,7 @@ to start over unless you intend a full Class A collect
 | All `.packed`, neither mark, Class A has creates | Delete the head and materialize from Class A. A block-by-block replay from height 0 is not the rebuild. |
 | Complete head, no marks, no extract | Soft-migrate: write `.packed`. Missing `include_hwm` is set from the create count. |
 | Kill-9 mid pack | Unfinished shard is redone. Open follows [`docs/crash-recovery.md`](../crash-recovery.md). |
-| Write-behind IO error (disk full) | The process exits non-zero after the shutdown flush. Restart the same datadir; write-behind continues. |
+| Write-behind IO error (disk full) | The process exits non-zero after the shutdown flush. Free space and restart the same datadir; write-behind continues. If that start exits with the "torn write" error, the failed write left `store/scripthash.dirty`, which the clean shutdown does not remove: start once with `RBITCOIN_SH_FORCE_REBUILD=1`. |
 | Corrupt SH (mixed body, refuse line) | Wipe `store/scripthash*` only, keep Class A, rematerialize with `--sh-index`. Leftover live OA is removed on open. |
 
 Electrum waits until SH is tip-ready. Do **not** `rm -rf store/` for an SH

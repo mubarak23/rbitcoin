@@ -115,9 +115,23 @@ pub const BODY_OS_PAGE: u64 = crate::tx_table::BODY_PAGE_SIZE;
 /// Cap a page-straddle coalesce at two OS pages. Do not chain into SH-sized reads.
 #[doc(hidden)]
 pub const BODY_GROUP_MAX_PAGES: u64 = 2;
-/// Also merge a run whose hole is at most this and whose span stays within [`BODY_GROUP_MAX_SPAN`].
+/// Pin and txout body peeks fill a hole this long when `--datadir-hdd` is on.
 #[doc(hidden)]
-pub const BODY_GROUP_MAX_HOLE: u64 = 64 * 1024;
+pub const BODY_GROUP_HOLE_HDD: u64 = 64 * 1024;
+/// Pin and txout body peeks fill a hole this long on the default datadir.
+#[doc(hidden)]
+pub const BODY_GROUP_HOLE_SSD: u64 = 4 * 1024;
+/// Spend slots do not fill a hole. A shared page or a two-page straddle still merges.
+const SPEND_SLOT_HOLE: u64 = 0;
+
+#[doc(hidden)]
+pub fn body_peek_hole(datadir_hdd: bool) -> u64 {
+    if datadir_hdd {
+        BODY_GROUP_HOLE_HDD
+    } else {
+        BODY_GROUP_HOLE_SSD
+    }
+}
 #[doc(hidden)]
 pub const BODY_GROUP_MAX_SPAN: u64 = 256 * 1024;
 #[doc(hidden)]
@@ -160,10 +174,10 @@ pub struct SpendSlotPeek {
     pub members: Vec<usize>,
 }
 
-/// Group 8-byte spend slots the way pin reads group body windows.
+/// Group 8-byte spend slots that share an OS page or straddle two pages.
 ///
 /// Caller order is not file order. A singleton preads its 8 bytes. A merged
-/// group preads the page-aligned span from [`group_body_peeks`].
+/// group preads the page-aligned span. A hole does not join two slots.
 pub fn plan_spend_slot_peeks(offs: &[u64]) -> Vec<SpendSlotPeek> {
     if offs.is_empty() {
         return Vec::new();
@@ -172,7 +186,7 @@ pub fn plan_spend_slot_peeks(offs: &[u64]) -> Vec<SpendSlotPeek> {
     let mut order: Vec<usize> = (0..offs.len()).collect();
     order.sort_by(|&a, &b| offs[a].cmp(&offs[b]).then(a.cmp(&b)));
     let windows: Vec<(u64, u64)> = order.iter().map(|&i| (offs[i], slot)).collect();
-    group_body_peeks(&windows)
+    group_sorted_windows(&windows, SPEND_SLOT_HOLE)
         .into_iter()
         .map(|(page_off, span, members)| {
             let members: Vec<usize> = members.iter().map(|&m| order[m]).collect();
@@ -229,7 +243,7 @@ impl PeekGroup {
 
     /// `off` is the next window in file order, the same walk as [`group_body_peeks`].
     #[doc(hidden)]
-    pub fn extends(&self, off: u64, len: u64) -> bool {
+    pub fn extends(&self, off: u64, len: u64, hole_cap: u64) -> bool {
         let (plo, phi) = window_pages(off, len);
         let new_hi = self.ghi.max(phi);
         let new_end = self.max_end.max(off.saturating_add(len));
@@ -237,7 +251,7 @@ impl PeekGroup {
         let span = new_end.saturating_sub(page_off);
         let hole = off.saturating_sub(self.max_end);
         let page_merge = plo <= self.ghi && new_hi.saturating_sub(self.glo) < BODY_GROUP_MAX_PAGES;
-        let gap_merge = hole <= BODY_GROUP_MAX_HOLE && span <= BODY_GROUP_MAX_SPAN;
+        let gap_merge = hole_cap > 0 && hole <= hole_cap && span <= BODY_GROUP_MAX_SPAN;
         page_merge || gap_merge
     }
 
@@ -255,10 +269,10 @@ impl PeekGroup {
     }
 }
 
-/// Slots that still form one [`group_body_peeks`] group.
+/// Slots that still share a page or straddle two pages.
 ///
 /// Callers flush a spend batch when the next slot no longer joins this run.
-/// Unsorted slots use the same grouper.
+/// Unsorted slots use the same grouper. A hole does not join two slots.
 #[derive(Clone, Debug)]
 pub struct SpendSlotRun {
     pub offs: Vec<u64>,
@@ -302,7 +316,7 @@ impl SpendSlotRun {
                 match group {
                     None => group = Some(PeekGroup::start(off, slot)),
                     Some(mut open) => {
-                        if !open.extends(off, slot) {
+                        if !open.extends(off, slot, SPEND_SLOT_HOLE) {
                             return false;
                         }
                         open.absorb(off, slot);
@@ -346,7 +360,9 @@ impl SpendSlotRun {
             self.offs.push(off);
             return;
         };
-        if self.offs.last().is_some_and(|&last| off >= last) && group.extends(off, slot) {
+        if self.offs.last().is_some_and(|&last| off >= last)
+            && group.extends(off, slot, SPEND_SLOT_HOLE)
+        {
             self.group.as_mut().expect("open group").absorb(off, slot);
             self.offs.push(off);
             return;
@@ -371,7 +387,7 @@ pub fn single_sorted_group(offs: &[u64]) -> Option<PeekGroup> {
     order.sort_unstable();
     let mut group = PeekGroup::start(order[0], slot);
     for &off in order.iter().skip(1) {
-        if !group.extends(off, slot) {
+        if !group.extends(off, slot, SPEND_SLOT_HOLE) {
             return None;
         }
         group.absorb(off, slot);
@@ -381,13 +397,18 @@ pub fn single_sorted_group(offs: &[u64]) -> Option<PeekGroup> {
 
 /// Offset-sorted `[off, off+len)` windows → `(page_off, span_len, window indices)`.
 ///
-/// Jobs that share an OS page, straddle two pages, or leave a hole of at most
-/// 64 KiB become one SQE while the merged span stays at most 256 KiB. A wider
+/// Jobs that share an OS page or straddle two pages become one SQE. Pin and
+/// txout windows also fill a hole of at most 4 KiB, or 64 KiB when
+/// `datadir_hdd` is set, while the merged span stays at most 256 KiB. A wider
 /// hole or a longer span stays split. Do not chain into SH-sized reads. A
 /// singleton group preads the job window; only a merged group uses a page-span
 /// bounce buffer.
 #[doc(hidden)]
-pub fn group_body_peeks(windows: &[(u64, u64)]) -> Vec<(u64, u64, Vec<usize>)> {
+pub fn group_body_peeks(windows: &[(u64, u64)], datadir_hdd: bool) -> Vec<(u64, u64, Vec<usize>)> {
+    group_sorted_windows(windows, body_peek_hole(datadir_hdd))
+}
+
+fn group_sorted_windows(windows: &[(u64, u64)], hole_cap: u64) -> Vec<(u64, u64, Vec<usize>)> {
     let mut groups = Vec::new();
     if windows.is_empty() {
         return groups;
@@ -395,7 +416,7 @@ pub fn group_body_peeks(windows: &[(u64, u64)]) -> Vec<(u64, u64, Vec<usize>)> {
     let mut start = 0usize;
     let mut group = PeekGroup::start(windows[0].0, windows[0].1);
     for (i, &(off, len)) in windows.iter().enumerate().skip(1) {
-        if group.extends(off, len) {
+        if group.extends(off, len, hole_cap) {
             group.absorb(off, len);
             continue;
         }
@@ -466,12 +487,13 @@ pub fn pread_grouped_peeks(
     body_path: &std::path::Path,
     backend: ReadIoBackend,
     mark_ok: bool,
+    datadir_hdd: bool,
 ) -> Result<PeekIo, StoreError> {
     if dests.is_empty() {
         return Ok(PeekIo::default());
     }
     let windows: Vec<(u64, u64)> = dests.iter().map(|d| (d.off, d.len as u64)).collect();
-    let groups = group_body_peeks(&windows);
+    let groups = group_body_peeks(&windows, datadir_hdd);
     let mut bounce_at: Vec<Option<std::ops::Range<usize>>> = Vec::with_capacity(groups.len());
     let mut bounce_need = 0usize;
     for (_, span, members) in &groups {
@@ -585,8 +607,15 @@ pub fn run_idx_body_pipeline(
     table: &VarTable,
     jobs: &mut [IdxBodyJob],
     mode: BodyMode,
+    datadir_hdd: bool,
 ) -> Result<IdxBodyIoStats, StoreError> {
-    run_idx_body_pipeline_backend(table, jobs, mode, io_backend::read_io_backend())
+    run_idx_body_pipeline_backend(
+        table,
+        jobs,
+        mode,
+        io_backend::read_io_backend(),
+        datadir_hdd,
+    )
 }
 
 /// Like [`run_idx_body_pipeline`] with an explicit body backend (tests / tools).
@@ -595,6 +624,7 @@ pub fn run_idx_body_pipeline_backend(
     jobs: &mut [IdxBodyJob],
     mode: BodyMode,
     backend: ReadIoBackend,
+    datadir_hdd: bool,
 ) -> Result<IdxBodyIoStats, StoreError> {
     if jobs.is_empty() {
         return Ok(IdxBodyIoStats::default());
@@ -649,10 +679,16 @@ pub fn run_idx_body_pipeline_backend(
         ..Default::default()
     };
     stats.add_peeks(pread_grouped_peeks(
-        jobs, &dests, body_fd, body_path, backend, true,
+        jobs,
+        &dests,
+        body_fd,
+        body_path,
+        backend,
+        true,
+        datadir_hdd,
     )?);
     if mode == BodyMode::Outs {
-        let (extend_n, extend_io) = extend_truncated_txout_jobs(table, jobs, backend)?;
+        let (extend_n, extend_io) = extend_truncated_txout_jobs(table, jobs, backend, datadir_hdd)?;
         stats.extend_n = extend_n;
         stats.add_peeks(extend_io);
     }
@@ -667,6 +703,7 @@ pub fn extend_truncated_txout_jobs(
     table: &VarTable,
     jobs: &mut [IdxBodyJob],
     backend: ReadIoBackend,
+    datadir_hdd: bool,
 ) -> Result<(u64, PeekIo), StoreError> {
     let mut rest: Vec<(usize, usize)> = Vec::new();
     let body_pub = table.body_published_len();
@@ -717,6 +754,7 @@ pub fn extend_truncated_txout_jobs(
         table.body_file_path(),
         backend,
         false,
+        datadir_hdd,
     )?;
     Ok((extend_n, io))
 }

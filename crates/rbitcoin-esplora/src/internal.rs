@@ -4,8 +4,8 @@ use crate::handlers::{confirmed_output_count, spawn_join, write_outspends};
 #[cfg(unix)]
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, parse_hash32, pin_or_reject, store_err,
-    stored_tx_listing, AppState,
+    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, parse_hash32,
+    pin_or_reject, store_err, stored_tx_listing, AppState,
 };
 #[cfg(unix)]
 use crate::server::{not_found, parse_scripthash, AsOf};
@@ -143,7 +143,9 @@ pub fn confirmed_or_mempool_tx(
     let settle0 = pool_settle(st.mempool.as_deref());
     if let Some(fk) = st.query.tx_fk_by_txid(id)? {
         match stored_tx_listing(st, fk, id, settle0)? {
-            Listing::Confirmed => return Ok(build_tx_json(&st.query, fk, st.network, None).ok()),
+            // A confirmed row that cannot be built is a store error, not a
+            // tx the batch leaves out.
+            Listing::Confirmed => return build_tx_json(&st.query, fk, st.network, None).map(Some),
             Listing::Mempool => {}
             Listing::Gone => return Ok(None),
         }
@@ -417,7 +419,7 @@ async fn sh_history_stream(st: AppState, sh: [u8; 32], asof: Option<[u8; 32]>) -
     let q = std::sync::Arc::clone(&st.query);
     let stall = st.send_stall;
     let started =
-        crate::handlers::store_blocking(move || match crate::handlers::sh_pin(&st, asof) {
+        crate::handlers::store_blocking(move |_| match crate::handlers::sh_pin(&st, asof) {
             Ok(Some(view)) => HistoryStart::Pinned(view),
             Ok(None) => HistoryStart::Reply(json_reply_here(Vec::<Value>::new())),
             Err(resp) => HistoryStart::Reply(resp),
@@ -469,7 +471,14 @@ pub async fn write_history(
     let mut open = Some(b'[');
     loop {
         let q = std::sync::Arc::clone(&q);
-        let step = crate::handlers::store_blocking(move || {
+        // `next_rows` refuses a taken turn before it moves the walk, so the
+        // rerun takes the walk back from the refused step.
+        let mut first = Some(walk);
+        let step = crate::handlers::store_blocking(move |refused| {
+            let mut walk = match refused {
+                Some((walk, _)) => walk,
+                None => first.take().expect("first run takes the walk"),
+            };
             let rows = walk.next_rows(&q);
             (walk, rows)
         })
@@ -609,7 +618,10 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
                     },
                     Err(e) => return store_err(e),
                 },
-                _ => from_mempool(id),
+                Ok(None) => from_mempool(id),
+                // A failed lookup is not an unknown txid: `[]` would say
+                // nothing spends its outputs.
+                Err(e) => return store_err(e),
             },
         };
         total += u64::from(nout);
@@ -618,6 +630,10 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
         }
         nouts.push(nout);
     }
+    let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
+        Ok(t) => t,
+        Err(e) => return store_err(e),
+    };
     let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
         Ok(v) => v,
         Err(r) => return r,
@@ -629,12 +645,15 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
         }
         // An unparseable id has `nout == 0`, so it writes `[]`.
         let id = id.as_ref().unwrap_or(&[0; 32]);
-        if let Err(e) = write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref()) {
+        if let Err(e) = write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
+        {
             return store_err(e);
         }
     }
     body.push(b']');
-    json_bytes_reply(body)
+    // The middleware checks this view, the one the slots were read on, is
+    // still live once the body is built.
+    maybe_attach_view(json_bytes_reply(body), view)
 }
 
 #[cfg(unix)]
@@ -673,11 +692,14 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
         let Some(arr) = v.as_array() else {
             return bad_request("body must be a JSON array of txid:vout");
         };
+        let mp = st.mempool.as_deref();
+        let settle0 = pool_settle(mp);
         let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
             Ok(v) => v,
             Err(r) => return r,
         };
-        let mp = st.mempool.as_deref();
+        #[cfg(debug_assertions)]
+        outspends_pinned(&st.query);
         let mut out = Vec::with_capacity(arr.len());
         for x in arr {
             let Some(s) = x.as_str() else {
@@ -696,7 +718,7 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
                 out.push(json!({"spent": false}));
                 continue;
             };
-            match outspend_json(&st.query, mp, &txid, vout, view.as_ref()) {
+            match outspend_json(&st.query, mp, &txid, vout, view.as_ref(), settle0) {
                 Ok(v) => out.push(v),
                 Err(e) => return store_err(e),
             }
@@ -704,4 +726,39 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
         json_reply_here(out)
     })
     .await
+}
+
+#[cfg(all(unix, debug_assertions))]
+type PinHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(all(unix, debug_assertions))]
+static OUTSPENDS_PIN_HOOKS: std::sync::Mutex<Vec<(usize, PinHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Run `hook` once, after the next by-outpoint outspends request on this
+/// store has pinned its view and before it reads a slot. Debug builds only.
+#[cfg(all(unix, debug_assertions))]
+#[doc(hidden)]
+pub fn set_outspends_pin_hook_for_test(query: &rbitcoin_query::Query, hook: PinHook) {
+    OUTSPENDS_PIN_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((std::ptr::from_ref(query) as usize, hook));
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn outspends_pinned(query: &rbitcoin_query::Query) {
+    let key = std::ptr::from_ref(query) as usize;
+    let hook = {
+        let mut hooks = OUTSPENDS_PIN_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        hooks
+            .iter()
+            .position(|(k, _)| *k == key)
+            .map(|i| hooks.swap_remove(i).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
 }

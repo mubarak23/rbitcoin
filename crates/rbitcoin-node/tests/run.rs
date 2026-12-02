@@ -358,6 +358,59 @@ async fn onion_seednode_reaches_socks_from_operator_config() {
     );
 }
 
+/// A task that fails once the node is running stops it through the shutdown
+/// tail, so the store flush still syncs a dirty scripthash index. Returning
+/// early skipped it and the next start was refused (#2138). The first
+/// mempool task is the one tip entry runs; the second is the first perf tick
+/// in the tip-follow loop. A failed run binds no SV2 listener.
+#[tokio::test]
+async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
+    for (skip, in_loop) in [(0, false), (1, true)] {
+        let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+        let mut cfg = tiny_regtest(dir.path());
+        cfg.apply_kv("milestone", "0").unwrap();
+        cfg.apply_kv("listen", "0").unwrap();
+        cfg.apply_kv("max_inbound", "0").unwrap();
+        cfg.listen.use_seeds = false;
+        cfg.max_run_secs = Some(30);
+        cfg.apply_kv("sv2_tp_listen", "127.0.0.1:0").unwrap();
+        cfg.apply_kv(
+            "sv2_tp_authority_sec",
+            "zmBEmPhqo3A92FkiLVvyCz6htc3e53ph3ZbD4ASqGaLjwnFLi",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        arm_fail_mempool_task(skip);
+        rbitcoin_log::capture_logs(true);
+        let ran = tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
+            .await
+            .expect("the failed task stops the run");
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        let err = ran.expect_err("the failed task is the exit error");
+        assert!(err.to_string().contains("armed"), "skip={skip}: {err}");
+        let logged = |text: &str| lines.iter().any(|(_, l)| l.contains(text));
+        assert_eq!(
+            logged("catch-up complete"),
+            in_loop,
+            "skip={skip}: {lines:?}"
+        );
+        assert!(
+            logged("node: store flushed") || logged("node: flush warning"),
+            "skip={skip}: no store flush in {lines:?}"
+        );
+        assert!(
+            logged("node: shutdown steps"),
+            "skip={skip}: no tail in {lines:?}"
+        );
+        assert_eq!(
+            logged("sv2 TP on"),
+            in_loop,
+            "skip={skip}: SV2 binds only on a run that reached the loop: {lines:?}"
+        );
+    }
+}
+
 #[test]
 fn follow_dial_targets_keeps_i2p_connect() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1224,6 +1277,16 @@ fn shutdown_flag_and_node_handle_smoke() {
     failed.fail(rbitcoin_node::NodeError::Init("second".into()));
     assert!(failed.requested());
     assert_eq!(failed.result().unwrap_err().to_string(), "Error: first");
+    // A write-behind thread stores the shared flag, then fails the node.
+    let halted = Shutdown::new();
+    assert_eq!(halted.since_requested(), Duration::ZERO);
+    halted.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    halted.fail(rbitcoin_node::NodeError::Init("write-behind".into()));
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(
+        halted.since_requested() > Duration::ZERO,
+        "the stop time is recorded after the flag was already set"
+    );
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1494,6 +1557,27 @@ async fn sigterm_ends_a_start_waiting_on_tor_control() {
             out.iter().any(|l| l.contains("node: clean exit")),
             "{held}: SIGTERM must run the shutdown tail: {out:?}"
         );
+        let steps = out
+            .iter()
+            .find(|l| l.contains("node: shutdown steps"))
+            .unwrap_or_else(|| panic!("{held}: no shutdown step timing: {out:?}"));
+        for step in [
+            "since_request=",
+            "tail=",
+            "listeners=",
+            "writebehind=",
+            "tip_accept=",
+            "spend_checkpoint=",
+            "store_flush=",
+            "mempool_flush=",
+            "peers=",
+        ] {
+            assert!(steps.contains(step), "{held}: {step} missing: {steps}");
+        }
+        assert!(
+            !steps.contains("since_request=0ns"),
+            "{held}: the SIGTERM time was not recorded: {steps}"
+        );
     }
 }
 
@@ -1620,6 +1704,78 @@ fn startup_sets_datadir_hdd_on_the_store() {
     apply_startup_index_mode(&q, &cfg, 0).unwrap();
     assert!(q.store().datadir_hdd());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store-read budget is split across the API surfaces this config
+/// turns on. A surface that is off has no minimum, so one surface alone may
+/// use the whole budget; with fewer permits than surfaces each still has a
+/// minimum of one.
+#[test]
+fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
+    use rbitcoin_query::ApiSurface::{Electrum, Esplora, Rest, Rpc};
+
+    let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    /// One config: its budget, and the surfaces it turns on with each one's
+    /// expected minimum and ceiling.
+    struct Case {
+        label: &'static str,
+        budget: usize,
+        on: &'static [(rbitcoin_query::ApiSurface, (usize, usize))],
+    }
+    let cases = [
+        Case {
+            label: "only-electrum",
+            budget: 6,
+            on: &[(Electrum, (6, 6))],
+        },
+        Case {
+            label: "electrum-esplora",
+            budget: 6,
+            on: &[(Esplora, (3, 5)), (Electrum, (3, 5))],
+        },
+        Case {
+            label: "all-four",
+            budget: 7,
+            on: &[
+                (Rpc, (2, 6)),
+                (Rest, (2, 6)),
+                (Esplora, (2, 6)),
+                (Electrum, (1, 6)),
+            ],
+        },
+        Case {
+            label: "rpc-electrum-hdd",
+            budget: 1,
+            on: &[(Rpc, (1, 1)), (Electrum, (1, 1))],
+        },
+    ];
+    for Case { label, budget, on } in cases {
+        let has = |s| on.iter().any(|(x, _)| *x == s);
+        let dir = scratch_dir(&format!("read-shares-{label}"));
+        let q = Query::open_or_create_tiny(&dir).unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.store_read_budget = Some(budget);
+        cfg.rpc.listen = has(Rpc).then_some(addr);
+        cfg.rpc.rest = has(Rest);
+        cfg.listen.electrum = has(Electrum).then_some(addr);
+        cfg.listen.esplora = has(Esplora).then_some(rbitcoin_esplora::EsploraListen::Tcp(addr));
+        apply_startup_index_mode(&q, &cfg, 0).unwrap();
+        let b = q.api_read_budget();
+        for (surface, limits) in on {
+            assert_eq!(
+                (b.min(*surface), b.ceil(*surface)),
+                *limits,
+                "{label}: {surface:?}"
+            );
+        }
+        for surface in rbitcoin_query::ALL_API_SURFACES
+            .into_iter()
+            .filter(|s| !has(*s))
+        {
+            assert_eq!(b.min(surface), 0, "{label}: {surface:?} is off");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -1790,6 +1946,56 @@ fn startup_reports_a_tweak_repair_that_cannot_read_the_keep_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A store flush that fails at exit fails the stop, so the process exits
+/// non-zero and a service manager sees it (#2144 review).
+#[test]
+fn a_failed_store_flush_at_exit_is_the_exit_error() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let dir = scratch_dir("exit-flush-fails");
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut txid = [0u8; 32];
+    txid[31] = 0xcc;
+    let ta = TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(
+            u32::MAX,
+            vec![0x04, 1],
+            vec![vec![0x22]],
+        )],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207f_ffff,
+        nonce: 0,
+        merkle_root: txid,
+        hash: txid,
+        size: 0,
+        weight: 0,
+    };
+    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    q.clear_seqsigwit_ram_window();
+    std::fs::remove_file(q.store().path().join("seqsigwit.window/0.bin")).unwrap();
+
+    let shutdown = Shutdown::new();
+    flush_store_for_exit(&q, &shutdown);
+    assert!(shutdown.result().is_err(), "a failed store flush exited 0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pack-marked head whose inclusion floor is behind the tip must not open
 /// Electrum. Tip follow still starts so write-behind can catch up.
 #[test]
@@ -1817,13 +2023,13 @@ fn enter_tip_mode_does_not_ready_electrum_when_inclusion_lags() {
 }
 
 /// A tip-mode query whose heavy key was torn and then degraded by an append.
-fn degraded_heavy_query(label: &str) -> (std::path::PathBuf, Arc<Query>, [u8; 32]) {
+fn degraded_heavy_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Arc<Query>, [u8; 32]) {
     let (dir, q, key) = rbitcoin_query::testutil::heavy_sh_extent_query(label, 0);
     let q = Arc::new(q);
     rbitcoin_query::testutil::tear_sh_extent_head(&q, &key);
     connect_heavy_pay(&q, 1);
     assert!(q.sh_degraded(), "the append hit the torn key");
-    (dir.path().to_path_buf(), q, key)
+    (dir, q, key)
 }
 
 /// One more block paying the heavy script on top of the tip.
@@ -2282,7 +2488,7 @@ async fn dns_seeds_wait_for_known_peers_first() {
 }
 
 /// `--esplora-max-inflight` reaches the listener: with a limit of one, a
-/// request whose body never arrives makes the next request wait.
+/// request held in its handler makes the next request wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_esplora_applies_max_inflight() {
     use rbitcoin_consensus::{ChainParams, Milestone};
@@ -2299,6 +2505,14 @@ async fn start_esplora_applies_max_inflight() {
         Milestone::NONE,
     ));
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    // The stalled request takes the slot, then waits on the one store
+    // permit held here. A stalled body would not: it is read first.
+    hub.query.set_api_read_budget(1);
+    let store = hub
+        .query
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
     let shutdown = Shutdown::new();
     let handles = start_esplora_if_ready(
         true,
@@ -2306,6 +2520,7 @@ async fn start_esplora_applies_max_inflight() {
         Network::Regtest,
         None,
         1,
+        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
         &shutdown,
         Arc::clone(&hub),
         &mp,
@@ -2326,7 +2541,7 @@ async fn start_esplora_applies_max_inflight() {
     };
     let mut stall = TcpStream::connect(addr).await.unwrap();
     stall
-        .write_all(b"POST /tx HTTP/1.1\r\nHost: x\r\nContent-Length: 64\r\n\r\n")
+        .write_all(b"GET /blocks HTTP/1.1\r\nHost: x\r\n\r\n")
         .await
         .unwrap();
     // The stall may not hold the slot yet. Wait until this GET is counted
@@ -2356,7 +2571,7 @@ async fn start_esplora_applies_max_inflight() {
         }
     }
     let waiting = waiting.expect("a limit of one makes the second request wait");
-    drop(stall);
+    drop(store);
     let out = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .expect("the freed slot serves the waiting GET")

@@ -14,6 +14,23 @@ fn dir() -> PathBuf {
     p
 }
 
+/// A [`dir`] removed when the test ends, on success or panic.
+struct CleanDir(PathBuf);
+
+impl CleanDir {
+    /// The guard and its path.
+    fn new() -> (Self, PathBuf) {
+        let d = dir();
+        (Self(d.clone()), d)
+    }
+}
+
+impl Drop for CleanDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn delta_dir(d: &std::path::Path) -> PathBuf {
     d.join(SPEND_DELTA_DIR)
 }
@@ -158,17 +175,6 @@ fn a_fast_checkpoint_logs_one_info_summary_and_debug_detail() {
         })
         .collect();
     assert_eq!(details.len(), 1, "{logs:?}");
-}
-
-#[test]
-fn a_slow_checkpoint_promotes_its_detail_to_info() {
-    let mut r = CheckpointReport::default();
-    assert!(!rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
-    r.total_ms = rbitcoin_store::spend_delta::CHECKPOINT_SLOW_TOTAL_MS;
-    assert!(rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
-    r.total_ms = 0;
-    r.body_sync_ms = rbitcoin_store::spend_delta::CHECKPOINT_SLOW_SYNC_MS;
-    assert!(rbitcoin_store::spend_delta::checkpoint_detail_is_info(&r));
 }
 
 #[test]
@@ -577,11 +583,17 @@ fn a_short_delta_record_is_an_error_not_an_unspent_slot() {
 /// A schema-29 datadir with one confirmed create, its single spend slot at
 /// byte 16 of `spent.body`, and `meta` back at 29.
 fn schema_29_store(d: &std::path::Path) {
+    schema_29_store_with(d, |_| {});
+}
+
+/// [`schema_29_store`] with `chain` run on the new store first.
+fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store::Store)) {
     use rbitcoin_primitives::Fk;
     use rbitcoin_store::header_table::HeaderRecord;
     use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 
     let s = rbitcoin_store::Store::create_tiny(d).unwrap();
+    chain(&s);
     let hdr = HeaderRecord {
         prev_fk: Fk::NULL,
         version: 1,
@@ -673,9 +685,193 @@ fn a_populated_schema_29_log_becomes_a_delta_generation() {
     drop(s);
     assert!(!d.join("spend.pages.commit").exists());
     assert!(!d.join("spend.pages").exists());
-    assert_eq!(rbitcoin_store::store::check_meta(&d).unwrap(), 30);
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_primitives::SCHEMA_VERSION
+    );
     let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some(meta));
+}
+
+/// An upgrade whose open fails after the spend delta published its
+/// adoption already says the current schema, and the 29 log is gone: no schema-29
+/// binary can open the datadir and write spends the published delta would
+/// never read.
+#[test]
+fn an_upgrade_open_that_fails_after_the_adoption_is_already_current() {
+    let (_clean, d) = CleanDir::new();
+    schema_29_store(&d);
+    let meta =
+        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk::NULL, 7).unwrap();
+    write_schema_29_log(&d, &[(0, page_zero_image(meta))], 0, false);
+    // The header table opens after the tx table: its refusal fails the open
+    // once the adoption published.
+    let path = d.join("header.body");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..4].copy_from_slice(b"XXXX");
+    std::fs::write(&path, bytes).unwrap();
+    assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_primitives::SCHEMA_VERSION
+    );
+    assert!(!d.join("spend.pages.commit").exists());
+    assert!(!d.join("spend.pages").exists());
+}
+
+/// An upgrade that died after the first schema-30 open created
+/// `spent.delta/` but before the adoption published: `meta` is still 29, so
+/// the next open adopts the dense body's spends again.
+#[test]
+fn an_upgrade_killed_before_the_adoption_adopts_again() {
+    let (_clean, d) = CleanDir::new();
+    schema_29_store(&d);
+    let slot =
+        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk(9), 0).unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("spent.body"))
+            .unwrap();
+        f.seek(SeekFrom::Start(16)).unwrap();
+        f.write_all(&slot).unwrap();
+    }
+    // An open that fails before the adoption leaves `meta` at 29: a
+    // `spent.delta` that is a file stops it there.
+    std::fs::write(delta_dir(&d), b"x").unwrap();
+    assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        29,
+        "meta moved to 30 before the adoption published"
+    );
+    std::fs::remove_file(delta_dir(&d)).unwrap();
+    drop(SpendPageLog::create(&d).unwrap());
+    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
+    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(slot));
+    drop(s);
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_primitives::SCHEMA_VERSION
+    );
+}
+
+/// Heights `0..20` sealed at the tip, then `confirmed[16]` nulled: the
+/// crash an older binary left in the block that holds the sealed tip.
+#[cfg(debug_assertions)]
+fn sealed_chain_with_tip_block_hole(s: &rbitcoin_store::Store) {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_store::header_table::{block_header_hash, HeaderRecord};
+
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let mut parent = [0u8; 32];
+    let mut prev = Fk::NULL;
+    for h in 0..20u32 {
+        let mut merkle = [0u8; 32];
+        merkle[0] = h as u8;
+        let (timestamp, bits) = (h + 1, 0x207fffff);
+        let rec = HeaderRecord {
+            prev_fk: prev,
+            version: 1,
+            timestamp,
+            bits,
+            nonce: h,
+            merkle_root: merkle,
+            hash: block_header_hash(1, &parent, &merkle, timestamp, bits, h),
+            size: 0,
+            weight: 0,
+        };
+        parent = rec.hash;
+        prev = s.put_header(&rec).unwrap();
+        s.confirmed.set(&write, Height(h), prev).unwrap();
+    }
+    s.headers.flush().unwrap();
+    s.flush_class_c_tip().unwrap();
+    s.confirmed.set_raw_for_test(&write, Height(16), 0).unwrap();
+    s.confirmed.flush().unwrap();
+    rbitcoin_store::spend_durable::SpendDurable::new(17, 17)
+        .store(s.path())
+        .unwrap();
+}
+
+/// An upgrade that cuts a hole in the sealed tip block and stops before the
+/// spend delta adopts `spent.body` leaves `meta` at 29 and arms no mark. A
+/// mark needs `meta` 31, and a 31 datadir with a populated body and no
+/// `spent.delta/` refuses to open. The next open adopts the
+/// spends, then makes the cut durable.
+#[cfg(debug_assertions)]
+#[test]
+fn an_upgrade_stopped_after_the_tip_hole_cut_adopts_again() {
+    use rbitcoin_primitives::Height;
+
+    let (_clean, d) = CleanDir::new();
+    schema_29_store_with(&d, sealed_chain_with_tip_block_hole);
+    let slot =
+        rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk(9), 0).unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("spent.body"))
+            .unwrap();
+        f.seek(SeekFrom::Start(16)).unwrap();
+        f.write_all(&slot).unwrap();
+    }
+    // The stop: a `spent.delta` that is a file fails the open after the cut
+    // and before the adoption.
+    std::fs::write(delta_dir(&d), b"x").unwrap();
+    rbitcoin_store::page_guard::arm_store_mark_trace();
+    assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
+    let marks = rbitcoin_store::page_guard::take_armed_store_marks();
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        29,
+        "the tip hole cut published meta before the adoption"
+    );
+    assert!(marks.is_empty(), "armed before the adoption: {marks:?}");
+    std::fs::remove_file(delta_dir(&d)).unwrap();
+    let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
+    assert_eq!(s.spend_directory_slot(16).unwrap(), Some(slot));
+    assert_eq!(s.confirmed.tip_height(), Some(Height(15)));
+    drop(s);
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        31,
+        "the reopen publishes 31 after the adoption"
+    );
+}
+
+/// A schema-30 datadir that lost `spent.delta/` refuses to open, even when
+/// its sparse `spent.body` reaches the published end on disk: that length
+/// cannot tell it from a body an older schema's Class A filled, and adopting
+/// it would leave every spend the delta held unspent (#2038).
+#[test]
+fn a_schema_30_body_without_its_delta_refuses_whatever_its_length() {
+    let (_clean, d) = CleanDir::new();
+    schema_29_store(&d);
+    {
+        // The upgrade: adopts the body, writes the current `meta`.
+        let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
+        assert_eq!(
+            rbitcoin_store::store::check_meta(&d).unwrap(),
+            rbitcoin_primitives::SCHEMA_VERSION
+        );
+        let end = s.txs.spent.body_published_len();
+        drop(s);
+        std::fs::remove_dir_all(delta_dir(&d)).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("spent.body"))
+            .unwrap();
+        if f.metadata().unwrap().len() < end {
+            f.set_len(end).unwrap();
+        }
+    }
+    let err = rbitcoin_store::Store::open_tiny(&d)
+        .err()
+        .expect("a schema-30 body without spent.delta must refuse");
+    assert!(err.to_string().contains("spent.delta is missing"), "{err}");
 }
 
 /// A held schema-29 log is not refused: refusing after `meta` is 30 would
@@ -689,7 +885,10 @@ fn a_held_schema_29_log_opens_and_is_filtered() {
         rbitcoin_store::tx_table::encode_spent_slot(0, rbitcoin_primitives::Fk(9), 0).unwrap();
     write_schema_29_log(&d, &[(0, page_zero_image(meta))], 0, true);
     let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
-    assert_eq!(rbitcoin_store::store::check_meta(&d).unwrap(), 30);
+    assert_eq!(
+        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_primitives::SCHEMA_VERSION
+    );
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some(meta));
     s.drop_spends_above_tip().unwrap();
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some([0u8; 8]));
@@ -822,14 +1021,25 @@ fn checkpoint_merge_reads_records_in_one_batch() {
     assert_eq!(log.slot(pages[1]).unwrap(), Some([4; 8]));
 }
 
+/// An open-note cap small enough that reaching it costs nothing. The cap's
+/// own sizing is `a_window_after_the_cap_fills_past_it_without_growing`'s,
+/// at the production [`OPEN_EDGE_CAP`].
+///
+/// [`OPEN_EDGE_CAP`]: rbitcoin_store::spend_delta::OPEN_EDGE_CAP
+const EDGE_CAP: u64 = 1_024;
+
 /// A freeze empties the open notes, so it releases a confirm thread parked
 /// at the edge cap before the checkpoint writes anything.
 #[test]
 fn freeze_releases_an_edge_cap_waiter() {
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     let d = dir();
-    let log = Arc::new(SpendPageLog::create(&d).unwrap());
-    let cap = rbitcoin_store::spend_delta::OPEN_EDGE_CAP;
+    let policy = Policy {
+        open_edge_cap: EDGE_CAP,
+        ..Policy::DEFAULT
+    };
+    let log = Arc::new(SpendPageLog::create_with(&d, policy).unwrap());
+    let cap = EDGE_CAP;
     let slots: Vec<(u64, [u8; 8])> = (0..cap).map(|i| (16 + i * 8, [1u8; 8])).collect();
     log.note_slots(&slots).unwrap();
     log.bind_sync_wake(Arc::new((Mutex::new(false), Condvar::new())));
@@ -1082,6 +1292,7 @@ const SMALL: Policy = Policy {
     reclaim_rate: 1,
     fold_round_pages: usize::MAX,
     log_fold_min: 4 << 20,
+    open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
 };
 
 /// Below the ceiling at any size: reclaim every segment not wholly live, and
@@ -2288,6 +2499,7 @@ fn reclaim_reads_only_the_live_records() {
         reclaim_rate: 100,
         fold_round_pages: usize::MAX,
         log_fold_min: 4 << 20,
+        open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
     let d = dir();
     let mut body = MemBody::new(8 * 4096);
@@ -2325,6 +2537,7 @@ fn reclaim_does_not_read_a_record_this_checkpoint_rewrites() {
         reclaim_rate: 100,
         fold_round_pages: usize::MAX,
         log_fold_min: 4 << 20,
+        open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
     let d = dir();
     let mut body = MemBody::new(8 * 4096);
@@ -3154,11 +3367,15 @@ fn a_fold_file_that_stays_fails_the_checkpoint() {
 /// returns an error, and one success clears the count.
 #[test]
 fn checkpoints_that_keep_failing_stop_the_edge_cap_wait() {
-    use rbitcoin_store::spend_delta::{CHECKPOINT_FAILURES_STOP, OPEN_EDGE_CAP};
+    use rbitcoin_store::spend_delta::CHECKPOINT_FAILURES_STOP;
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     let d = dir();
-    let log = Arc::new(SpendPageLog::create(&d).unwrap());
-    let slots: Vec<(u64, [u8; 8])> = (0..OPEN_EDGE_CAP).map(|i| (16 + i * 8, [1u8; 8])).collect();
+    let policy = Policy {
+        open_edge_cap: EDGE_CAP,
+        ..Policy::DEFAULT
+    };
+    let log = Arc::new(SpendPageLog::create_with(&d, policy).unwrap());
+    let slots: Vec<(u64, [u8; 8])> = (0..EDGE_CAP).map(|i| (16 + i * 8, [1u8; 8])).collect();
     log.note_slots(&slots).unwrap();
     log.bind_sync_wake(Arc::new((Mutex::new(false), Condvar::new())));
     let (tx, rx) = mpsc::channel();
@@ -3205,7 +3422,6 @@ fn checkpoints_that_keep_failing_stop_the_edge_cap_wait() {
 /// [`checkpoints_that_keep_failing_stop_the_edge_cap_wait`] covers the stop.
 #[test]
 fn notes_a_failed_checkpoint_sealed_still_hold_the_edge_cap() {
-    use rbitcoin_store::spend_delta::OPEN_EDGE_CAP;
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     let d = dir();
     let mut body = MemBody::new((PAGES * 4096) as usize);
@@ -3214,7 +3430,11 @@ fn notes_a_failed_checkpoint_sealed_still_hold_the_edge_cap() {
         body.bytes[at..at + 8].copy_from_slice(&[0xa5u8; 8]);
     }
     body.fail_writes = true;
-    let log = Arc::new(SpendPageLog::create_with(&d, SMALL).unwrap());
+    let policy = Policy {
+        open_edge_cap: EDGE_CAP,
+        ..SMALL
+    };
+    let log = Arc::new(SpendPageLog::create_with(&d, policy).unwrap());
     log.adopt_v29(Vec::new(), 0, &body).unwrap();
     let mut tip = 0;
     let mut failed = 0;
@@ -3226,7 +3446,7 @@ fn notes_a_failed_checkpoint_sealed_still_hold_the_edge_cap() {
             failed += 1;
         }
     }
-    let slots: Vec<(u64, [u8; 8])> = (0..OPEN_EDGE_CAP).map(|i| (16 + i * 8, [1u8; 8])).collect();
+    let slots: Vec<(u64, [u8; 8])> = (0..EDGE_CAP).map(|i| (16 + i * 8, [1u8; 8])).collect();
     log.note_slots(&slots).unwrap();
     log.bind_sync_wake(Arc::new((Mutex::new(false), Condvar::new())));
     let (tx, rx) = mpsc::channel();
@@ -3412,6 +3632,7 @@ fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
         reclaim_rate: 4,
         fold_round_pages: 64,
         log_fold_min: 4 << 20,
+        open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
     };
     let mut body = FileBody {
         file: std::fs::OpenOptions::new()

@@ -40,7 +40,7 @@ Assert what changes the result for a real user, peer, or operator. That includes
 
 ### Waits
 
-A test waits on a signal the production path already publishes: the tip, the template generation, the stop bit, `active_commands`, a peer row, or a semaphore the server acquires. `store_budget_waiters` and `template_prev_waiters` are that signal when the call is blocked before `dispatch` lists it: the disk budget is full, or `template_prev` is waiting on the tip mutex. Both are `cfg(debug_assertions)` counters, so only debug builds publish them. The assert is what a session sees after that wake. Any other counter, park note, or thread-local that exists only so the test can see a thread park is not a signal.
+A test waits on a signal the production path already publishes: the tip, the template generation, the stop bit, `active_commands`, a peer row, or a semaphore the server acquires. `store_budget_waiters`, `template_prev_waiters`, and `tentative_waiters` are that signal when the call is blocked where no other surface shows it: the disk budget is full, `template_prev` is waiting on the tip mutex, or a local broadcast is waiting for a package that holds its txid to settle. All three are `cfg(debug_assertions)` counters, so only debug builds publish them. The assert is what a session sees after that wake. Any other counter, park note, or thread-local that exists only so the test can see a thread park is not a signal.
 
 A bare `sleep`, then an assert, is a flake. A poll until a condition the test already names, with a deadline, is a normal async test. Prefer `NodeClock`, `setmocktime`, `set_mock_now`, or a backdated `Instant` when that is the clock the code reads. `tokio::time::pause` plus `advance` is that clock. Do not add a new clock so a test can avoid a poll. The P2P wall table below is a budget. It is not permission to sleep.
 
@@ -58,13 +58,16 @@ meshes are the **`overlay-functional`** labeled / nightly / ship job
 ([`docs/overlay-functional.md`](docs/overlay-functional.md)), not default
 `cargo test`.
 
-The Linux `pread` job runs the same store and query suites with
-`RBITCOIN_IO=pread` after `qc` and `test`, in parallel with `coverage`.
+The Linux `pread-release` job runs the same store and query suites with
+`RBITCOIN_IO=pread` after `qc`. It reads no suite artifact.
 The `test` job does not set `RBITCOIN_IO`, so it stays on io_uring.
-`pread` is Actions-only. It is not part of the local gate list.
-`rust-forward` is the same wait: `cargo check --workspace --all-targets`
-on the channel in `rust-forward.toml`, beside `pread`. Product builds stay
-on rustc 1.95. It is not part of the local gate list.
+`pread-release` is Actions-only. It is not part of the local gate list.
+It also runs `cargo check --release` and `cargo doc`.
+`toolchains` waits for `qc` only: `cargo check --workspace --all-targets`
+on the channel in `rust-forward.toml`, beside `pread-release`, after the fuzz-run
+dry-run contract. Product builds stay on rustc 1.95. It is not part of the
+local gate list. Those three steps left `qc` so that `qc` stays shorter than
+`test`. `coverage` still waits for the suite.
 
 When adding or folding a pin:
 
@@ -72,7 +75,7 @@ When adding or folding a pin:
 |----|--------|
 | Extend an existing [catalog](#scenario-catalog) journey (same `/tmp` pad, more asserts) | A new skinny scenario that remine-pads the same chain |
 | Fold a twin once the journey asserts the same outcome | Twin unit + scenario for the same outcome. A unit that owns the neighboring bounds stays |
-| Delete a lower test only in a commit where a surface journey already asserts that outcome, so the 91% ratio holds. When no session result changes, delete the production branch and the test in that same commit | A new test whose only job is a line, a CRAP score, or a log sentence. A permutation unit of a function a journey already reaches is a real pin |
+| Delete a lower test only in a commit where a surface journey already asserts that outcome, so the 92% ratio holds. When no session result changes, delete the production branch and the test in that same commit | A new test whose only job is a line, a CRAP score, or a log sentence. A permutation unit of a function a journey already reaches is a real pin |
 | Live P2P/RPC on `cross_surface` / `integration_multinode` catalog tests | Grow `node_cli_and_surface_smoke` into a second live node |
 | New P2P behavior on `p2p_timeout_*` / compact / feeler / inbound-full | Stuff more asserts onto `two_node` |
 
@@ -189,9 +192,30 @@ backtraces still name the file and line. Release profiles are unchanged.
 
 Humans, CI, and `rearden-grok[bot]` keep `$PWD/target/dev` (this table,
 CONTRIBUTING, `shell.nix` / `flake.nix`). The nix hook sets that path when
-`CARGO_TARGET_DIR` is unset. `rearden-grok[bot]` on the operator VM, one
-worktree per session: [`rearden-vm-HOST.md`](rearden-vm-HOST.md). Other
-agents: ignore that file.
+`CARGO_TARGET_DIR` is unset.
+
+### Tight machines
+
+A machine with about 8 GiB of RAM, a root filesystem of about 40 GiB, or
+more than one cargo at a time is a tight machine. Local proof there is
+targeted `cargo test -p <crate> --test suite <filter>` plus clippy.
+GitHub Actions runs `cargo test --workspace`, coverage, and mutants.
+
+- One worktree and one dev silo per concurrent cargo. The silo is the
+  table above: `$PWD/target/dev`. Nix sets that path when
+  `CARGO_TARGET_DIR` is unset. Rustup users export it. Leave
+  `CARGO_HOME` at `~/.cargo`.
+- On `git switch`, remove `debug/incremental` inside that silo.
+  `cargo clean` that target when the dep graph, `RUSTFLAGS`, or hashed
+  bins in `debug/deps` changed. Do not `cargo clean` or delete another
+  live session's `target/`.
+- Before the first cargo, `df` the filesystem that holds the target.
+  Skip tests that write multi-GiB files under `/tmp`.
+
+The operator VM is one tight machine. Its paths and the
+`rearden-grok[bot]` push procedure are
+`~/.config/rbitcoin-grok/HOST.md` on that VM. That file is not in this
+repo. Other clones ignore the missing path.
 
 **Default vs heavy tiers**
 
@@ -199,7 +223,7 @@ agents: ignore that file.
 |------|---------|----------|
 | **Default** (CI / local full suite) | `cargo test --workspace` | Crate unit tests + scenarios + electrum + consensus_rules + live P2P (8-block `two_node`, restart reconstruct, dead-peer, hop serve, dual live seeders, post-IBD tip follow, getheaders gap fill, product `run_p2p --connect`) + hub reorgs. When agents run this suite: [`docs/how-we-plan.md`](docs/how-we-plan.md). Coverage stays a PR job. |
 
-**tmpfs:** Linux CI (`test`, `pread`, `coverage`, `mutants`) sets
+**tmpfs:** Linux CI (`test`, `pread-release`, `coverage`, `mutants`) sets
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER` to
 [`scripts/tmpfs-test-runner.sh`](scripts/tmpfs-test-runner.sh). Each test
 binary gets a private `TMPDIR` under `/dev/shm`, removed when it exits.
@@ -208,18 +232,27 @@ free (local workspace suite 141–299 s on disk, 79 s on tmpfs). With less than
 `RBTC_TEST_TMPFS_MIN_MB` (2048) free, it keeps the caller's `TMPDIR`.
 The same wrapper sets the child's address space to `RBTC_TEST_AS_MB`
 (6144, 6 GiB) so a mutant that allocates without bound dies in the test
-process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and
-`macos` stay on real disk. Local opt-in: export the same variable with an
-absolute path. Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
+process. `RBTC_TEST_AS_MB=0` leaves the caller's limit. `windows` and the required `macos` smoke job stay on real disk. Local
+opt-in: export the same variable with an absolute path. Keep default-tier
+fixtures small: on tmpfs, test bytes are RAM.
+
+`macos-test` points `TMPDIR` at a ram disk
+([`scripts/macos-test-ramdisk.sh`](scripts/macos-test-ramdisk.sh)) before
+the suite. Store tests still flush. `F_FULLFSYNC` on that disk returns
+instead of waiting on the machine's drive, which is the same idea as tmpfs.
 
 **Skip flushes (opt-in):** every `sync_all` / `sync_data` goes through
 `rbitcoin_store::durability`. On macOS a flush is `F_FULLFSYNC`, which waits
 on the whole drive, so suites that run many stores at once queue behind each
 other and miss their wall clocks. `cargo test --workspace --features
 skip-flushes` turns flushes off before any test runs in the query, net, rpc,
-ibd, and `rbitcoin-test` suites (`-p <crate> --features skip-flushes` for
-one). On one Mac those five took 1962 s with 24 failures, and 272 s with one
-failure that does not involve flushes.
+ibd, `rbitcoin-test`, electrum, esplora, sv2, and node suites (`-p <crate>
+--features skip-flushes` for one). On one Mac the first five took 1962 s with
+24 failures, and 272 s with one failure that does not involve flushes. In the
+`macos-test` job, electrum, esplora, and sv2 took 17–42 s, 18–37 s, and
+16–18 s with flushes, against about 3 s each on Linux, and node's
+`restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances`
+(290 connects) took 19.6 s against 0.6 s.
 
 A suite opts in with `skip-flushes = []` in its `Cargo.toml` and
 `rbitcoin_store::skip_flushes_before_main!();` at the top of
@@ -233,9 +266,9 @@ process the test starts, such as the `journey-node` in `asmap_journey`,
 still flushes. A test that needs a real flush belongs in a suite that does
 not call the macro, such as `rbitcoin-store`'s. The `skip-flushes-call` and
 `skip-flushes-macro` ast-grep rules refuse the switch anywhere else. CI's
-`pread` job runs each suite's switch test with the flag. The `macos-test`
-job runs the whole workspace with the flag, but only the five suites above
-skip flushes. The rest, such as electrum, esplora, and store, still flush.
+`pread-release` job runs each suite's switch test with the flag. The `macos-test`
+job runs the whole workspace with the flag, but only the nine suites above
+skip flushes. The rest, such as store and mempool, still flush.
 The workspace `cargo test` step in the required `test` job and
 `ci-os-smoke.sh` do not pass the flag, so every suite they run flushes.
 
@@ -245,7 +278,7 @@ The workspace `cargo test` step in the required `test` job and
 
 **Baseline (agent VM, warm test profile, 2026-08-07):** full `cargo test --workspace` was **~1000 s (~17 min)** before store fan-in scale fixes. After parameterizing fan-in targets and shrinking SH head default benches (`6588b62` era): `rbitcoin-store --lib` serial **~26 s** (was **~498 s**); `sorted_run` module **~1 s** (was **~191 s**).
 
-**CI-class (2026-08-17):** required GitHub Actions `test` job (`ubuntu-latest`, `cargo test --workspace` + node/cli build) is **~85 s** (PR 85). That meets the ≤3 min budget and the **&lt;2 min** stretch on CI hardware. Do **not** re-run multi-minute full-suite timing loops as a planning spike; package walls below are still the local budget if a change feels slow.
+**CI-class (2026-08-17):** required GitHub Actions `test` job (`ubuntu-latest`, `cargo test --workspace` + node/cli build) is **~85 s** (PR 85). That sample met the ≤3 min budget and the **&lt;2 min** stretch on that day's CI hardware. The dates in this section are samples. Remeasure when a change feels slow. Do not loop full-suite timing as a planning spike. Package walls below are still the local budget.
 
 **Agent VM (2026-10-03, warm test profile, tmpfs runner):** `cargo test --workspace` was **199.3 s** on `1d2f8896` and **117.2 s** / **118.5 s** after this cut, rebased onto current master. `end_of_ibd` went from **83.8 s** to **~23 s** (the work-fork journey was two 30 s stall waits, then **~5 s**). `cross_surface` went from **19.3 s** to **~9.5 s**. `integration_multinode` stayed **~32 s**.
 
@@ -300,8 +333,11 @@ frontier reassignment after EOF without waiting for header timeout intervals.
 | loom | Class C sequence counter (`get_sample`, `get_range`) | a new length arrives with the slot from before that store, or a header first/count pair mixes two generations |
 | loom | `VarTable::published_meta` | a reader pairs the new count with the old body end (no acquire fence before the second counter load) |
 | loom | Class C flush exclusion (`set`, `flush_dirty_between`) | a store returns Ok, the flush marks the table clean, and the slot it sampled is the one left on disk |
+| loom | scripthash `dirty_publish` / `flush` | a failed publish drops its guard before `hold`, and the flush unlinks `scripthash.dirty` |
 
 A `Relaxed` even publish fails both sequence closures. `get_sample` then sees a new length with the slot from before that store. `get_range` mixes two header generations (`(Fk(50), 4)`). Storing the length before the slots, while the even step stays a release, still passes: readers wait for that even value. The slot closure is one `set` against one `get_sample`. The header closure stores `(Fk(10), 4)` before either thread starts, then races one `put_range` of `(Fk(50), 9)` against one `get_range`. Each stays at preemption bound 2. A higher nightly bound does not raise that cap. The bound does not explore every aarch64 reorder of a release on the odd advance, so the fence order is part of the protocol and not something this model is claimed to exhaust. Neither closure flushes, so they do not cover exclusion.
+
+The scripthash model calls `publish_that_fails` and `flush`. `ShDirty`'s mutex and rwlock are loom's under `--cfg loom`. Moving `hold` to after the scope drops fails it: the flush unlinks `scripthash.dirty`. The stage window is `a_flush_during_stage_waits_for_the_commit`. That append pauses with the allocator already moved, and both `flush` and `flush_for_close` have to still be in that wait. The index is unmarked there, so the close takes `flush_async`. A pause can force it, so it is not this model.
 
 The flush model calls `ArrayTable::set` and `flush_dirty_between`. A relaxed odd increment and a release store of `flushing` fail it: the store returns Ok, the mark is clean, and disk still holds the slot the flush sampled (`disk=5`, `sampled=5`). The odd bit and `flushing` are `SeqCst` in both directions. A `SeqCst` fence between the odd store and the flag load, and between the flag store and the counter load, is the order this model checks: loom 0.7 does not order `SeqCst` accesses with each other. `check_at_most(3)` keeps the model at preemption bound 3 when the nightly job sets `LOOM_MAX_PREEMPTIONS=4`. The pull-request budget stays 2, which is enough for that lost store. `strong_tx` uses that same flush. Its body length is in bytes.
 
@@ -313,7 +349,7 @@ PR budget: loom preemption bound 2, shuttle 2_000 PCT iterations and 2_000 rando
 
 | Metric | Required |
 |--------|----------|
-| Line coverage | Production LCOV `LH`/`LF` from `./scripts/coverage.sh` **≥ 91%** (unrounded `LH*100 >= LF*91`). No never-falls ratchet — llvm-cov hit counts jitter tens of lines on the same tree. |
+| Line coverage | Production LCOV `LH`/`LF` from `./scripts/coverage.sh` **≥ 92%** (unrounded `LH*100 >= LF*92`). No never-falls ratchet — llvm-cov hit counts jitter tens of lines on the same tree. |
 | Branch coverage | **≥ 90%** when measured on nightly with `--branch`; on stable, region-partial lines in the text report may remain — still close large gaps via scenarios |
 
 Test modules (`*_tests.rs`, `/tests/`, `testutil.rs`, crate `rbitcoin-test`)
@@ -326,7 +362,7 @@ fails `qc` when one returns there; `rbitcoin-bench` keeps its `--lib`
 tests. `#[cfg(debug_assertions)]` hooks in
 production files still count. Those hooks also mean the suites link only in
 the `dev` / `test` profiles: `cargo test --release` does not build. The
-release profile is compiled on every PR by `cargo check --release` in `qc`
+release profile is compiled on every PR by `cargo check --release` in `pread-release`
 (workspace shape and the `-p rbitcoin-node -p rbitcoin-cli -p rbitcoin-store`
 product shape that `nix/rbitcoin.nix` and `release.yml` build) and built for
 real only at tag time. The labeled harnesses build `rbitcoin-node` in the
@@ -344,7 +380,8 @@ they must sum to the badge `lh`/`lf`. A red PR does not publish.
 `cargo llvm-cov`'s text “Missed Lines” column can count *partial regions within
 a line* (for example match or-patterns) even when the line executed. The gate
 uses LCOV line hit/total (`LH`/`LF`). HTML remains a diagnostic report under
-`coverage/`.
+`coverage/`. CI sets `COVERAGE_HTML=0` and skips it, since it uploads only
+`badge.json` and `crap.json`.
 
 ```bash
 nix-shell
@@ -355,13 +392,16 @@ Uses `cargo llvm-cov` with optional branch instrumentation. Local install if
 missing: `cargo install cargo-llvm-cov --locked`. On Nix, prefer
 `cargo-llvm-cov` from nixpkgs when available.
 
-**CI:** the `coverage` job installs a **prebuilt** `cargo-llvm-cov@0.6.14` via
-`taiki-e/install-action` pinned to a commit SHA (not a floating `v2` tag) —
-it does **not** `cargo install` from crates.io on every PR. The job is
-`timeout-minutes: 20` (step 15; `coverage.sh` GNU `timeout` 12m around
-`llvm-cov test`, override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented
-binary cannot sit until the runner 6h default. Do not pass `--report-time`
-(stable rustc 1.95.0 rejects it).
+**CI:** the `test` job installs prebuilt `cargo-llvm-cov@0.6.14` and
+`cargo-crap@0.4.3` via `taiki-e/install-action` pinned to a commit SHA (not a
+floating tag) and runs this script once, with the write probe on and
+`COVERAGE_HTML=0`. The `coverage` job downloads that lcov and runs the script
+again with `COVERAGE_SKIP_TESTS=1`: the floor and CRAP run, the suite does
+not. Neither job `cargo install`s from crates.io. Both are
+`timeout-minutes: 20` (step 15; GNU `timeout` 12m around `llvm-cov test`,
+override `LLVM_COV_TEST_TIMEOUT`) so a hung instrumented binary cannot sit
+until the runner 6h default. Do not pass `--report-time` (stable rustc
+1.95.0 rejects it).
 
 **Target dir:** the script sets `CARGO_TARGET_DIR` to **`target/cov`** (override
 with `CARGO_TARGET_DIR_COV`). Day-to-day `cargo test` / clippy use **`target/dev`**
@@ -413,7 +453,7 @@ that line.
 5. The narrow pure-result case in [True journeys](#true-journeys): one unit
    on that shipped function, reason in the test. A reopened store that can
    show the result is case 3.
-6. Stop when the ratio is **≥ 91%**. Do not add a private-helper test to
+6. Stop when the ratio is **≥ 92%**. Do not add a private-helper test to
    get there.
 
 ## Structural lints, CRAP, Miri, mutants
@@ -431,8 +471,9 @@ matches scalar in default tests). Owner: [`docs/quality.md`](./docs/quality.md).
 | **ast-grep** | `./scripts/ast-grep.sh` (needs `ast-grep` on `PATH`; `nix-shell` / `nix develop` provide it). Fixture self-test: `./scripts/ast-grep.test.sh` | Step in required job `qc` |
 | **unwrap ratchet** | `./scripts/unwrap-ratchet.sh`. Ceiling: `lint/unwrap-baseline.txt`. Self-test: `./scripts/unwrap-ratchet.test.sh` | Step in required job `qc` |
 | **hex ratchet** | `./scripts/hex-ratchet.sh`. Ceiling: `lint/hex-baseline.txt`. Self-test: `./scripts/hex-ratchet.test.sh` | Step in required job `qc` |
+| **page-write ratchet** | `./scripts/page-write-ratchet.sh`. Ceiling: `lint/page-write-baseline.txt`. Self-test: `./scripts/page-write-ratchet.test.sh`. Counts raw store and mempool page writes that bypass the `TableFile` write door (`pwrite`, `pwrite_batch`, `pwrite_exact`, `handle_pwrite_all`, `set_len`, `set_file_len`, `truncate`, `fs::write`, `WriteOp`, io_uring `opcode::Write`, any `FileExt` mention, import or path-qualified call). `write_all` counts in both crates; the store's frozen sites write a whole new file or a temp, or replay a synced ahead image at open. `write_at`, `pwrite_all`, `write_uncommitted`, `persist_hwm`, `write_trailer`, and `zero_range` are the door and are not counted. The ceiling is a per-file, per-token count: moving one call inside a file does not fail. A count that goes up fails, and so does a drop until that line is lowered in the same commit | Step in required job `qc` |
 | **cargo-crap** | After LCOV, `./scripts/coverage.sh` calls `./scripts/coverage-crap.sh` (skip if `cargo-crap` missing). `--fail-above --threshold 30`; `.cargo-crap.toml` allowlists today's production CRAP>30 functions (remove a name when it scores ≤30). A new failure is answered by deleting branches until one path remains, or by extending the catalog journey that owns the feature so those branches run. Allowlist additions follow [`docs/code-shape.md`](docs/code-shape.md): do not split a Core-faithful opcode loop or an io_uring machine to beat a score. A test whose only effect is to change the CRAP input is not the fix. Dry-run: `CRAP_DRY_RUN=1 ./scripts/coverage-crap.sh`. Self-test: `./scripts/coverage-crap.test.sh` | Rides required `coverage`. No `--fail-regression` (llvm-cov coverage % jitters per function) |
-| **coverage ignore / badge** | `./scripts/coverage.test.sh` (filename ignore, Tier A IBD not skipped, 91% floor, Shields JSON). Publish dry-run: `BADGE_DRY_RUN=1 ./scripts/publish-coverage-badge.sh` | `test` job self-test; `coverage` job writes `coverage/badge.json` and, on green `master`, pushes `badges/coverage.json` |
+| **coverage ignore / badge** | `./scripts/coverage.test.sh` (filename ignore, Tier A IBD not skipped, 92% floor, Shields JSON). Publish dry-run: `BADGE_DRY_RUN=1 ./scripts/publish-coverage-badge.sh` | `test` job self-test; `coverage` job writes `coverage/badge.json` and, on green `master`, pushes `badges/coverage.json` |
 | **Miri** | `./scripts/miri.sh` → `cargo +nightly miri test -p rbitcoin-primitives`. Dry-run: `MIRI_DRY_RUN=1 ./scripts/miri.sh`. Self-test: `./scripts/miri.test.sh` | Nightly `miri.yml` (not required). Never `--workspace` |
 | **cargo-mutants** | Nightly, not a PR check. `./scripts/mutants-nightly.sh` lists `--workspace` mutants, runs new diff lines first, then walks a cursor through the rest. `rbitcoin-bench` is excluded (`.cargo/mutants.toml` and `--exclude` on both invocations; CLI replaces the config glob). `#[mutants::skip]` on an expression is the won't-test list; those mutants are omitted, not `MISSED`. Each job starts with one green `cargo test --features mutants --workspace --exclude rbitcoin-bench` (build, then a timed run). That run does not warm the mutants copy. Its test time, times five, floored at 60 seconds and capped at 20 minutes, is the timeout for a dependent rerun. A failing baseline prints at most 40 matching failure lines and the last 80 lines of that log, then exits before any mutant and leaves the cursor where the job found it. Each file batch then runs only that crate's tests: `--test-package` for the crate, no `--baseline=skip`, no `--timeout`, so cargo-mutants times the unmutated crate suite and kills a mutant at five times that. `-j 1`. Test binaries stay on tmpfs; the mutants copy stays on disk. A name that comes back `MISSED` is run again, only if another package links this one, with `--baseline=skip` and that workspace timeout, against the reverse cone (normal and dev dependencies, not `rbitcoin-bench`, not build-dependencies). The cone does not advance the cursor. A dependent catch is dropped from `missed.txt`. A batch that does not start a dependent run keeps the crate misses. An older log at that offset is not a catch. A dependent timeout or unviable result keeps the crate miss. A requested miss the dependent run did not finish stays. A dependent run that prints no outcome leaves the cursor where it was, so the next night tries that batch again. 8 hour budget across two jobs of 4 hours (a hosted job dies at 6). While both the new queue and the backlog have mutants, a job starts new batches only until half of its own budget has elapsed, then walks the backlog. Time the new queue does not use goes to the backlog. The second job resumes the cursor and does not open another new window after that half is used. An empty side does not block the other. When the backlog walk finishes, the job sets `new_base` to that job's HEAD, clears `new_skip`, sets `old_index` to 0, sets `old_name` to the first listed mutant, and rebuilds the backlog as every listed mutant at that commit. It keeps walking that backlog for whatever budget remains. The published cursor records `new_len`, `old_len`, `new_remaining`, `old_remaining`, `completed_new`, and `completed_old` for that job. Cursor and `MISSED` lines are pushed to the `mutants-state` branch; that branch wins over the `mutants-cursor` artifact, which is still uploaded and expires after 14 days. Resume continues at the saved backlog mutant name, or at the saved index modulo the current backlog length when that name is gone. A failed push fails the run. `MISSED` is uploaded and does not fail the run. Each invocation passes `--file` for one source file and at most `MUTANTS_BATCH` queued names from that file (default 200). cargo-mutants 27.1.0 emits `..` struct-field deletes without applying `--re`; one file keeps that repeat inside the file under test instead of retesting every such delete in the workspace on every batch. Those extra deletes are not given the dependent run. The crate run writes `caught.txt` under `--output`, the script adds every other phase-1 name that is not a requested miss, and the dependent run passes `--iterate`, which skips that list. `..` deletes the crate tests already caught are not run again. A dependent catch of one that still runs is dropped from `missed.txt`. The miss list is `missed.txt` on the `mutants-state` branch. | `mutants.yml` daily `47 0 * * *` (17:47 Pacific during PDT) and `workflow_dispatch`. Each job timeout 270 minutes. |
 
@@ -459,12 +500,12 @@ let (tip, tip_time) = pad_empty_from(&query, &params, tip, tip_time, 2, maturity
 
 Prefer **one high-level scenario** per behavior cluster. Delete lower-level tests when a newer scenario covers the same production paths.
 
-A cell that names a crate-local test describes the witness that exists today. It is not an instruction to keep that witness. On the next change to that behavior, move any unique assert onto the surface journey and delete the lower test once `./scripts/coverage.sh` still passes. If the surface journey cannot reach the lines, delete the production branch in that change.
+A cell that names a crate-local test describes the witness that exists today. It is not an instruction to keep that witness. On the next change to that behavior, move a unique outcome the journey does not already pin onto the surface journey, and delete the lower test once `./scripts/coverage.sh` still passes. Leave the unit's pin when it owns a neighborhood the journey already reaches. Do not copy that neighbor onto the journey. If no peer, client, or operator can cause those lines, delete the production branch and the test in that change.
 
 | ID | Layer | Description |
 |----|-------|-------------|
 | `overlay_config` | Node CLI + net | In-process onion / I2P / cjdns matrix: `onlynet`, proxy, SAM, reachable, accept-incoming, one parse or learn check per network, `--only-net` dial candidates, no cjdns dial until reachable, and one `peers` file round trip for all three. Live Tor, i2pd, and cjdns stay in overlay-functional. |
-| `node_cli_and_surface_smoke` | Lifecycle/CLI | Networks, `run_node`, config errors, CLI flags (incl. `--conf`, `--peer-timeout=0` refuse / `=1` smoke, unknown conf key errors, `min_relay_tx_fee=-1` and `network=nope` conf fail), dropped Core `--rpcuser`/`--rpcpassword`/`--rpcport`/`--rpcconnect`/`-rpcport` refuse, help/version (`rbitcoin-cli` help and version do not dial). Usage errors exit 2 before a datadir is touched: unknown flags, missing or bad values, and every concatenated, one-dash, or Core spelling of a native kebab flag. A missing conf, a bad line, a bad `log_level`, conf `rpcuser`/`rpcpassword`, and `max_outbound=0` exit 2 and open no store. Non-hex `--min-chain-work`, a signet challenge or block time off a custom signet, Fresh `--smoke --sp-tweaks --prune-seqsigwit` exits 0. A pruned datadir at taproot still starts tweaks while the origin through the dropped range is sealed or still in the last 288 blocks, and refuses when the tweak index does not cover the prune height. One smoke takes the native flag set together; bare network conf lines parse and CLI `--datadir` wins over conf `datadir`; `--datadir-cold` puts seqsigwit, txstat, and input on the cold store; a custom signet smokes. Signet: genesis header plus height-1 BIP325 connect. The assembled `NodeConfig` values and help text no surface reports are the node-crate `operator_conf_and_argv` (`--bytes-per-sigop`, `--block-reserved-sigops`, conf `sp_tweaks` together with `prune_seqsigwit`, conf `sp_tweaks=1` at the default dust and `sp_tweaks_dust` of 546, 0, or a non-numeric value, and Electrum or Esplora with and without `--sh-index` plus `--sh-index` alone) |
+| `node_cli_and_surface_smoke` | Lifecycle/CLI | Networks, `run_node`, config errors, CLI flags (incl. `--conf`, `--peer-timeout=0` refuse / `=1` smoke, unknown conf key errors, `min_relay_tx_fee=-1` and `network=nope` conf fail), dropped Core `--rpcuser`/`--rpcpassword`/`--rpcport`/`--rpcconnect`/`-rpcport` refuse, help/version (`rbitcoin-cli` help and version do not dial). Usage errors exit 2 before a datadir is touched: unknown flags, missing or bad values, and every concatenated, one-dash, or Core spelling of a native kebab flag. A missing conf, a bad line, a bad `log_level`, conf `rpcuser`/`rpcpassword`, and `max_outbound=0` exit 2 and open no store. Non-hex `--min-chain-work`, a signet challenge off a custom signet, `--metrics` without `--health-listen`, and a signet block time without a challenge exit 1. Fresh `--smoke --sp-tweaks --prune-seqsigwit` exits 0. A pruned datadir at taproot still starts tweaks while the origin through the dropped range is sealed or still in the last 288 blocks, and refuses when the tweak index does not cover the prune height. One smoke takes the native flag set together; bare network conf lines parse and CLI `--datadir` wins over conf `datadir`; `--datadir-cold` puts seqsigwit, txstat, and input on the cold store; a custom signet smokes. Signet: genesis header plus height-1 BIP325 connect. The assembled `NodeConfig` values and help text no surface reports are the node-crate `operator_conf_and_argv` (`--bytes-per-sigop`, `--block-reserved-sigops`, conf `sp_tweaks` together with `prune_seqsigwit`, conf `sp_tweaks=1` at the default dust and `sp_tweaks_dust` of 546, 0, or a non-numeric value, and Electrum or Esplora with and without `--sh-index` plus `--sh-index` alone) |
 | `three_stage_confirm_and_parent_pin_surface` | Consensus+query | Split load→scripts→write of pad+spend from genesis (header-plan BIP68 MTP); parent pin; load ready timeout/cancel; instance-owned `take_window` meters (a second engine's window stays empty); txstat fee / size / weight from the load assemble, restamp and its refuses; same-run create then spend; 546-shaped 2-vout merge + same-block chain + cross-batch head resolve; an already-at-height retry finishes a spend annotate |
 | `mempool_under_pressure` | Mempool + RPC (crate) | One entry in `orphanage`, `accept`, `tx_relay`, and `methods`: orphan reserve and expiry, sigops before script, rolling fee floor, cluster cap, parked min-relay orphan, and the package RPC rejects (unsorted, missing inputs, conflict, min-relay parent with maxfeerate child). A three-tx ancestor package whose grandparent and mid are under the relay floor admits when the grandchild pays. Fee 501 at vsize 5000 and 5001 floors to the same sat/kvB; a tight weight cap evicts the lighter txid. |
 | `sigop_adjusted_size_budget_and_reopen` | Mempool (crate) | One empty `ActiveMempool`: sigop-adjusted vsize (boundary, min relay, full-pool floor, RBF, package and 1p1c), the raw-weight cluster limit, the shared block sigop budget, and sigop cost plus bytes-per-sigop and reserve overlays across reopen and compact. Each beat restores an empty pool. |
@@ -480,7 +521,7 @@ A cell that names a crate-local test describes the witness that exists today. It
 | `sp_tweaks_confirm_life` | Consensus (crate) | One `silent_payments` chain through the index builder: two P2WPKH→P2TR spends around a fat ineligible spend; the naive walk, the window reader (parent inside or outside), the engine on the rebuilt wire tx, and the served index agree; the thin serve spans the middle txout but not its seqsigwit; two heights sealed in one window; range limits, the hole, singles vs range, and cut-through down to an all-spent tx. BIP352 vectors are the `silent_payments` consensus results |
 | `pruned_ibd_seals_tweaks_from_the_wire` | Query | Prune is on before the tweak origin. One P2WPKH→P2TR spend seals the same `A_tweak` as `tweak_from_tx` while the filter watermark stays behind, the row still serves after the keep window slides past it, and `seqsigwit.body` stays a header. `pruned_tweak_repair_uses_the_keep_window` reseals that height from the spill after the RAM cache is cleared, then refuses with the taproot layout error once the prune height covers it |
 | `official_vectors_labeled_receiving` | Electrum (crate) | Official BIP352 labeled receiving outputs through the subscription scanner: even/odd parity, large labels, mixed and multiple outputs, and implicit change label 0. Checks each output separately and rejects unrequested labels and another recipient's output. Also scans with ten labels and whole transaction output lists in both orders. |
-| `sh_history_caps` | Query (crate) | One `rbitcoin-query` suite scripthash with more creates than `--max-sh-creates`: the create count includes the pending write-behind; the full join and chain stats refuse; ascending and cursor pages that close before the cap are still served; a full newest-first page (only its tail is walked before the refusal), a wide newest-first gap, and a `from_height` window refuse above the cap, while a short newest page and those pages at cap 0 return their rows; a separate unspent script confirms a full page past the cursor stops before loading later creates; the `--max-sh-creates` lift serves the full join only on the thread that holds it; the history walk equals the open history at wave sizes 1, 2, 3 and 4096 while that history refuses at the cap (`history_walk_lists_each_bip30_instance`: a duplicate coinbase is a row at each height, matching `tx_count`) |
+| `sh_history_caps` | Query (crate) | One `rbitcoin-query` suite scripthash with more creates than `--max-sh-creates`: the create count includes the pending write-behind; the full join and chain stats refuse; ascending and cursor pages that close before the cap are still served; a full newest-first page, a deep-cursor page of a script longer than the page limit (both refused from the create count before the list is read), a wide newest-first gap, and a `from_height` window refuse above the cap, while a short newest page and those pages at cap 0 return their rows; a separate unspent script confirms a full page past the cursor stops before loading later creates; the `--max-sh-creates` lift serves the full join only on the thread that holds it; the history walk equals the open history at wave sizes 1, 2, 3 and 4096 while that history refuses at the cap (`history_walk_lists_each_bip30_instance`: a duplicate coinbase is a row at each height, matching `tx_count`) |
 | `esplora_write_deadline` | Esplora (crate) | Three server tests: a response write that never progresses is cancelled; a stall followed by a client that reads resets the deadline and finishes the response; and the real unix listener with an unread response larger than its buffers closes the connection at the request timeout, so a client that then drains it gets only part of the body. |
 | `chain_connect_reorg_and_growth` | Query | Synthetic growth; height index full rebuild; disconnect logs one `DisconnectTip` at warn and rewinds IBD marks and write locs; disconnect to empty (then refuses); same-height replace; reconnect and idempotent tip re-confirm. Corrupt merkle in the last 6 confirmed heights: `Query::open` shrinks (`VERIFY_TIP_BLOCKS=6`). A 257-create megakey block unlinks from SH and truncates tweaks on disconnect |
 | `consensus_mature_chain_spend_reconstruct_and_scripthash` | Consensus+query | **One** mature mine: spend, local prev_fk, double-spend (accept, Class A then accept, and `confirm_wire_run`), reopen reconstruct (`witness_block_bytes` == serialize), SH history windows, newest-first page, net-value summary, chain stats, join slot (dropped on tip change), listunspent without spent-create identity, spend-index-off fallback, touched-at-height; merkle proof, archived span reconstruct (P2TR / P2A sibling), confirm-run refuses, clear archived body. After disconnect, a queued child of the abandoned spend is neither a TipOnly hit nor a leftover fill, `resume_work_path_after_tip` still sees Class A bodies, and reconnecting them extends the height index. Packed create_fk layout stays `input_encode_create_fk_not_prev_txid` |
@@ -521,7 +562,7 @@ A cell that names a crate-local test describes the witness that exists today. It
 | `a_heavier_header_chain_keeps_its_context` | IBD (crate) | One hub: a challenger keeps median time while the tip is genesis (invalid at the median, valid one second later); that hub then confirms a stale ancestor, a heavier chain from below it replaces the candidate and drops its script skip, and a rewind uses the confirmed base work and height. Retarget is a second hub (period length is not regtest difficulty): a heavier fork across a gap retarget is adopted, rewind restores difficulty before the next retarget, and a challenger keeps its retarget snapshot. Those three checkpoint layouts cannot be one candidate. |
 | `analog_selector_keeps_each_boundary_rate` | Mempool (crate) | One selector table: the exact band edge, absolute log distance, the requested quantile, and the two-hundredth nearest window each keep their own rate. |
 | `fee_history_gaps_cache_and_reorg_share_one_history` | IBD (crate) | One history: heights without a hurdle are not observations, rates stay cached until a new height, only the newest hashes are kept, and a reorg drops those above. The RPC backfill stays `fee_history_backfills_from_the_chain_when_relay_starts`. |
-| `peer_header_dos_and_self_announce` | P2P (**default**, crate) | One hub and one peer: verack order (wtxidrelay and sendaddrv2 stick, ping is logged, redundant verack is ignored, sendaddrv2 and oversized addrv2 after verack disconnect), unknown-parent block and compact, a full header batch continues from its last header, minchainwork stays silent until the floor, bad proof-of-work disconnects and time-too-new does not, empty-locator serves only a hash that has a body, an ancient weaker header disconnects unless noban. A noban or manual peer stays up on a bad block and gathers no score, and a manual peer that sends `sendaddrv2` after verack is still dropped. A version-3 header at CLTV activation logs `bad-version`, and a far stamp logs `time-too-new`. An addr reply of 1000 to an addr-fetch peer is not misbehavior and 1001 is; a `getblocks` locator of 101 hashes gets an `inv` of the blocks after the fork point and 102 disconnects; a `sendcmpct` announce byte of 2 and a filtered-block `getdata` disconnect, and with no mempool a tx `getdata` gets no reply. A header naming an `invalidateblock`'d block disconnects although its parent is valid. A weaker fork 288 blocks under the tip keeps the session and 289 disconnects. |
+| `peer_header_dos_and_self_announce` | P2P (**default**, crate) | One hub and one peer: verack order (wtxidrelay and sendaddrv2 stick, ping is logged, redundant verack and version are debug lines and do not disconnect, a received addrv2 is a debug line, sendaddrv2 and oversized addrv2 after verack disconnect and an oversized one is not measured), unknown-parent block and compact, a full header batch continues from its last header, minchainwork stays silent until the floor, bad proof-of-work disconnects and time-too-new does not, empty-locator serves only a hash that has a body, an ancient weaker header disconnects unless noban. A noban or manual peer stays up on a bad block and gathers no score, and a manual peer that sends `sendaddrv2` after verack is still dropped. A version-3 header at CLTV activation logs `bad-version`, and a far stamp logs `time-too-new`. An addr reply of 1000 to an addr-fetch peer is not misbehavior and 1001 is; a `getblocks` locator of 101 hashes gets an `inv` of the blocks after the fork point and 102 disconnects; a `sendcmpct` announce byte of 2 and a filtered-block `getdata` disconnect, and with no mempool a tx `getdata` gets no reply. A header naming an `invalidateblock`'d block disconnects although its parent is valid. A weaker fork 288 blocks under the tip keeps the session and 289 disconnects. |
 | `self_announce_clearnet_then_overlay` | P2P (**default**, crate) | One address book, no chain: externalip is daily, loopback and `--no-discover` suppress it, then onion and i2p replace that clearnet address on the same book. |
 | `p2p_compact_hb_getblocktxn_and_orphan` | P2P (**default**) | One mature pad: HB coinbase `cmpctblock`, 2-tx compact → `getblocktxn` then same-peer compact retry while pending + `blocktxn` connect, unique short-id fill that fails header merkle → `getdata` (not `getblocktxn`, header not `BLOCK_FAILED`) then honest full `block` connects, orphan child GetData then parent accept (INV AlreadyHave), then live `getblocks` → `inv`, inbound `feefilter`, `filterload` disconnect. The pad seals filters through height 1, does not advertise `NODE_COMPACT_FILTERS` while the tip is ahead, stays silent for a stop at the tip, and answers `getcfilters` / `getcfheaders` / `getcfcheckpt` for the sealed height. An oversize locator is rejected. `mempool`, `filteradd`, and `filterclear` disconnect. Live mutated `block` disconnects in `on_block`. Inbound `getdata` of 20 witness blocks queues `MAX_SERVE_BLOCKS` (16), sends its `notfound`, and returns; the rest is served once the writer drains (`getdata_past_serve_cap_waits_for_writer`). The paused tail is served before the next `getdata`, and the session still pings and times out a peer that does not read (`paused_getdata_tail_is_served_before_the_next_getdata`, `paused_session_still_times_out_a_silent_peer`). A tip announce or `getblocktxn` block frees no serve slot (`uncounted_bodies_do_not_open_serve_slots`). Same-peer pending compact skip is `same_peer_pending_cmpct_does_not_getblocktxn_again`. Tokio-worker park and park-not-reject logs are `peer_blocksonly_and_orphan_tx` |
 | `p2p_feeler_completes_and_closes` | P2P (**default**) | Outbound feeler: VERSION then close (`feeler connection completed`). No live follow; dummy has no completed inbound. Same test: `run_feeler_timed` silence is `Timeout`. Inbound/outbound/plain silence stay `handshake_timeout_after_silence` |
@@ -540,7 +581,7 @@ A cell that names a crate-local test describes the witness that exists today. It
 | `tip_follow_getheaders_catches_missed_blocks` | P2P (**default**) | Blocks mined while disconnected fill via post-connect `getheaders` |
 | `outbound_full_relay_refills_to_max_outbound` | P2P (**default**) | After catch-up, with no `--connect` and no `--trust-peer`, live `outbound-full-relay` sessions equal `--max-outbound` (more than 3) from the address book. Disconnecting those sessions brings the count back to that cap without a stale-tip wait. A `--seed-node` `getaddr` reply of more than 3 addresses is dialed as outbound full-relay. A pinned `--connect` or `--trust-peer` set does not gain book peers. At the cap, a stale tip rotates one outbound full-relay peer only when seeds are enabled |
 | `trust_peer_applies_waivable_faults_from_its_session_only` | Node CLI + P2P + RPC | The operator CLI (`journey-node`) with `--trust-peer` naming a scripted listener, stderr as the operator log. Catch-up from that peer connects a block whose coinbase commits to the wrong height and logs one `WARN trust-peer: applied block <hash> height 1: bad-cb-height`. With the mode on, `submitblock` of an excess-subsidy child is `bad-cb-amount`, the tip stays, and no `trust-peer:` line names it. The trusted session announcing that same block connects it with one `bad-cb-amount` applied line. Header faults, proof of work, the other waivable rules, and the mempool marks stay crate units |
-| `end_of_ibd_follow` | P2P (**default**) | Miner plus `--sh-index` syncer. One mature regtest: coinbases pay script A, one spend pays script B. IBD reaches that tip, leaves IBD, and Electrum history matches. The next block tip-follows. Restart does not rewrite the scripthash pack mark; one more block arrives by write-behind. Cancelling IBD once the height is below the miner, then `run_p2p`, finishes the same tip and history. With the syncer caught up, dropping the miner leaves tip follow (not IBD). A partial datadir whose miner is down does not open Electrum and stays short of that tip; the same miner address coming back lets that datadir finish |
+| `end_of_ibd_follow` | P2P (**default**) | Miner plus `--sh-index` syncer. One mature regtest: coinbases pay script A, one spend pays script B. IBD reaches that tip, leaves IBD, and Electrum history matches. The next block tip-follows. Restart does not rewrite the scripthash pack mark; one more block arrives by write-behind. Cancelling IBD once the height is below the miner, then `run_p2p`, finishes the same tip and history. With the syncer caught up, dropping the miner leaves tip follow (not IBD). A partial datadir whose only peer is unreachable does not open Electrum and stays short of that tip; pointed back at the miner, it finishes |
 | `end_of_ibd_sh_interrupt` | P2P (**default**) | Same miner and scripts. The syncer first catches up with `--sh-index` off, then the datadir is frozen after pass 1 (`DONE.keys`, no `DONE.post`). Resume builds the index and Electrum's first answer is the full A/B history; restart does not rewrite the pack mark. A block mined after the freeze is in that history. A copy that already has the block, with `include_hwm` at the new tip and that create appended on the unsealed head, still serves the same history and does not open Electrum early |
 | `end_of_ibd_work_fork` | P2P (**default**) | Two miners on a regtest with retargeting and min-difficulty. One chain retargets harder and stops shorter. The other forks after that retarget, resets to the pow limit, and grows taller with less work. The syncer IBD-adopts the heavier tip and keeps it across a reopen. A scripted BIP324 peer advertises height 100,000, supplies two consecutive full windows of a lighter fork, then replays the second: the syncer asks to continue after each advancing window but finishes IBD after the replay. It then follows one more heavy block from the miners. This journey exceeds 2s because the replay must reach the protocol’s 2,000-header boundary; 89 harder blocks outweigh both windows without confirming 4,001 easy blocks |
 | `end_of_ibd_invalid_heavier_fork` | P2P (**default**) | Three miners on one regtest. The split miner never halves the subsidy, so from height 20 its taller chain is coinbase excess to the syncer while it still carries the most header work. Honest forks at 14 and the third miner forks at the first invalid block. With honest at 17 the syncer keeps the split chain's valid prefix (19) and IBD returns. Once honest reaches 30, a fresh syncer confirms that prefix, retires the split candidate on the invalid block, rewinds 19 → 14, and finishes at honest 30. The syncer that kept the prefix restarts, with both peers and then with honest alone, and finishes at honest 30 without rewinding to chase the stored split headers. A syncer whose only other peer forks at the invalid block finishes on that fork |
@@ -792,8 +833,7 @@ catalog journey that should catch it, then restore the expression. The
 journey fails while the mutant is applied and passes once the expression
 is restored. That is the local proof. A package-only `cargo mutants` run
 is not the gate: a journey outside the mutated crate must be able to catch
-the mutant. The operator VM never runs it; that disk rule is
-[`rearden-vm-HOST.md`](rearden-vm-HOST.md).
+the mutant. A tight machine never runs it (Tight machines, above).
 
 A new production behavior still needs a test that fails when that behavior
 is removed or inverted. Kill a `MISSED` mutant in this order:

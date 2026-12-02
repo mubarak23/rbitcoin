@@ -16,6 +16,7 @@ LIST_NAMES=(
   tor_onion_comes_back_after_tor_restarts
   i2p_destination_comes_back_after_i2pd_restarts
   cjdns_listener_works_after_cjdroute_restarts
+  tor_automatic_listener_reports_an_occupied_backend
 )
 
 if [[ "${1:-}" == "--list" ]]; then
@@ -58,6 +59,10 @@ WORKDIR="$(mktemp -d /tmp/rbitcoin-overlay.XXXXXX)"
 cleanup() {
   local st=$?
   set +e
+  if [[ "$st" -ne 0 && -f "$WORKDIR/tor/client/notice.log" ]]; then
+    echo "overlay-functional: tor client log" >&2
+    tail -n 80 "$WORKDIR/tor/client/notice.log" >&2 || true
+  fi
   if [[ "$st" -ne 0 && -d "$WORKDIR/i2p" ]]; then
     echo "overlay-functional: i2pd logs" >&2
     local log
@@ -135,11 +140,23 @@ echo "overlay-functional: TOR_SOCKS=$OVERLAY_TOR_SOCKS TOR_CONTROL=$OVERLAY_TOR_
 echo "overlay-functional: I2P_SAM=$OVERLAY_I2P_SAM I2P_SAM_B=$OVERLAY_I2P_SAM_B" >&2
 echo "overlay-functional: CJDNS_A=$OVERLAY_CJDNS_A CJDNS_B=$OVERLAY_CJDNS_B" >&2
 
+# A daemon can die between journeys (the runner's cjdns does). Do not hand a
+# dead TUN to a test that means to bind it: wait for the supervisor to bring
+# the addresses back, then fail the harness here with the daemon logs.
+cjdns_tun_up() {
+  if ! "$HERE/cjdns-tun-up.sh" --timeout 30 "$OVERLAY_CJDNS_A" "$OVERLAY_CJDNS_B"; then
+    echo "overlay-functional: cjdns TUN not ready before a journey" >&2
+    exit 1
+  fi
+}
+
 if [[ "$#" -gt 0 ]]; then
+  cjdns_tun_up
   cargo test -p rbitcoin-test --features overlay --test overlay -- --quiet --test-threads=1 "$@"
 else
   skips=()
   for name in "${LIST_NAMES[@]}"; do
+    cjdns_tun_up
     cargo test -p rbitcoin-test --features overlay --test overlay -- --quiet --exact "$name"
     skips+=(--skip "$name")
   done

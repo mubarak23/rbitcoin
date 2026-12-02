@@ -896,14 +896,17 @@ fn apply_peer_event_body_and_control_surface() {
             Some(0),
         );
         let mut full = AddrMan::new();
-        let rows: Vec<rbitcoin_net::NetAddr> = (0..rbitcoin_ibd::ibd::MAX_PEER_POOL as u32)
+        let rows: Vec<(u32, rbitcoin_net::NetAddr)> = (0..rbitcoin_ibd::ibd::MAX_PEER_POOL as u32)
             .map(|i| {
                 let [_, b, c, d] = i.to_be_bytes();
-                rbitcoin_net::NetAddr::Ip(SocketAddr::from(([11, b, c, d], 8333)))
+                (
+                    1_700_000_000,
+                    rbitcoin_net::NetAddr::Ip(SocketAddr::from(([11, b, c, d], 8333))),
+                )
             })
             .collect();
         let teacher_net = rbitcoin_net::NetAddr::Ip(teacher);
-        inject_learned_addrs(&mut full, &rows, local, teacher_net, 1);
+        inject_learned_addrs(&mut full, &rows, local, teacher_net, 1, 1_700_000_000);
         assert_eq!(full.len(), rbitcoin_ibd::ibd::MAX_PEER_POOL);
         // Peer 7 has no slot yet and shares the teacher's /16; peer 8 has
         // no slot and its own group.
@@ -919,7 +922,7 @@ fn apply_peer_event_body_and_control_surface() {
             let ev = PeerEvent::Addrs {
                 peer,
                 from: rbitcoin_net::NetAddr::Ip(from),
-                addrs: vec![fresh],
+                addrs: vec![(1_700_000_000, fresh)],
             };
             apply_peer_event(&mut addr_st, hub, ev, write_next, &mut full, local, None);
             assert_eq!(full.entry_of(&fresh).is_some(), want, "peer {peer}");
@@ -941,7 +944,7 @@ fn apply_peer_event_body_and_control_surface() {
         let ev = PeerEvent::Addrs {
             peer: 9,
             from: rbitcoin_net::NetAddr::Ip(SocketAddr::from(([10, 5, 0, 1], 18444))),
-            addrs: vec![fresh],
+            addrs: vec![(1_700_000_000, fresh)],
         };
         apply_peer_event(
             &mut pending_st,
@@ -955,6 +958,37 @@ fn apply_peer_event_body_and_control_surface() {
         assert!(empty.entry_of(&fresh).is_some(), "pending peer's gossip");
         assert_eq!(empty.source_tally(), (1, 1));
     }
+    /// Core `FinalizeNode` refreshes a full outbound row's time after the
+    /// peer is gone; the catch-up slot's Dead event is that point.
+    fn a_dead_slot_refreshes_its_row_time(
+        hub: &rbitcoin_net::chain::ChainHub,
+        gen: BlockHash,
+        local: SocketAddr,
+        write_next: &AtomicU32,
+    ) {
+        let peer = SocketAddr::from(([10, 9, 9, 9], 18444));
+        let mut st = IbdWorkState::new(vec![dummy_slot(5, peer)], Some(gen), Some(0));
+        let row = rbitcoin_net::NetAddr::from_socket(peer);
+        let mut book = AddrMan::new();
+        assert!(book.add_learned_addr_at(row, row, 1_690_000_000, 0, 1_700_000_000, 8));
+        apply_peer_event(
+            &mut st,
+            hub,
+            PeerEvent::Dead {
+                peer: 5,
+                reason: "bye".to_string(),
+            },
+            write_next,
+            &mut book,
+            local,
+            None,
+        );
+        assert!(
+            book.last_seen_of(&row) > 1_690_000_000,
+            "a dead outbound slot refreshes its row at the node clock"
+        );
+    }
+
     fn dummy_header(prev: BlockHash, n: u8) -> Header {
         let mut h = Header {
             version: Version::from_consensus(4),
@@ -1141,19 +1175,30 @@ fn apply_peer_event_body_and_control_surface() {
         "notfound hash is below the densify cursor"
     );
 
-    inject_learned_addrs(&mut book, &[], local, rbitcoin_net::NetAddr::Ip(local), 1);
+    inject_learned_addrs(
+        &mut book,
+        &[],
+        local,
+        rbitcoin_net::NetAddr::Ip(local),
+        1,
+        1_700_000_000,
+    );
     let routable = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
     inject_learned_addrs(
         &mut book,
         &[
-            rbitcoin_net::NetAddr::Ip(addr(2)),
-            rbitcoin_net::NetAddr::Ip(routable),
-            rbitcoin_net::NetAddr::Ip(local),
-            rbitcoin_net::NetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1)),
+            (1_700_000_000, rbitcoin_net::NetAddr::Ip(addr(2))),
+            (1_700_000_000, rbitcoin_net::NetAddr::Ip(routable)),
+            (1_700_000_000, rbitcoin_net::NetAddr::Ip(local)),
+            (
+                1_700_000_000,
+                rbitcoin_net::NetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1)),
+            ),
         ],
         local,
         rbitcoin_net::NetAddr::Ip(local),
         1,
+        1_700_000_000,
     );
     assert!(
         book.entry_of(&rbitcoin_net::NetAddr::from_socket(addr(2)))
@@ -1171,10 +1216,11 @@ fn apply_peer_event_body_and_control_surface() {
             .unwrap();
     inject_learned_addrs(
         &mut book,
-        &[onion],
+        &[(1_700_000_000, onion)],
         local,
         rbitcoin_net::NetAddr::Ip(local),
         1,
+        1_700_000_000,
     );
     assert!(
         book.entries().iter().all(|e| e.addr != onion),
@@ -1183,10 +1229,11 @@ fn apply_peer_event_body_and_control_surface() {
     book.set_onion_reachable(true);
     inject_learned_addrs(
         &mut book,
-        &[onion],
+        &[(1_700_000_000, onion)],
         local,
         rbitcoin_net::NetAddr::Ip(local),
         1,
+        1_700_000_000,
     );
     assert!(
         book.entries().iter().any(|e| e.addr == onion),
@@ -1195,6 +1242,7 @@ fn apply_peer_event_body_and_control_surface() {
 
     addrs_charge_the_sending_slot(&hub, gen, local, &write_next);
     addrs_from_a_pending_slot(&hub, gen, local, &write_next);
+    a_dead_slot_refreshes_its_row_time(&hub, gen, local, &write_next);
 
     // Dead releases work and reopens its heights for densify.
     st.slots[0].in_flight.insert(h(4));
@@ -1499,13 +1547,14 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
     let n0 = book.len();
     inject_learned_addrs(
         &mut book,
-        &[rbitcoin_net::NetAddr::Ip(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
-            8333,
-        ))],
+        &[(
+            1_700_000_000,
+            rbitcoin_net::NetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 8333)),
+        )],
         local,
         rbitcoin_net::NetAddr::Ip(local),
         1,
+        1_700_000_000,
     );
     assert_eq!(book.len(), n0);
 
@@ -1521,10 +1570,13 @@ fn apply_peer_event_block_framed_bq_horizon_and_headers_done() {
         .send(PeerEvent::Addrs {
             peer: 1,
             from: rbitcoin_net::NetAddr::Ip(local),
-            addrs: vec![rbitcoin_net::NetAddr::Ip(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-                8333,
-            ))],
+            addrs: vec![(
+                1_700_000_000,
+                rbitcoin_net::NetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                    8333,
+                )),
+            )],
         })
         .unwrap();
     let stats = rbitcoin_ibd::ibd::status::LoopStats::default();
@@ -3906,8 +3958,14 @@ fn mutated_clear_is_deferred_without_the_debug_lock_flag() {
         !saw.load(Ordering::Relaxed),
         "clear is not sent inside take_confirm_events"
     );
-    worker.join().unwrap();
+    // Query held the only sender: dropping it ends the worker's wait at
+    // once, and any clear sent before then is still seen.
     hub.query.detach_confirm_write();
+    worker.join().unwrap();
+    assert!(
+        !saw.load(Ordering::Relaxed),
+        "no clear was sent after take_confirm_events returned"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -5217,5 +5275,731 @@ fn coord_loop_body_and_reject_apply_from_event_facts() {
         !st.body.is_rejected(&rejected),
         "a parent that is not the tip is a cascade"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #1811: re-gets for a hash whose body only arrives mutated are bounded. The
+/// first copies still report "retry", the limit reports "abandon", and the
+/// resume seed skips an abandoned hash so a stale store header cannot
+/// resurrect it on the next reject-path reseed.
+#[test]
+fn mutated_copies_are_bounded_and_abandoned_hashes_are_not_reseeded() {
+    use rbitcoin_ibd::ibd::events::{note_mutated_copy, MUTATED_COPIES_BEFORE_ABANDON};
+    use rbitcoin_ibd::ibd::path::resume_exclude;
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(4));
+    let hash = h(0x77);
+    for _ in 1..MUTATED_COPIES_BEFORE_ABANDON {
+        assert!(
+            !note_mutated_copy(&mut st, hash, None),
+            "a copy below the limit must keep the hash on the retry path"
+        );
+    }
+    assert!(
+        note_mutated_copy(&mut st, hash, None),
+        "the limit must report the hash as unservable"
+    );
+    assert!(
+        !resume_exclude(&st).contains(&hash.to_byte_array()),
+        "an abandoned hash is not excluded before it is abandoned"
+    );
+    st.unservable.insert(hash);
+    assert!(
+        resume_exclude(&st).contains(&hash.to_byte_array()),
+        "the resume seed must not plant an abandoned header again"
+    );
+}
+
+/// A planted sibling is the path occupant at its height. Forgetting the
+/// recorded siblings of a tip the walk has left must keep its rows, or
+/// `apply_block_framed` cannot find the fk/height for the body it is
+/// downloading. A sibling that was never planted still loses its rows.
+#[test]
+fn forgetting_sibling_rows_keeps_a_planted_sibling() {
+    use rbitcoin_ibd::ibd::header_walk::forget_sibling_rows;
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    let planted = h(0x91);
+    let unplanted = h(0x92);
+    st.record_height(planted, 4);
+    st.known_headers.insert(planted);
+    st.header_fks.insert(planted, rbitcoin_primitives::Fk(7));
+    st.hash_height.insert(unplanted, 4);
+    st.known_headers.insert(unplanted);
+    st.header_fks.insert(unplanted, rbitcoin_primitives::Fk(8));
+
+    forget_sibling_rows(&mut st, planted);
+    assert_eq!(st.hash_height.get(&planted), Some(&4));
+    assert_eq!(st.height_to_hash.get(&4), Some(&planted));
+    assert!(st.known_headers.contains(&planted));
+    assert_eq!(
+        st.header_fks.get(&planted),
+        Some(&rbitcoin_primitives::Fk(7))
+    );
+
+    forget_sibling_rows(&mut st, unplanted);
+    assert!(!st.hash_height.contains_key(&unplanted));
+    assert!(!st.known_headers.contains(&unplanted));
+    assert!(!st.header_fks.contains_key(&unplanted));
+}
+
+/// A copy whose sender slot is gone is a stale answer from a peer that is no
+/// longer kept, so it must not count toward the abandon bound.
+#[test]
+fn a_gone_sender_slot_is_not_a_kept_peer() {
+    use rbitcoin_ibd::ibd::events::punish_mutated_sender;
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    assert!(
+        punish_mutated_sender(&mut st, 9, h(0x93)),
+        "a missing slot is not a kept peer"
+    );
+}
+
+/// The mutation counter is capped: a peer cannot grow it without bound, and a
+/// dropped count only costs that hash more retries.
+#[test]
+fn mutated_copy_tracking_is_capped() {
+    use rbitcoin_ibd::ibd::events::{note_mutated_copy, MUTATED_COPIES_BEFORE_ABANDON};
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    for n in 0..300u32 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&n.to_le_bytes());
+        note_mutated_copy(&mut st, BlockHash::from_byte_array(raw), None);
+    }
+    assert!(
+        st.mutated_copies.len() <= 256,
+        "the counter map must stay bounded: {}",
+        st.mutated_copies.len()
+    );
+    let fresh = BlockHash::from_byte_array([0xab; 32]);
+    for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
+        note_mutated_copy(&mut st, fresh, None);
+    }
+    assert_eq!(
+        st.mutated_copies.get(&fresh).map(|c| c.copies),
+        Some(MUTATED_COPIES_BEFORE_ABANDON),
+        "a fresh hash still reaches the abandon bound"
+    );
+}
+
+/// Abandoning a planted sibling (the path occupant at tip+1 while the walk tip
+/// is its parent) must fall through to `seed_work_path_from_store` and
+/// `plant_valid_tip_child`, so the next recorded sibling becomes the target.
+/// Pre-fix the planted case returned early and the second sibling was never
+/// planted.
+#[test]
+fn abandoning_a_planted_sibling_plants_the_next_recorded_one() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::header_walk::retire_unservable;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-next-sibling");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let height = t + 1;
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let planted = rbitcoin_consensus::mine_empty_regtest(tip, time, height);
+    let next = rbitcoin_consensus::mine_empty_regtest(tip, time + 1, height);
+    assert_eq!(planted.header.work(), next.header.work());
+    let fks = hub.ensure_headers_batch(&[planted.header]).unwrap();
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    st.header_walk.origin = true;
+    let planted_hash = planted.block_hash();
+    let next_hash = next.block_hash();
+    st.record_height(planted_hash, height);
+    st.known_headers.insert(planted_hash);
+    st.header_fks.insert(planted_hash, fks[0]);
+    st.ordered.push_back(planted_hash);
+    st.ordered_set.insert(planted_hash);
+    st.hash_height.insert(next_hash, height);
+    st.known_headers.insert(next_hash);
+    st.note_path_prev(next_hash, tip);
+    st.tip_siblings.push(next_hash);
+    // The caller (finish_deferred_archived_clear) marks the hash before the
+    // walk cut, so the store reseed does not resurrect it.
+    st.unservable.insert(planted_hash);
+
+    retire_unservable(&mut st, &hub, planted_hash, height);
+
+    assert_eq!(
+        st.height_to_hash.get(&height),
+        Some(&next_hash),
+        "the next recorded sibling must be planted at the freed height"
+    );
+    assert!(
+        st.ordered_set.contains(&next_hash),
+        "the planted sibling must be queued for getdata"
+    );
+    assert!(!st.tip_siblings.contains(&next_hash));
+    assert!(st.unservable.contains(&planted_hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The confirmed tip retires the siblings it reached and keeps the ones above
+/// it: a planted sibling at the confirmed height keeps its rows (it is the path
+/// occupant), a recorded sibling above it is still the next target, and one the
+/// confirmed tip passed loses its rows.
+#[test]
+fn forgetting_tip_siblings_keeps_a_sibling_above_the_confirmed_tip() {
+    use rbitcoin_ibd::ibd::header_walk::forget_tip_siblings;
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    let planted = h(0xb1);
+    let above = h(0xb2);
+    let passed = h(0xb3);
+    st.record_height(planted, 4);
+    st.known_headers.insert(planted);
+    st.header_fks.insert(planted, rbitcoin_primitives::Fk(11));
+    st.hash_height.insert(above, 5);
+    st.known_headers.insert(above);
+    st.header_fks.insert(above, rbitcoin_primitives::Fk(12));
+    st.hash_height.insert(passed, 2);
+    st.known_headers.insert(passed);
+    st.header_fks.insert(passed, rbitcoin_primitives::Fk(13));
+    st.tip_siblings.push(planted);
+    st.tip_siblings.push(above);
+    st.tip_siblings.push(passed);
+
+    forget_tip_siblings(&mut st, 4);
+
+    assert_eq!(st.tip_siblings, vec![above]);
+    assert_eq!(st.height_to_hash.get(&4), Some(&planted));
+    assert_eq!(
+        st.header_fks.get(&planted),
+        Some(&rbitcoin_primitives::Fk(11))
+    );
+    assert_eq!(
+        st.header_fks.get(&above),
+        Some(&rbitcoin_primitives::Fk(12)),
+        "a recorded sibling above the confirmed tip stays the next target"
+    );
+    assert!(!st.hash_height.contains_key(&passed));
+    assert!(!st.header_fks.contains_key(&passed));
+}
+
+/// Recording past the cap evicts the oldest sibling and forgets its rows, so a
+/// late body for it cannot pass the fk/height gates.
+#[test]
+fn recording_past_the_sibling_cap_evicts_and_forgets_the_oldest() {
+    use rbitcoin_ibd::ibd::header_walk::{record_tip_sibling, TIP_SIBLINGS_CAP};
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    let mut hashes = Vec::new();
+    for n in 0..TIP_SIBLINGS_CAP + 1 {
+        let hash = BlockHash::from_byte_array([n as u8 + 1; 32]);
+        st.hash_height.insert(hash, 4);
+        st.known_headers.insert(hash);
+        st.header_fks
+            .insert(hash, rbitcoin_primitives::Fk(n as u64));
+        record_tip_sibling(&mut st, hash);
+        hashes.push(hash);
+    }
+
+    assert_eq!(st.tip_siblings.len(), TIP_SIBLINGS_CAP);
+    assert!(!st.tip_siblings.contains(&hashes[0]));
+    assert!(!st.hash_height.contains_key(&hashes[0]));
+    assert!(!st.header_fks.contains_key(&hashes[0]));
+    assert!(st.tip_siblings.contains(&hashes[TIP_SIBLINGS_CAP]));
+}
+
+/// A store that keeps refusing a sibling header is bounded: the miss count
+/// stops at the limit, and the tracking map stays capped under a burst.
+#[test]
+fn sibling_header_write_misses_are_capped_and_bounded() {
+    use rbitcoin_ibd::ibd::events::{note_header_write_miss, SIBLING_HEADER_WRITE_TRIES};
+
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(3));
+    let hash = h(0xc1);
+    for _ in 1..SIBLING_HEADER_WRITE_TRIES {
+        assert!(!note_header_write_miss(&mut st, hash));
+    }
+    assert!(note_header_write_miss(&mut st, hash));
+
+    for n in 0..300u32 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&n.to_le_bytes());
+        note_header_write_miss(&mut st, BlockHash::from_byte_array(raw));
+    }
+    assert!(
+        st.header_write_misses.len() <= 256,
+        "the miss map must stay bounded: {}",
+        st.header_write_misses.len()
+    );
+}
+
+/// A planted sibling whose header was never written (the store refused it) must
+/// still leave the path: its parent comes from `path_prev`, not the store, and
+/// the next recorded sibling is planted at the freed height.
+#[test]
+fn abandoning_an_unwritable_planted_sibling_clears_the_path_and_plants_the_next() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::events::abandon_unwritable_sibling;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unwritable-sibling");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let height = t + 1;
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let planted = rbitcoin_consensus::mine_empty_regtest(tip, time, height);
+    let next = rbitcoin_consensus::mine_empty_regtest(tip, time + 1, height);
+    // The store refused the planted header: no row, no fk.
+    assert!(hub.header_of(&planted.block_hash()).is_none());
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    st.header_walk.origin = true;
+    let planted_hash = planted.block_hash();
+    let next_hash = next.block_hash();
+    st.record_height(planted_hash, height);
+    st.note_path_prev(planted_hash, tip);
+    st.known_headers.insert(planted_hash);
+    st.ordered.push_back(planted_hash);
+    st.ordered_set.insert(planted_hash);
+    st.hash_height.insert(next_hash, height);
+    st.known_headers.insert(next_hash);
+    st.note_path_prev(next_hash, tip);
+    st.tip_siblings.push(next_hash);
+
+    abandon_unwritable_sibling(&mut st, &hub, planted_hash, height);
+
+    assert!(st.unservable.contains(&planted_hash));
+    assert!(
+        !st.ordered_set.contains(&planted_hash),
+        "the abandoned path occupant must leave the queue"
+    );
+    assert_eq!(
+        st.height_to_hash.get(&height),
+        Some(&next_hash),
+        "the next recorded sibling must be planted at the freed height"
+    );
+    assert!(st.ordered_set.contains(&next_hash));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A resume path loaded outside the lock can contain a hash abandoned while it
+/// loaded. Installation must refuse it, and the explore tip must stay inside
+/// the installed prefix: a tip past the refused entry is a rewind candidate
+/// whose path needs a body IBD will not request.
+#[test]
+fn resume_installation_refuses_an_unservable_entry_and_bounds_the_explore_tip() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::path::install_resume;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("resume-unservable");
+    hub.ensure_genesis().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let mut prev = hub.tip_hash().unwrap();
+    let mut blocks = Vec::new();
+    for height in 1..=3u32 {
+        let block = rbitcoin_consensus::mine_empty_regtest(prev, time + 100 * height, height);
+        hub.accept_block(block.clone()).unwrap();
+        prev = block.block_hash();
+        blocks.push(block);
+    }
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let mut entries = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let fk = hub.ensure_headers_batch(&[block.header]).unwrap()[0];
+        let prev_hash = if i == 0 {
+            bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash()
+        } else {
+            blocks[i - 1].block_hash()
+        };
+        entries.push(rbitcoin_query::ResumeWorkEntry {
+            height: i as u32 + 1,
+            hash: block.block_hash().to_byte_array(),
+            prev_hash: prev_hash.to_byte_array(),
+            header_fk: fk,
+            has_body: true,
+        });
+    }
+    let middle = blocks[1].block_hash();
+    let last = blocks[2].block_hash();
+    let first = blocks[0].block_hash();
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    st.unservable.insert(middle);
+    install_resume(&mut st, &hub, &entries, false);
+
+    assert!(
+        !st.ordered_set.contains(&last),
+        "an abandoned header must stop installation before the entries above it"
+    );
+    assert_eq!(
+        st.reorg.explore_tips(),
+        &[first],
+        "the explore tip stops at the installed prefix, not the last entry"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #1992: three mutated copies from one kept peer abandon a header, but not
+/// for every peer. When a peer that never sent a mutated copy announces it,
+/// the header goes back on the path and is asked of that peer; the peer that
+/// sent the copies is kept off it, even when it announces it again. The next
+/// mutated copy abandons it again, and the reopens are bounded (#1811).
+#[test]
+fn an_abandoned_header_reopens_for_a_peer_that_never_sent_a_mutated_copy() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::events::{
+        apply_headers_event, finish_deferred_archived_clear, plan_header_batch, BadPrevParent,
+        DeferredArchivedClear, MUTATED_COPIES_BEFORE_ABANDON,
+    };
+    use rbitcoin_ibd::ibd::header_walk::may_serve;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-abandoned");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let height = t + 1;
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let a = rbitcoin_consensus::mine_empty_regtest(tip, time, height);
+    let hash = a.block_hash();
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    // Distinct IPs: a sender is recorded by IP, whatever its port.
+    let (kept, other, third, fourth, fifth) = (1, 2, 3, 4, 5);
+    for id in [kept, other, third, fourth, fifth] {
+        let mut slot = crate::ibd::assign::dummy_slot(id);
+        slot.addr = std::net::SocketAddr::from(([127, 0, 0, id as u8], 18444));
+        slot.net = rbitcoin_net::NetAddr::from_socket(slot.addr);
+        slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
+        st.slots.push(slot);
+    }
+    apply_headers_event(&mut st, &hub, kept, vec![a.header]);
+    assert!(st.ordered_set.contains(&hash), "A is queued");
+    let copy = |sender| DeferredArchivedClear {
+        height,
+        hash,
+        err: "bad-txnmrklroot".into(),
+        sender: Some(sender),
+        parent: BadPrevParent::Tip,
+        retry_tip_child: false,
+        bad_prev: false,
+        was_occupant: true,
+    };
+    for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
+        finish_deferred_archived_clear(&mut st, Some(&hub), &copy(kept));
+    }
+    assert!(
+        st.unservable.contains(&hash),
+        "the kept peer's copies abandon A"
+    );
+
+    apply_headers_event(&mut st, &hub, kept, vec![a.header]);
+    assert!(
+        st.unservable.contains(&hash),
+        "the peer that sent the copies does not reopen A"
+    );
+
+    apply_headers_event(&mut st, &hub, other, vec![a.header]);
+    assert!(
+        !st.unservable.contains(&hash),
+        "another peer's announcement reopens A"
+    );
+    assert!(st.ordered_set.contains(&hash), "A is queued again");
+    assert!(may_serve(&st, other, &hash), "A is asked of the announcer");
+    assert!(
+        !may_serve(&st, kept, &hash),
+        "not of the peer that sent the copies"
+    );
+    let _ = plan_header_batch(&mut st, &hub, kept, vec![a.header]);
+    assert!(
+        !may_serve(&st, kept, &hash),
+        "the sender's own announcement does not put it back on A"
+    );
+
+    // The announcer sends a mutated copy too: A is abandoned again at once,
+    // and neither sender reopens it.
+    finish_deferred_archived_clear(&mut st, Some(&hub), &copy(other));
+    assert!(
+        st.unservable.contains(&hash),
+        "the next copy abandons A again"
+    );
+    apply_headers_event(&mut st, &hub, other, vec![a.header]);
+    assert!(st.unservable.contains(&hash), "a sender does not reopen A");
+
+    // Reopens are bounded: two more fresh announcers reopen A, a third does
+    // not.
+    for (n, peer) in [third, fourth].into_iter().enumerate() {
+        apply_headers_event(&mut st, &hub, peer, vec![a.header]);
+        assert!(!st.unservable.contains(&hash), "reopen {}", n + 2);
+        finish_deferred_archived_clear(&mut st, Some(&hub), &copy(peer));
+        assert!(st.unservable.contains(&hash));
+    }
+    apply_headers_event(&mut st, &hub, fifth, vec![a.header]);
+    assert!(st.unservable.contains(&hash), "the reopen bound is spent");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A fresh announcer's reply to an open probe skips the batch path, so it
+/// does not reopen an abandoned header there: the walk asks that peer again,
+/// and the peer's batch reopens it (#1992).
+#[test]
+fn a_probe_reply_asks_again_for_an_abandoned_header() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::events::{
+        finish_deferred_archived_clear, on_headers_batch, plan_header_batch, BadPrevParent,
+        DeferredArchivedClear, MUTATED_COPIES_BEFORE_ABANDON,
+    };
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("reopen-probe");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let a = rbitcoin_consensus::mine_empty_regtest(tip, time, t + 1);
+    let fks = hub.ensure_headers_batch(&[a.header]).unwrap();
+    let hash = a.block_hash();
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    let (kept, other) = (1, 2);
+    for id in [kept, other] {
+        let mut slot = crate::ibd::assign::dummy_slot(id);
+        slot.addr = std::net::SocketAddr::from(([127, 0, 0, id as u8], 18444));
+        slot.net = rbitcoin_net::NetAddr::from_socket(slot.addr);
+        slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
+        st.slots.push(slot);
+    }
+    on_headers_batch(&mut st, &hub, kept, vec![a.header], &fks);
+    for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
+        let copy = DeferredArchivedClear {
+            height: t + 1,
+            hash,
+            err: "bad-txnmrklroot".into(),
+            sender: Some(kept),
+            parent: BadPrevParent::Tip,
+            retry_tip_child: false,
+            bad_prev: false,
+            was_occupant: true,
+        };
+        finish_deferred_archived_clear(&mut st, Some(&hub), &copy);
+    }
+    assert!(st.unservable.contains(&hash));
+    st.header_walk.probe_open = Some(other);
+    let _ = plan_header_batch(&mut st, &hub, other, vec![a.header]);
+    assert_eq!(
+        st.header_walk.probe_open, None,
+        "the reply answered the probe"
+    );
+    // The probe reply is kept from the walk, so nothing would settle a
+    // reopen taken here: the walk asks the peer again instead, and its
+    // batch reopens A where a refused batch gives the reopen back.
+    assert!(
+        st.unservable.contains(&hash),
+        "a probe reply does not spend a reopen"
+    );
+    assert_eq!(
+        st.header_walk.challenge,
+        Some(other),
+        "the walk asks the peer again"
+    );
+    let before = st.mutated_copies[&hash];
+    let _ = plan_header_batch(&mut st, &hub, other, vec![a.header]);
+    assert!(!st.unservable.contains(&hash), "the peer's batch reopens A");
+    assert_ne!(st.mutated_copies[&hash], before, "that reopen is counted");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A regtest hub at genesis with header A (height 1) abandoned for three
+/// mutated copies from peer 1, and peers 1 to 3 on distinct IPs.
+fn abandoned_a(
+    label: &str,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    rbitcoin_net::chain::ChainHub,
+    IbdWorkState,
+    bitcoin::Block,
+) {
+    abandoned_a_at(label, |id| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, id as u8], 18444));
+        (addr, rbitcoin_net::NetAddr::from_socket(addr))
+    })
+}
+
+/// [`abandoned_a`] with peer `id` at `peer_at(id)`: its socket and its
+/// network address.
+fn abandoned_a_at(
+    label: &str,
+    peer_at: impl Fn(usize) -> (std::net::SocketAddr, rbitcoin_net::NetAddr),
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    rbitcoin_net::chain::ChainHub,
+    IbdWorkState,
+    bitcoin::Block,
+) {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::events::{
+        apply_headers_event, finish_deferred_archived_clear, BadPrevParent, DeferredArchivedClear,
+        MUTATED_COPIES_BEFORE_ABANDON,
+    };
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let a = rbitcoin_consensus::mine_empty_regtest(tip, time, t + 1);
+    let hash = a.block_hash();
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    for id in 1..=3 {
+        let mut slot = crate::ibd::assign::dummy_slot(id);
+        let (addr, net) = peer_at(id);
+        slot.addr = addr;
+        slot.net = net;
+        slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
+        st.slots.push(slot);
+    }
+    apply_headers_event(&mut st, &hub, 1, vec![a.header]);
+    assert!(st.ordered_set.contains(&hash), "A is queued");
+    for _ in 0..MUTATED_COPIES_BEFORE_ABANDON {
+        let copy = DeferredArchivedClear {
+            height: t + 1,
+            hash,
+            err: "bad-txnmrklroot".into(),
+            sender: Some(1),
+            parent: BadPrevParent::Tip,
+            retry_tip_child: false,
+            bad_prev: false,
+            was_occupant: true,
+        };
+        finish_deferred_archived_clear(&mut st, Some(&hub), &copy);
+    }
+    assert!(st.unservable.contains(&hash), "peer 1's copies abandon A");
+    (dir, hub, st, a)
+}
+
+/// Onion, I2P and `--proxy` peers have no socket address: their slot
+/// socket is `0.0.0.0`. A copy sender is known by its network address, so
+/// one onion peer's copies do not stop another onion peer from reopening
+/// the header, or keep it off the header (#1992).
+#[test]
+fn an_onion_copy_sender_does_not_block_other_onion_peers() {
+    use rbitcoin_ibd::ibd::events::apply_headers_event;
+    use rbitcoin_ibd::ibd::header_walk::may_serve;
+
+    let (dir, hub, mut st, a) = abandoned_a_at("reopen-onion", |id| {
+        let none = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+        let net = rbitcoin_net::NetAddr::Onion {
+            pk: [id as u8; 32],
+            port: 8333,
+        };
+        (none, net)
+    });
+    let hash = a.block_hash();
+    apply_headers_event(&mut st, &hub, 2, vec![a.header]);
+    assert!(
+        !st.unservable.contains(&hash),
+        "another onion peer reopens A"
+    );
+    assert!(
+        !may_serve(&st, 1, &hash),
+        "the onion copy sender is kept off A"
+    );
+    assert!(may_serve(&st, 2, &hash), "the announcer may take A");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The copy senders are kept off a reopened header by address for one stall
+/// window, on any connection: a sender that reconnects from a new port gets
+/// a new slot with an empty record, and must not take the retry meant for
+/// another peer (#1992).
+#[test]
+fn a_copy_sender_that_reconnects_is_still_kept_off_a_reopened_header() {
+    use rbitcoin_ibd::ibd::events::apply_headers_event;
+    use rbitcoin_ibd::ibd::header_walk::may_serve;
+
+    let (dir, hub, mut st, a) = abandoned_a("reopen-reconnect");
+    let hash = a.block_hash();
+    apply_headers_event(&mut st, &hub, 2, vec![a.header]);
+    assert!(!st.unservable.contains(&hash), "peer 2 reopens A");
+    // The announcer drops; the copy sender (127.0.0.1) comes back on a new
+    // port as slot 9, and a new peer arrives as slot 10.
+    st.slots.retain(|s| s.id != 2);
+    for (id, ip) in [(9usize, 1u8), (10, 10)] {
+        let mut slot = crate::ibd::assign::dummy_slot(id);
+        slot.addr = std::net::SocketAddr::from(([127, 0, 0, ip], 18555));
+        slot.net = rbitcoin_net::NetAddr::from_socket(slot.addr);
+        slot.conn_type = rbitcoin_net::peers::PeerConnType::Manual;
+        st.slots.push(slot);
+    }
+    assert!(
+        !may_serve(&st, 9, &hash),
+        "the reconnected copy sender is kept off A"
+    );
+    assert!(may_serve(&st, 10, &hash), "a new peer may take A");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A header abandoned because its write failed stays abandoned, even when
+/// it still has a mutated-copy record from earlier: only an abandonment for
+/// mutated copies reopens (#1992).
+#[test]
+fn a_header_abandoned_for_a_failed_write_does_not_reopen() {
+    use rbitcoin_ibd::ibd::events::{abandon_unwritable_sibling, apply_headers_event};
+
+    let (dir, hub, mut st, a) = abandoned_a("reopen-unwritable");
+    let hash = a.block_hash();
+    apply_headers_event(&mut st, &hub, 2, vec![a.header]);
+    assert!(!st.unservable.contains(&hash), "peer 2 reopens A");
+    abandon_unwritable_sibling(&mut st, &hub, hash, 1);
+    assert!(st.unservable.contains(&hash), "the failed write abandons A");
+    apply_headers_event(&mut st, &hub, 3, vec![a.header]);
+    assert!(
+        st.unservable.contains(&hash),
+        "a fresh announcer does not reopen a header abandoned for a failed write"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stored plan can keep only a prefix of the batch (`proven_header_prefix`
+/// cuts it at the checkpoint it met). A header the batch reopened but the
+/// plan does not store is abandoned again with its record as it was, so it
+/// neither leaves the abandoned set off the path nor spends a reopen (#1992).
+#[test]
+fn a_reopened_header_the_stored_plan_drops_is_abandoned_again() {
+    use rbitcoin_ibd::ibd::events::{settle_reopens, HeaderPlan};
+    use rbitcoin_ibd::ibd::header_walk::InFlight;
+
+    let (dir, _hub, mut st, a) = abandoned_a("reopen-settle");
+    let hash = a.block_hash();
+    let before = st.mutated_copies[&hash];
+    // The batch reopened A, but the plan stores only another header.
+    let mut after = before;
+    let peer_2 = st.slots.iter().find(|s| s.id == 2).unwrap().copy_sender();
+    assert!(after.take_reopen(peer_2, 1));
+    st.mutated_copies.insert(hash, after);
+    st.unservable.remove(&hash);
+    let mut other = a.header;
+    other.nonce = other.nonce.wrapping_add(1);
+    let plan = HeaderPlan::Store {
+        headers: vec![other],
+        known: Vec::new(),
+        inflight: InFlight::capture(&st),
+    };
+    settle_reopens(&mut st, vec![(hash, before)], &plan, &[]);
+    assert!(st.unservable.contains(&hash), "A is abandoned again");
+    assert_eq!(st.mutated_copies[&hash], before, "its reopen is given back");
     let _ = std::fs::remove_dir_all(dir);
 }

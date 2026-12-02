@@ -13,6 +13,7 @@ pub mod transport;
 
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use rbitcoin_net::{ChainHub, RequestMeter};
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,38 @@ pub use transport::Frame;
 /// txs were replaced, ~2 GB across the cap, which costs the replacer
 /// replacement fees on every interval.
 pub const MAX_SESSIONS: usize = 8;
+
+/// Sessions one netgroup (IPv4 `/16`, IPv6 `/32`, as Core's `GetGroup`
+/// without asmap, also under `--asmap`) may hold at once. A silent SRI pool
+/// and a silent attacker look the same, so no idle deadline can tell them
+/// apart; a share keeps one network from taking the whole table.
+/// `127.0.0.1` and `::1` are two netgroups. The default for
+/// [`Sv2TpConfig::netgroup_sessions`].
+pub const MAX_SESSIONS_PER_NETGROUP: usize = MAX_SESSIONS / 2;
+
+/// Bound how long a vanished client holds its session. Sessions may stay
+/// silent for hours, and a client that drops without a FIN would otherwise
+/// keep its slot and netgroup share until a template write times out in the
+/// kernel (about 15 minutes on Linux).
+///
+/// Keepalive probes an idle socket after 30 s, then every 10 s, 3 times.
+/// Linux sends no probe while a pushed template is unacknowledged, so there
+/// `TCP_USER_TIMEOUT` also closes a socket whose data goes unacknowledged
+/// for 60 s.
+#[doc(hidden)]
+pub fn set_session_keepalive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let ka = ka.with_interval(Duration::from_secs(10)).with_retries(3);
+    // Each option is tried even when the other fails; an error is returned
+    // for the caller's log.
+    #[cfg(target_os = "linux")]
+    let user_timeout = sock.set_tcp_user_timeout(Some(Duration::from_secs(60)));
+    #[cfg(not(target_os = "linux"))]
+    let user_timeout = Ok(());
+    sock.set_tcp_keepalive(&ka).and(user_timeout)
+}
 
 /// Default [`Sv2TpConfig::setup_timeout`]. A session holds a slot from TCP
 /// accept, so without it `MAX_SESSIONS` silent sockets lock clients out.
@@ -102,6 +135,10 @@ pub struct Sv2TpConfig {
     /// How long a changed coinbase budget waits after the previous template.
     /// The node passes [`CONSTRAINTS_COOLDOWN`].
     pub constraints_cooldown: Duration,
+    /// Sessions one netgroup may hold, 1 to [`MAX_SESSIONS`]
+    /// (default [`MAX_SESSIONS_PER_NETGROUP`]). [`MAX_SESSIONS`] turns the
+    /// share off, for miners behind one NAT, LAN or loopback tunnel.
+    pub netgroup_sessions: usize,
 }
 
 /// Template work across this listener's sessions, for `tip: perf` and
@@ -164,7 +201,8 @@ pub fn log_disconnect(peer: SocketAddr, how: &io::Result<()>) {
 
 /// Bind the listener and serve TDP sessions until [`Sv2TpHandle::shutdown`].
 ///
-/// At `MAX_SESSIONS` the next connection is closed before the handshake;
+/// At `MAX_SESSIONS`, or at [`Sv2TpConfig::netgroup_sessions`] from the
+/// newcomer's netgroup, the next connection is closed before the handshake;
 /// existing sessions are not touched.
 pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
     // noise_sv2 casts `cert_validity.as_secs()` to u32; a larger value wraps.
@@ -178,6 +216,12 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("sv2 stale_grace: over {}s", MAX_STALE_GRACE.as_secs()),
+        ));
+    }
+    if !(1..=MAX_SESSIONS).contains(&config.netgroup_sessions) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sv2 netgroup_sessions: want 1..={MAX_SESSIONS}"),
         ));
     }
     if config.idle_timeout.is_some_and(|t| t > MAX_IDLE_TIMEOUT) {
@@ -215,11 +259,13 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
         interval: config.template_interval,
     };
     let constraints_cooldown = config.constraints_cooldown;
+    let netgroup_sessions = config.netgroup_sessions;
     let chain = config.chain;
     let listener = rbitcoin_net::listen::bind_tcp(config.listen)?;
     let local_addr = listener.local_addr()?;
     let stats = Arc::new(Sv2TpStats::default());
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
+    let groups = Arc::new(Mutex::new(HashMap::new()));
     let flight = Arc::new(template::TemplateFlight::new());
     let sessions: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let sessions_c = sessions.clone();
@@ -242,7 +288,18 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
             #[cfg(all(debug_assertions, target_os = "linux"))]
             test_send_buffer::apply(&stream);
             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                rbitcoin_log::warn!("sv2: reject {peer} (at max_sessions={MAX_SESSIONS})");
+                rbitcoin_log::warn_repeated(
+                    rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions,
+                    format_args!("sv2: reject {peer} (at max_sessions={MAX_SESSIONS})"),
+                );
+                drop(stream);
+                continue;
+            };
+            let Some(group) = GroupShare::take(&groups, peer, netgroup_sessions) else {
+                rbitcoin_log::warn_repeated(
+                    rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions,
+                    format_args!("sv2: reject {peer} (netgroup at {netgroup_sessions} sessions)"),
+                );
                 drop(stream);
                 continue;
             };
@@ -257,12 +314,15 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
                     continue;
                 }
             };
+            if let Err(e) = set_session_keepalive(&stream) {
+                rbitcoin_log::debug!(Sv2, "keepalive for {peer} ({e})");
+            }
             rbitcoin_log::debug!(Sv2, "connect {peer}");
             let chain = Arc::clone(&chain);
             let stats = Arc::clone(&stats_c);
             let flight = Arc::clone(&flight);
             let h = tokio::spawn(async move {
-                let _slot = slot;
+                let _slot = (slot, group);
                 let how = session::serve(
                     stream,
                     responder,
@@ -292,6 +352,46 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
         task,
         sessions,
     })
+}
+
+/// One session's place in its netgroup's
+/// [`Sv2TpConfig::netgroup_sessions`] share, returned on drop.
+struct GroupShare {
+    groups: Arc<Mutex<HashMap<u64, usize>>>,
+    key: u64,
+}
+
+impl GroupShare {
+    /// `None`: `peer`'s netgroup already holds its share.
+    fn take(
+        groups: &Arc<Mutex<HashMap<u64, usize>>>,
+        peer: SocketAddr,
+        share: usize,
+    ) -> Option<Self> {
+        let key = rbitcoin_net::netgroup(peer, None);
+        let mut g = groups.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.entry(key).or_default();
+        if *n >= share {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            groups: Arc::clone(groups),
+            key,
+        })
+    }
+}
+
+impl Drop for GroupShare {
+    fn drop(&mut self) {
+        let mut g = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                g.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Accepted-socket `SO_SNDBUF` pin for the write-deadline test.

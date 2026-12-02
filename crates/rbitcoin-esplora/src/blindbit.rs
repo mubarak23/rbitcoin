@@ -162,9 +162,12 @@ pub async fn blindbit_permit_mw(
 }
 
 /// [`spawn_join`] that holds `permit` until `f` returns.
-async fn held(permit: BlindbitPermit, f: impl FnOnce() -> Response + Send + 'static) -> Response {
+async fn held(
+    permit: BlindbitPermit,
+    mut f: impl FnMut() -> Response + Send + 'static,
+) -> Response {
     spawn_join(move || {
-        let _permit = permit;
+        let _permit = &permit;
         f()
     })
     .await
@@ -631,9 +634,21 @@ pub async fn forward_tx(
     let txid = tx.compute_txid();
     let handle = tokio::spawn(async move {
         let _permit = permit;
-        match rbitcoin_net::with_store_budget(budget, mp.broadcast_local_async(tx)).await {
+        match rbitcoin_net::with_store_budget(
+            budget,
+            rbitcoin_query::ApiSurface::Esplora,
+            mp.broadcast_client_async(tx),
+        )
+        .await
+        {
             Ok(_) => json_reply_here(block_hash_hex(&txid.to_byte_array())),
-            Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+            Err(reject) => {
+                let rpc_error = json!({ "code": reject.code, "message": reject.message });
+                error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("sendrawtransaction RPC error: {rpc_error}"),
+                )
+            }
         }
     });
     match handle.await {

@@ -4,10 +4,7 @@ static SH_PAGE_SCAN_HELD: std::sync::atomic::AtomicBool =
 
 #[cfg(debug_assertions)]
 fn note_sh_page_scan_heavy_held(q: &Query) {
-    let held = matches!(
-        q.heavy_sh_join.try_lock(),
-        Err(std::sync::TryLockError::WouldBlock)
-    );
+    let held = q.heavy_sh_join.available_permits() == 0;
     SH_PAGE_SCAN_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -118,6 +115,101 @@ fn height_window_obeys_create_cap(
         q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     }
     q.set_max_sh_creates(2);
+}
+
+/// A cursor with fewer than a page of creates below it, on a script longer
+/// than the page: refused above the cap from the create count, served at
+/// cap 0. Leaves the cap at 0.
+fn deep_cursor_obeys_create_cap(q: &Query, sh: &[u8; 32], cursor: [u8; 32], older: [u8; 32]) {
+    use rbitcoin_query::scripthash::HistoryOrder::NewestFirst;
+
+    // A cursor with fewer than a page of creates below it walks every
+    // create above it: a list longer than the page takes the cap too.
+    let deep = rbitcoin_query::scripthash::HistoryFilter {
+        limit: Some(3),
+        order: NewestFirst,
+        after_txid: Some(cursor),
+        ..rbitcoin_query::scripthash::HistoryFilter::open()
+    };
+    let err = q.scripthash_history_filtered(sh, &deep).unwrap_err();
+    assert!(
+        err.to_string() == "scripthash join exceeds --max-sh-creates (7 creates, cap 2)",
+        "a deep cursor over the cap must refuse: {err}"
+    );
+    q.set_max_sh_creates(0);
+    assert_eq!(
+        q.scripthash_history_filtered(sh, &deep)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.txid)
+            .collect::<Vec<_>>(),
+        [older],
+        "cap 0 serves the deep cursor's older row"
+    );
+}
+
+/// A `from_height` window answers spends from the spend slots of the
+/// script's creates, not by reading every block of the window: a one-create
+/// script spent inside a five-block window reads no `input.body` span.
+#[test]
+fn height_window_reads_spend_slots_not_blocks() {
+    let (dir, q) = temp_query("sh-window-slots");
+    let sh = script_hash(&[0x56]);
+    let (h0, mut cb0) = coinbase_block(0, Fk::NULL, None);
+    cb0.outputs = vec![OutputRecord::unspent(1, vec![0x56])];
+    let create_txid = cb0.tx.txid;
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let create = q.block_tx_fks(Height(0)).unwrap()[0];
+    let mut parent = Some(h0.hash);
+    let mut spend_txid = None;
+    for h in 1..=5u32 {
+        let (header, cb) = coinbase_block(h, prev, parent);
+        if h == 3 {
+            let mut spend = cb.clone();
+            spend.tx.txid[30] = 0x5e;
+            spend.outputs = vec![OutputRecord::unspent(1, vec![0x54])];
+            spend.inputs = vec![InputRecord {
+                prev_txid: create_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: create,
+                    vout: 0,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![],
+            }];
+            spend_txid = Some(spend.tx.txid);
+            q.commit_class_a_only(&header, &[cb, spend]).unwrap();
+            q.confirm_block(Height(h), &header.hash).unwrap();
+            prev = q.header_at_height(Height(h)).unwrap().unwrap().0;
+        } else {
+            prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        }
+        parent = Some(header.hash);
+    }
+    q.apply_sh_pending().unwrap();
+    let filter = rbitcoin_query::scripthash::HistoryFilter {
+        from_height: 1,
+        ..rbitcoin_query::scripthash::HistoryFilter::open()
+    };
+    #[cfg(debug_assertions)]
+    let _ = q.store.sample_reset_input_edge_spans();
+    let rows: Vec<_> = q
+        .scripthash_history_filtered(&sh, &filter)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| (r.height, r.txid))
+        .collect();
+    assert_eq!(rows, vec![(3, spend_txid.unwrap())], "the spend in the window");
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.store.sample_reset_input_edge_spans(),
+        0,
+        "the window reads no block's inputs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One scripthash with more creates than `--max-sh-creates`: the full join
@@ -237,7 +329,7 @@ fn sh_history_caps() {
         err.to_string() == "scripthash join exceeds --max-sh-creates (7 creates, cap 2)",
         "a full newest page over the cap must refuse: {err}"
     );
-    q.set_max_sh_creates(0);
+    deep_cursor_obeys_create_cap(&q, &sh, cb_txids[1], cb_txids[0]);
     assert_eq!(
         sh_page(&q, &sh, NewestFirst, None).unwrap(),
         [spend_txid],
@@ -390,10 +482,10 @@ fn history_walk_fails_once_its_view_leaves_the_chain() {
 }
 
 /// A newest-first page that reaches a create below the page bound reads every
-/// create, whether it scans blocks inside the 8064-block window or joins spend
-/// slots across a wider gap. Both take the unpaged cap: over
-/// `--max-sh-creates` each refuses, and with the cap off each still returns
-/// the spend of the create below the page bound.
+/// create's spend slots, for a gap inside the 8064-block window and for a
+/// wider one alike; the two cases differ only in the height bound. Both take
+/// the unpaged cap: over `--max-sh-creates` each refuses, and with the cap
+/// off each still returns the spend of the create below the page bound.
 #[test]
 fn newest_page_gap_obeys_create_cap() {
     let (dir, q) = temp_query("sh-wide-gap-cap");
@@ -425,13 +517,14 @@ fn newest_page_gap_obeys_create_cap() {
         q.pending_sh_create_fks(&pending_only).len() == 1,
         "the pending output is not durable yet"
     );
+    let touch = q.block_touch(Height(2)).unwrap();
     assert!(
-        q.scripthash_has_postings(&pending_only).unwrap(),
-        "a pending-only scripthash still has postings"
+        touch.touches(&pending_only),
+        "a block touches a script it pays before that posting is durable"
     );
-    assert!(!q.scripthash_has_postings(&script_hash(&[0x00])).unwrap());
+    assert!(touch.touches(&sh), "the block spends an OP_TRUE output");
+    assert!(!touch.touches(&script_hash(&[0x00])));
     q.apply_sh_pending().unwrap();
-    assert!(q.scripthash_has_postings(&sh).unwrap());
     assert_eq!(q.scripthash_create_count(&sh).unwrap(), 3);
 
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
@@ -488,6 +581,94 @@ fn newest_page_gap_obeys_create_cap() {
         q.sh_join_probe.disarm();
         q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block touches the script of each output it spends, not the scripts of
+/// that transaction's other outputs.
+#[test]
+fn block_touch_skips_unspent_siblings() {
+    let (dir, q) = temp_query("touch-siblings");
+    let (h0, mut cb0) = coinbase_block(0, Fk::NULL, None);
+    cb0.tx.output_count = 2;
+    cb0.outputs = vec![
+        OutputRecord::unspent(1, vec![0x56]),
+        OutputRecord::unspent(1, vec![0x55]),
+    ];
+    let parent_txid = cb0.tx.txid;
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let parent = q.block_tx_fks(Height(0)).unwrap()[0];
+    let (h1, cb1) = coinbase_block(1, prev, Some(h0.hash));
+    let mut spend = cb1.clone();
+    spend.tx.txid[31] = 0x5e;
+    spend.outputs = vec![OutputRecord::unspent(1, vec![0x54])];
+    spend.inputs = vec![InputRecord {
+        prev_txid: parent_txid,
+        parent: rbitcoin_store::InputParent::Prevout {
+            create_fk: parent,
+            vout: 0,
+        },
+        sequence: u32::MAX,
+        script_sig: vec![],
+        witness: vec![],
+    }];
+    q.commit_class_a_only(&h1, &[cb1, spend]).unwrap();
+    q.confirm_block(Height(1), &h1.hash).unwrap();
+    let touch = q.block_touch(Height(1)).unwrap();
+    assert!(touch.touches(&script_hash(&[0x56])), "the spent output");
+    assert!(touch.touches(&script_hash(&[0x54])), "a created output");
+    assert!(
+        !touch.touches(&script_hash(&[0x55])),
+        "the parent's unspent output"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TOUCH_REPLACE: std::cell::RefCell<Option<(HeaderRecord, TxApply)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+fn replace_tip_during_touch(q: &Query) {
+    let (header, tx) = TOUCH_REPLACE
+        .with(|slot| slot.borrow_mut().take())
+        .expect("replacement block");
+    q.disconnect_tip().unwrap();
+    q.connect_block(Height(1), &header, &[tx]).unwrap();
+}
+
+/// A touch set is the block whose header was read, even when a same-height
+/// reorg lands before the set is built. Keyed by that header's hash, the
+/// replacement's set would hide the old block's scripts if it reconnects.
+#[cfg(debug_assertions)]
+#[test]
+fn block_touch_is_the_block_whose_header_was_read() {
+    let (dir, q) = temp_query("touch-reorg");
+    let (h0, cb0) = coinbase_block(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let (h1a, mut cb1a) = coinbase_block(1, prev, Some(h0.hash));
+    cb1a.outputs = vec![OutputRecord::unspent(1, vec![0x5a])];
+    q.connect_block(Height(1), &h1a, &[cb1a]).unwrap();
+    let (mut h1b, mut cb1b) = coinbase_block(1, prev, Some(h0.hash));
+    h1b.nonce = h1b.nonce.wrapping_add(1);
+    rehash_header(&mut h1b, &h0.hash);
+    cb1b.tx.txid[5] = 0xbb;
+    cb1b.outputs = vec![OutputRecord::unspent(1, vec![0x5b])];
+    TOUCH_REPLACE.with(|slot| *slot.borrow_mut() = Some((h1b.clone(), cb1b)));
+    rbitcoin_query::scripthash::set_block_touch_hook_for_test(Some(replace_tip_during_touch));
+    let touch = q.block_touch(Height(1)).unwrap();
+    assert!(
+        touch.touches(&script_hash(&[0x5a])),
+        "the block whose header was read"
+    );
+    assert!(
+        !touch.touches(&script_hash(&[0x5b])),
+        "the replacement's set under the old block's hash"
+    );
+    let touch = q.block_touch(Height(1)).unwrap();
+    assert!(touch.touches(&script_hash(&[0x5b])), "the replacement, read again");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

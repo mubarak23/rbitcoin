@@ -64,7 +64,7 @@ rbitcoin reference, or redteam static analysis). Numbered reports live beside th
 | [057](./057-block-getdata-budget.md) | medium | Block serving stops when the send budget is over | fixed | `getdata_over_send_budget_waits_for_writer` |
 | [058](./058-tx-inv-batch.md) | medium | Mempool announcements batch into one inv | fixed | `tx_inv_over_one_thousand_is_two_messages` |
 | [059](./059-rate-window-boundary.md) | low | Rate window keeps the previous second | fixed | `rate_limiter_boundary_does_not_grant_a_second_budget` |
-| [060](./060-evict-newest-netgroup.md) | high | Evict the newest inbound in the largest netgroup | fixed | `eviction_drops_the_newest_in_the_largest_netgroup` |
+| [060](./060-evict-newest-netgroup.md) | high | Evict the newest inbound in the largest netgroup | fixed | `half_the_rest_is_kept_by_uptime` |
 | [061](./061-misbehavior-remembered.md) | high | Misbehavior disconnect is remembered in memory | fixed | `misbehavior_disconnect_refuses_the_same_address` |
 | [062](./062-ibd-requested-progress.md) | high | Only a requested block moves the IBD stall clock | fixed | `unsolicited_block_does_not_refresh_progress` |
 | [063](./063-rest-own-queue.md) | high | REST is off unless --rest is set | fixed | `rest_is_404_without_the_flag` |
@@ -83,7 +83,7 @@ rbitcoin reference, or redteam static analysis). Numbered reports live beside th
 | [076](./076-bip68-genesis-median.md) | low | Height 0 is a genesis coin for BIP68 | fixed | `bip68_height_zero_time_lock_uses_the_median` |
 | [077](./077-empty-median.md) | low | Empty median time is an error | fixed | `empty_median_time_is_an_error` |
 | [078](./078-version-nonce.md) | low | Version nonce comes from the CSPRNG | fixed | `rand_nonce_changes` |
-| [079](./079-recent-reject-cap.md) | low | Recent-reject set stops at 4096 | fixed | `recent_reject_at_the_cap_does_not_clear` |
+| [079](./079-recent-reject-cap.md) | low | Recent-reject set stops at 4096 | fixed | `recent_rejects_roll_instead_of_refusing` |
 | [080](./080-tor-control-password.md) | low | Tor control password rejects a line break | fixed | `tor_control_password_rejects_a_line_break` |
 | [081](./081-conf-error-line.md) | low | Conf errors name the file and line | fixed | `conf_error_names_the_file_and_line` |
 | [082](./082-invalid-hash-cap.md) | low | Invalid-hash set stops at 4096 | fixed | `invalid_hash_set_stops_at_the_cap` |
@@ -96,7 +96,7 @@ rbitcoin reference, or redteam static analysis). Numbered reports live beside th
 | [089](./089-missing-parent-verdict.md) | high | IBD halted on a block that spends an unknown txid; no verdict | fixed | `ibd_spend_of_an_unknown_txid_is_invalid`, `spend_of_a_create_the_head_lost_is_not_invalid`, `spend_of_an_unknown_txid_after_restart_is_invalid` |
 | [090](./090-getdata-serve-pause.md) | medium | Served getdata past the writer queue was dropped | fixed | `getdata_past_serve_cap_waits_for_writer`, `paused_session_still_times_out_a_silent_peer`, `paused_getdata_tail_is_served_before_the_next_getdata`, `uncounted_bodies_do_not_open_serve_slots` |
 | [092](./092-orphan-promote-stack.md) | medium | Orphan promotion recurses down the parked chain | fixed | `orphan_chain_promotes_to_the_cluster_cap`, `parked_chain_promotes_in_one_frame`, `package_inside_promote_admits_parent_orphans` |
-| [093](./093-history-window.md) | high | History catch-up scans every block in the window | fixed | `history_window_wider_than_eight_weeks_is_refused` |
+| [093](./093-history-window.md) | high | History catch-up scans every block in the window | fixed | `history_window_wider_than_eight_weeks_is_refused`, `height_window_reads_spend_slots_not_blocks` |
 | [094](./094-electrum-write-deadline.md) | high | Electrum writes have no deadline | fixed | `stalled_electrum_write_is_closed`, `stalled_scripthash_push_ends_the_connection` |
 | [095](./095-sv2-idle-deadline.md) | high | SV2 session has no idle deadline after setup | opt-in | `session_silent_after_constraints_is_dropped_at_the_idle_deadline` |
 | [096](./096-unconfirmed-rbf-input.md) | medium | Replacement may add an unconfirmed input | fixed | `replacement_unconfirmed_inputs_follow_libre_rule` |
@@ -113,7 +113,7 @@ rbitcoin reference, or redteam static analysis). Numbered reports live beside th
 | [107](./107-torn-spend-page.md) | medium | A torn spend page below the durable marker stays | fixed | `historical_page_stays_unwritten_while_in_the_delta` |
 | [108](./108-bobberb-store-index.md) | — | Bobberb store-integrity index | accepted | — |
 | [109](./109-filter-send-budget.md) | medium | Filter replies and compact blocks under-counted the send budget | fixed | `filter_and_compact_block_replies_charge_their_consensus_payload` |
-| [110](./110-getcfilters-budget.md) | medium | `getcfilters` kept queueing after the send budget | fixed | `getcfilters_stops_after_the_filter_that_crosses_the_send_budget`, `getcfcheckpt_returns_a_header_every_thousand_heights` |
+| [110](./110-getcfilters-budget.md) | medium | `getcfilters` kept queueing after the send budget | fixed | `getcfilters_parks_the_rest_past_the_send_budget`, `getcfcheckpt_returns_a_header_every_thousand_heights` |
 | [111](./111-pong-send-budget.md) | medium | Pongs were uncharged, and IBD pings were not rate-limited | fixed | `one_charged_pong_keeps_the_queued_nonce`, `writer_sends_the_queued_pong_then_a_later_nonce_behind_the_replies`, `ibd_pings_coalesce_and_overflow_the_message_window` |
 | [112](./112-stall-solicited-bytes.md) | medium | Stall counted unsolicited socket bytes as block progress | fixed | `disconnect_stalled_drops_a_peer_sending_only_unsolicited_bytes`, `disconnect_stalled_keeps_a_peer_still_sending_a_block`, `relative_slow_zero_throughput_uses_solicited_bytes`, `open_block_bytes_count_a_frame_past_a_headers_message`, `block_progress_stamp_records_solicited_bytes` |
 | [113](./113-proved-header-adopt.md) | medium | A proved header walk rewrote `header.adopt` on every short batch | fixed | `proved_short_batches_do_not_rewrite_header_adopt`, `promoting_a_challenger_persists_that_chains_tip` |

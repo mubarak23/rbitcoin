@@ -10,12 +10,12 @@ use rbitcoin_net::RequestMeter;
 use rbitcoin_net::{BlockingRegion, MempoolHub};
 use rbitcoin_primitives::{Fk, Height};
 
-use rbitcoin_query::{ChainView, ChainViewKind, HistoryFilter, Query, ShJoinSlot};
+use rbitcoin_query::{ApiSurface, ChainView, ChainViewKind, HistoryFilter, Query, ShJoinSlot};
 use rbitcoin_store::StoreError;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -39,9 +39,62 @@ pub const PROTOCOL_ASOF: &str = "1.4.2-asof";
 pub const SERVER_VERSION: &str =
     concat!("rbitcoin-electrs ", env!("CARGO_PKG_VERSION"), " electrumx");
 
-/// One JSON-RPC request line. Junk is `None`; must not panic.
-pub fn parse_electrum_request_line(line: &str) -> Option<Value> {
-    serde_json::from_str(line).ok()
+/// Whether the top-level array in `line` has more than `max` items. Each
+/// item is skipped with [`serde::de::IgnoredAny`], so nothing is built, and
+/// the walk stops at item `max + 1`. Items are counted as they complete, so
+/// a line cut off after item `max + 1` is too large, not a parse error; one
+/// that fails earlier answers `false` and fails the full parse.
+fn batch_exceeds(line: &str, max: usize) -> bool {
+    use serde::de::{Deserializer as _, IgnoredAny, SeqAccess, Visitor};
+    struct Count<'a> {
+        max: usize,
+        over: &'a std::cell::Cell<bool>,
+    }
+    impl<'de> Visitor<'de> for Count<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON-RPC batch")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut n = 0usize;
+            while seq.next_element::<IgnoredAny>()?.is_some() {
+                n += 1;
+                if n > self.max {
+                    self.over.set(true);
+                    // Stop here; the rest of the line is never read.
+                    return Err(serde::de::Error::custom("batch too large"));
+                }
+            }
+            Ok(())
+        }
+    }
+    let over = std::cell::Cell::new(false);
+    let mut de = serde_json::Deserializer::from_str(line);
+    let _ = de.deserialize_seq(Count { max, over: &over });
+    over.get()
+}
+
+/// One request line, parsed.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum RequestLine {
+    Value(Value),
+    /// A batch of more than [`MAX_BATCH_ITEMS`] items, refused before any
+    /// item is parsed into a [`Value`].
+    BatchTooLarge,
+    Invalid,
+}
+
+/// One JSON-RPC request line. Must not panic on any input.
+#[doc(hidden)]
+pub fn parse_electrum_request_line(line: &str) -> RequestLine {
+    if line.trim_start().starts_with('[') && batch_exceeds(line, MAX_BATCH_ITEMS) {
+        return RequestLine::BatchTooLarge;
+    }
+    match serde_json::from_str(line) {
+        Ok(v) => RequestLine::Value(v),
+        Err(_) => RequestLine::Invalid,
+    }
 }
 
 /// Electrum JSON-RPC requests: the `tip: perf` window and the `/metrics` totals.
@@ -92,12 +145,29 @@ pub const DEFAULT_MAX_SCRIPTHASH_SUBS: usize = 10_000;
 pub const DEFAULT_MAX_SP_SUBS: usize = 16;
 /// Silent-payment history scans the process runs at once, across every
 /// connection. The per-connection cap alone leaves connections x addresses.
-/// A subscribe past this is refused until a scan ends. Not a knob.
+/// A subscribe on a connection running fewer than
+/// [`MAX_SP_SCANS_PER_CONN`] scans is refused past this until a scan ends;
+/// one at that cap waits for its connection's next slot. Not a knob.
 pub const DEFAULT_MAX_SP_SCANS: usize = 32;
-/// Idle read timeout — disconnect quiet clients (DoS of FD/tasks).
+/// History scans one connection runs at once, as many as the scans' shared
+/// store-read turns ([`crate::silent_scan::SP_SCAN_PERMITS`]). Its other
+/// subscribes wait and take the slot a finished scan of the connection
+/// hands on, so a few connections cannot hold every slot of
+/// [`DEFAULT_MAX_SP_SCANS`].
+pub const MAX_SP_SCANS_PER_CONN: usize = crate::silent_scan::SP_SCAN_PERMITS;
+/// Idle read timeout — disconnect quiet clients (DoS of FD/tasks). Also
+/// Electrum's write stall bound ([`ElectrumConfig::write_stall`]).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
+/// Electrum's read idle window: a connection that sends no request for this
+/// long is closed. Wallets that subscribe and wait, or ping every few
+/// minutes, stay connected. ElectrumX closes at 600 s.
+pub const DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS: u64 = 600;
+/// Largest `--electrum-idle-timeout`.
+pub const MAX_ELECTRUM_IDLE_TIMEOUT_SECS: u64 = 86_400;
 /// Max raw tx hex chars for `transaction.broadcast` (~4 MiB wire → 8 MiB hex).
 pub const DEFAULT_MAX_BROADCAST_HEX: usize = 8_388_608;
+const RAW_TX_NOT_FOUND: &str =
+    "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
 
 /// Shared application DoS bounds for internet-facing query surfaces.
 ///
@@ -143,8 +213,11 @@ pub struct ElectrumConfig {
     pub donation_address: String,
     /// Genesis hash (display order hex) for features.
     pub genesis_hash_hex: String,
-    /// Shared connection / request / idle bounds (also used by future Esplora).
+    /// Connection and request bounds. `idle_timeout` is the read idle
+    /// window ([`DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS`]).
     pub limits: ServeLimits,
+    /// How long one write may stall on a client that stops reading.
+    pub write_stall: Duration,
     /// Max `blockchain.scripthash.subscribe` entries per connection.
     pub max_scripthash_subs: usize,
     /// Silent-payment addresses one connection may subscribe (>= 1).
@@ -187,7 +260,11 @@ impl ElectrumConfig {
                 .into(),
             donation_address: String::new(),
             genesis_hash_hex: rbitcoin_primitives::display_hash_hex(genesis),
-            limits: ServeLimits::for_public_proxy(),
+            limits: ServeLimits {
+                idle_timeout: Duration::from_secs(DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS),
+                ..ServeLimits::for_public_proxy()
+            },
+            write_stall: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             max_scripthash_subs: DEFAULT_MAX_SCRIPTHASH_SUBS,
             max_sp_subs: DEFAULT_MAX_SP_SUBS,
             sp_scan_slots: Arc::new(Semaphore::new(DEFAULT_MAX_SP_SCANS)),
@@ -483,12 +560,29 @@ pub struct ElectrumConn {
     pub header_sub: bool,
     pub sh_subs: HashSet<[u8; 32]>,
     pub sh_join: Option<Arc<ShJoinSlot>>,
-    pub outpoint_subs: HashSet<([u8; 32], u32)>,
+    /// Subscribed outpoints, each with the pool spender (`spending_txid`) its
+    /// last status sent named. A spender can leave the pool, or a rollback
+    /// put one back, without an announce, so each block also restatuses the
+    /// outpoints whose pool spender is no longer the one sent.
+    pub outpoint_subs: HashMap<([u8; 32], u32), Option<String>>,
+    /// Height the outpoint statuses were last checked at. The next block
+    /// restatuses only the outpoints it touches; a gap or a reorg restatuses
+    /// all.
+    outpoint_tip: Option<u32>,
+    /// Height and hash of the last tip event handled, to tell a lagged
+    /// channel that lost a reorg from one that lost only blocks.
+    last_tip: Option<(u32, [u8; 32])>,
     /// Silent-payment subscriptions whose history has been sent.
     sp_subs: Vec<SpLive>,
-    /// History scans of subscribes that have not reached the tip. An address
-    /// is in one of the two lists, once.
+    /// History scans of subscribes that have not reached the tip, at most
+    /// [`MAX_SP_SCANS_PER_CONN`]. An address is in one of the three lists,
+    /// once.
     sp_scans: Vec<SpScanRun>,
+    /// Subscribes accepted past [`MAX_SP_SCANS_PER_CONN`], scanned in turn
+    /// with the slots this connection's scans hand on.
+    sp_waiting: std::collections::VecDeque<crate::silent_scan::SpSub>,
+    /// Slots of scans that ended, for the next waiting subscribe.
+    sp_spare: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl ElectrumConn {
@@ -499,9 +593,13 @@ impl ElectrumConn {
             header_sub: false,
             sh_subs: HashSet::new(),
             sh_join: None,
-            outpoint_subs: HashSet::new(),
+            outpoint_subs: HashMap::new(),
+            outpoint_tip: None,
+            last_tip: None,
             sp_subs: Vec::new(),
             sp_scans: Vec::new(),
+            sp_waiting: std::collections::VecDeque::new(),
+            sp_spare: Vec::new(),
         }
     }
 }
@@ -527,14 +625,23 @@ where
     let mut last_sent_status: HashMap<[u8; 32], String> = HashMap::new();
     let notify = Arc::new(Notify::new());
     let mut mempool_rx = mempool.as_ref().map(|m| m.subscribe_announces());
-    let mut writer = ConnWrite::new(writer, config.idle_timeout());
+    let mut writer =
+        ConnWrite::new(writer, config.write_stall).with_read_idle(config.idle_timeout());
     let mut sh_seen = query.sh_indexed_through_height();
     // A status read overlapped a held pool, so the tick reads every sub again.
     let mut sh_rescan = false;
     let mut sh_tick = tokio::time::interval(Duration::from_millis(50));
     sh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // One idle window per completed request line, and per silent-payments
+    // scan step. The scripthash tick, a tip push and a mempool announce each
+    // end a pass without serving a request, so a fresh timeout per pass would
+    // let any of them hold the slot forever.
+    let mut read_deadline: Option<tokio::time::Instant> = None;
 
     loop {
+        start_waiting_sp_scans(&mut conn, &query, &params, config.sp_scan_chunk);
+        let read_by =
+            *read_deadline.get_or_insert_with(|| tokio::time::Instant::now() + writer.read_idle());
         let stop_wait = stop.notified();
         if stop.load() {
             break;
@@ -553,45 +660,43 @@ where
                             });
                             writer.line(msg).await?;
                         }
-                        if !conn.outpoint_subs.is_empty() {
-                            emit_outpoint_notes(
-                                &mut writer,
-                                &query,
-                                mempool.clone(),
-                                conn.outpoint_subs.iter().copied().collect(),
-                            )
-                            .await?;
-                        }
-                        restart_sp_scans_after_reorg(&mut conn.sp_scans, &query, &params, &t);
-                        emit_sp_tips(&mut writer, &query, &params, &mut conn, &t).await?;
-                        if !conn.sh_subs.is_empty() {
-                            let heights = if t.reorg_from_height.is_some() {
-                                None
-                            } else {
-                                Some(vec![t.height])
-                            };
-                            sh_rescan |= !emit_sh_notes(
-                                &mut writer,
-                                &query,
-                                mempool.clone(),
-                                &conn.sh_subs,
-                                &mut last_sent_status,
-                                heights,
-                            )
-                            .await?;
-                        }
+                        on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut sh_rescan, &t).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if !conn.sh_subs.is_empty() {
-                            sh_rescan |= !emit_sh_notes(
-                                &mut writer,
-                                &query,
-                                mempool.clone(),
-                                &conn.sh_subs,
-                                &mut last_sent_status,
-                                None,
-                            )
-                            .await?;
+                        // A lost event can be a reorg. A tip built from the
+                        // store stands in for the events, as a reorg when the
+                        // last tip this session handled is gone.
+                        let q = Arc::clone(&query);
+                        let fork_floor = sp_fork_floor(&conn);
+                        let sp_top = sp_scanned_top(&conn);
+                        let last = conn.last_tip;
+                        let lagged = budgeted_blocking(&query, move || lagged_tip(&q, last, fork_floor, sp_top))
+                            .await
+                            .ok()
+                            .flatten();
+                        match lagged {
+                            Some(t) => {
+                                // The next block restatuses every outpoint.
+                                conn.outpoint_tip = None;
+                                on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut sh_rescan, &t).await?;
+                            }
+                            None => {
+                                rbitcoin_log::warn!(
+                                    "electrum: tip events lagged and the tip could not be read; only scripthash statuses are sent again"
+                                );
+                                conn.outpoint_tip = None;
+                                if !conn.sh_subs.is_empty() {
+                                    sh_rescan |= !emit_sh_notes(
+                                        &mut writer,
+                                        &query,
+                                        mempool.clone(),
+                                        &conn.sh_subs,
+                                        &mut last_sent_status,
+                                        None,
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -651,11 +756,17 @@ where
                             .outpoints
                             .iter()
                             .map(|op| (op.txid.to_byte_array(), op.vout))
-                            .filter(|op| conn.outpoint_subs.contains(op))
+                            .filter(|op| conn.outpoint_subs.contains_key(op))
                             .collect();
                         if !touched_ops.is_empty() {
-                            emit_outpoint_notes(&mut writer, &query, mempool.clone(), touched_ops)
-                                .await?;
+                            emit_outpoint_notes(
+                                &mut writer,
+                                &query,
+                                mempool.clone(),
+                                touched_ops,
+                                &mut conn.outpoint_subs,
+                            )
+                            .await?;
                         }
                         // Walk the tx's few scripthashes and probe the sub set,
                         // so the cost per accept does not grow with sub count.
@@ -696,7 +807,7 @@ where
                     }
                 }
             }
-            line = tokio::time::timeout(writer.idle(), reader.read_line()) => {
+            line = tokio::time::timeout_at(read_by, reader.read_line()) => {
                 let line = match line {
                     Ok(Ok(Some(l))) => l,
                     Ok(Ok(None)) => {
@@ -723,9 +834,14 @@ where
                 if line.trim().is_empty() {
                     continue;
                 }
+                read_deadline = None;
                 let req: Value = match parse_electrum_request_line(&line) {
-                    Some(v) => v,
-                    None => {
+                    RequestLine::Value(v) => v,
+                    RequestLine::BatchTooLarge => {
+                        writer.line(invalid_request(Value::Null, "batch too large")).await?;
+                        continue;
+                    }
+                    RequestLine::Invalid => {
                         writer.line(json!({
                             "jsonrpc":"2.0","id":null,
                             "error":{"code":-32700,"message":"parse error"}
@@ -790,6 +906,9 @@ where
             (address, step) = next_sp_scan_step(&mut conn.sp_scans) => {
                 write_sp_scan_step(&mut writer, &query, &params, &mut conn, &address, step)
                     .await?;
+                // A scan step is the subscribe's response, so it keeps the idle
+                // window alive while the history is written.
+                read_deadline = None;
             }
         }
     }
@@ -801,7 +920,8 @@ pub use rbitcoin_net::MIN_BLOCKING_POOL;
 
 /// Read-only batch items one connection may have in flight for a blocking
 /// pool of `blocking_pool` threads: half of it, at least one. Each item holds
-/// a thread while it runs and its reply until written. Block decode, compact
+/// a thread while it runs, and its reply until written within
+/// [`BATCH_HELD_BYTES`]. Block decode, compact
 /// reconstruct, header jobs and mempool accept share that pool
 /// (`docs/concurrency.md`), so one batch leaves them the other half.
 pub fn batch_window(blocking_pool: usize) -> usize {
@@ -817,6 +937,9 @@ pub enum BatchStep {
     Write(usize),
     /// Item and the wall time it reports to the API log and the meter.
     Timed(usize, Duration),
+    /// Item whose finished reply was dropped past
+    /// [`BATCH_HELD_BYTES`]; it runs again at its slot.
+    Again(usize),
 }
 
 #[cfg(debug_assertions)]
@@ -962,6 +1085,8 @@ fn batch_item(item: &Value) -> BatchItem {
 struct BatchOut<'w, W> {
     writer: &'w mut ConnWrite<W>,
     opened: bool,
+    /// Bytes of the replies finished and not yet written.
+    held: Arc<AtomicUsize>,
 }
 
 impl<W: AsyncWrite + Unpin> BatchOut<'_, W> {
@@ -998,16 +1123,81 @@ type Dispatched = (
 struct InFlight {
     index: usize,
     asked: Asked,
+    task: JoinHandle<Result<Landing, tokio::task::JoinError>>,
+}
+
+/// Bytes of finished batch replies one connection holds unwritten. A read
+/// that finishes past it drops its reply and runs again at its slot.
+pub const BATCH_HELD_BYTES: usize = 1 << 20;
+
+/// A finished batch read, waiting for its slot.
+enum Landing {
+    /// The reply, held until written, and the bytes it counts in
+    /// [`BatchOut::held`].
+    Ready(Box<Dispatched>, usize),
+    /// The reply would have held more than [`BATCH_HELD_BYTES`] beside the
+    /// others, so it was dropped. The join cache the read hands back stays.
+    Again(Option<Arc<ShJoinSlot>>),
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BATCH_HELD_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most reply bytes a batch held finished and unwritten on this
+/// thread since the last call. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_batch_held_peak() -> usize {
+    BATCH_HELD_PEAK.with(|p| p.replace(0))
+}
+
+/// About how many bytes `v` encodes to.
+fn json_len(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => a.iter().map(json_len).sum::<usize>() + a.len() + 2,
+        Value::Object(o) => {
+            o.iter()
+                .map(|(k, v)| k.len() + 4 + json_len(v))
+                .sum::<usize>()
+                + 2
+        }
+    }
+}
+
+/// Count a finished read's reply in `held` until its slot is written. A
+/// reply that would take `held` past [`BATCH_HELD_BYTES`] while others are
+/// held is dropped, so a client that stops reading holds at most that, or
+/// one reply.
+fn hold_reply(
     task: JoinHandle<Dispatched>,
+    held: Arc<AtomicUsize>,
+) -> JoinHandle<Result<Landing, tokio::task::JoinError>> {
+    tokio::spawn(async move {
+        let done = task.await?;
+        let size = done.0.as_ref().map_or(0, json_len);
+        let now = held.fetch_add(size, Ordering::SeqCst) + size;
+        if now > BATCH_HELD_BYTES && now > size {
+            held.fetch_sub(size, Ordering::SeqCst);
+            return Ok(Landing::Again(done.1.sh_join));
+        }
+        #[cfg(debug_assertions)]
+        BATCH_HELD_PEAK.with(|p| p.set(p.get().max(now)));
+        Ok(Landing::Ready(Box::new(done), size))
+    })
 }
 
 /// JSON-RPC 2.0 batch, one array line on the wire, slots in request order.
 /// Read-only items run up to [`ElectrumConfig::batch_window`] at once; slot
 /// `i` is written before read `i + window` starts, so a client that
-/// stops reading stops the work and the connection holds at most that many
-/// unwritten replies. Any other item waits until every earlier slot is
-/// written, then runs alone, so later items see what it did. A batch of
-/// only notifications writes nothing.
+/// stops reading stops the work. The finished replies it holds unwritten
+/// stay within [`BATCH_HELD_BYTES`], or one reply: a read that finishes
+/// past that drops its reply and runs again at its slot. Any other item
+/// waits until every earlier slot is written, then runs alone, so later
+/// items see what it did. A batch of only notifications writes nothing.
 async fn answer_batch<W: AsyncWrite + Unpin>(
     ctx: &RequestCtx<'_>,
     conn: &mut ElectrumConn,
@@ -1020,14 +1210,10 @@ async fn answer_batch<W: AsyncWrite + Unpin>(
             .line(invalid_request(Value::Null, "empty batch"))
             .await;
     }
-    if items.len() > MAX_BATCH_ITEMS {
-        return writer
-            .line(invalid_request(Value::Null, "batch too large"))
-            .await;
-    }
     let mut out = BatchOut {
         writer,
         opened: false,
+        held: Arc::new(AtomicUsize::new(0)),
     };
     let limit = ctx.config.batch_window.max(1);
     let mut window: VecDeque<InFlight> = VecDeque::with_capacity(limit);
@@ -1041,7 +1227,10 @@ async fn answer_batch<W: AsyncWrite + Unpin>(
                     }
                 }
                 batch_mark(BatchStep::Spawn(index));
-                let task = spawn_dispatch(ctx, read_conn(conn, &asked.method), &asked);
+                let task = hold_reply(
+                    spawn_dispatch(ctx, read_conn(conn, &asked.method), &asked),
+                    Arc::clone(&out.held),
+                );
                 window.push_back(InFlight { index, asked, task });
                 continue;
             }
@@ -1090,9 +1279,13 @@ fn read_conn(conn: &mut ElectrumConn, method: &str) -> ElectrumConn {
         } else {
             None
         },
-        outpoint_subs: HashSet::new(),
+        outpoint_subs: HashMap::new(),
+        outpoint_tip: None,
+        last_tip: None,
         sp_subs: Vec::new(),
         sp_scans: Vec::new(),
+        sp_waiting: std::collections::VecDeque::new(),
+        sp_spare: Vec::new(),
     }
 }
 
@@ -1107,7 +1300,22 @@ async fn land<W: AsyncWrite + Unpin>(
     out: &mut BatchOut<'_, W>,
     flight: InFlight,
 ) -> Result<(), std::io::Error> {
-    let (result, work, stamped, ran) = flight.task.await.map_err(std::io::Error::other)?;
+    let landing = flight
+        .task
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)?;
+    let ((result, work, stamped, ran), size) = match landing {
+        Landing::Ready(done, size) => (*done, size),
+        Landing::Again(join) => {
+            if join.is_some() {
+                conn.sh_join = join;
+            }
+            batch_mark(BatchStep::Again(flight.index));
+            let task = spawn_dispatch(ctx, read_conn(conn, &flight.asked.method), &flight.asked);
+            (task.await.map_err(std::io::Error::other)?, 0)
+        }
+    };
     if work.sh_join.is_some() {
         conn.sh_join = work.sh_join;
     }
@@ -1117,11 +1325,13 @@ async fn land<W: AsyncWrite + Unpin>(
         conn,
         last_sent,
         flight.asked,
-        result,
+        result.map_err(ReplyError::from),
         stamped,
         Took::Ran(ran),
     );
-    out.slot(flight.index, answer).await
+    out.slot(flight.index, answer).await?;
+    out.held.fetch_sub(size, Ordering::SeqCst);
+    Ok(())
 }
 
 /// The wall time a reply reports. A single request counts from when it was
@@ -1167,25 +1377,36 @@ fn spawn_dispatch(
     let reads = method_reads_store(&method);
     // The permit wait stays on this task. The blocking pool is taken only
     // after a slot is free, so a budget of 1 serializes the reads.
+    // A heavy join that finds the turn taken hands `work` back in its
+    // refused answer; the rerun picks it up there.
     tokio::spawn(async move {
-        let permit = if reads {
-            Some(
-                q.api_read_budget()
-                    .acquire_owned()
-                    .await
-                    .expect("store budget"),
-            )
-        } else {
-            None
+        let turn = Arc::clone(&q.heavy_sh_join);
+        let reader = Arc::clone(&q);
+        let permit = || {
+            let q = Arc::clone(&reader);
+            async move {
+                if reads {
+                    Some(q.acquire_api_read(ApiSurface::Electrum).await)
+                } else {
+                    None
+                }
+            }
         };
-        let joined = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _g = BlockingRegion::enter();
-            let t0 = Instant::now();
-            let (r, work, view) =
-                dispatch_off_worker(&q, &cfg, &p, mp.as_deref(), &method, &params, work);
-            (r, work, view, t0.elapsed())
-        })
+        let mut first = Some(work);
+        let joined = rbitcoin_net::blocking_heavy_turn(
+            Some(&turn),
+            permit,
+            move |refused: Option<Dispatched>| {
+                let work = match refused {
+                    Some((_, work, _, _)) => work,
+                    None => first.take().expect("first run takes the connection"),
+                };
+                let t0 = Instant::now();
+                let (r, work, view) =
+                    dispatch_off_worker(&q, &cfg, &p, mp.as_deref(), &method, &params, work);
+                (r, work, view, t0.elapsed())
+            },
+        )
         .await;
         rbitcoin_net::finish_join(joined, "electrum dispatch join")
     })
@@ -1193,22 +1414,14 @@ fn spawn_dispatch(
 
 /// Wait for one store-read permit on this task, then run `f` on the blocking
 /// pool. The permit stays inside `f` until the walk returns, so a waiter does
-/// not occupy a pool thread.
+/// not occupy a pool thread. A heavy join waits for its turn the same way
+/// ([`rbitcoin_net::blocking_heavy_turn`]), so `f` may run twice.
 async fn budgeted_blocking<T: Send + 'static>(
     query: &Query,
-    f: impl FnOnce() -> T + Send + 'static,
+    mut f: impl FnMut() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
-    let permit = query
-        .api_read_budget()
-        .acquire_owned()
-        .await
-        .expect("store budget");
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let _g = BlockingRegion::enter();
-        f()
-    })
-    .await
+    let permit = || async { Some(query.acquire_api_read(ApiSurface::Electrum).await) };
+    rbitcoin_net::blocking_heavy_turn(Some(&query.heavy_sh_join), permit, move |_| f()).await
 }
 
 /// The blocking half of a request, run with `work` moved in and handed back.
@@ -1222,12 +1435,35 @@ fn dispatch_off_worker(
     mut work: ElectrumConn,
 ) -> (Result<Value, String>, ElectrumConn, Option<ChainView>) {
     if !method_stamps_chain_tip(method) {
-        let r = dispatch_pinned(method, params, q, cfg, p, mp, &mut work, None, false);
+        let r = dispatch_pinned(method, params, q, cfg, p, mp, &mut work, None, false, None);
         return (r, work, None);
     }
-    let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
-        dispatch_pinned(method, params, q, cfg, p, mp, &mut work, view, is_asof)
-    });
+    // Each read samples before it pins, so one that waits out a connect pins
+    // the tip that connect left. A settle refusal ends the pin's retries: a
+    // re-pin on that sample is refused again. A read at a named block never
+    // meets the pool.
+    let at_block = matches!(take_trailing_asof(method, params), Ok((_, Some(_))));
+    let reads_settled = method_reads_settled(method) && !at_block;
+    let read = |work: &mut ElectrumConn| {
+        let refused = std::cell::Cell::new(false);
+        let settle = reads_settled.then(|| ReadSettle::sample(mp, Some(&refused)));
+        let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
+            let r = dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle);
+            if refused.get() {
+                return Err(StoreError::Stale("chain view moved"));
+            }
+            Ok(r)
+        });
+        (
+            r,
+            view,
+            refused.get() && settle.is_some_and(|s| s.moved(mp)),
+        )
+    };
+    let (mut r, mut view, retry) = read(&mut work);
+    if retry {
+        (r, view, _) = read(&mut work);
+    }
     (r, work, view)
 }
 
@@ -1276,7 +1512,7 @@ async fn answer_one(
             conn,
             last_sent,
             asked,
-            result,
+            result.map_err(ReplyError::from),
             None,
             Took::Since(t0),
         ));
@@ -1290,8 +1526,12 @@ async fn answer_one(
         sh_subs: std::mem::take(&mut conn.sh_subs),
         sh_join: conn.sh_join.take(),
         outpoint_subs: std::mem::take(&mut conn.outpoint_subs),
+        outpoint_tip: conn.outpoint_tip,
+        last_tip: conn.last_tip,
         sp_subs: std::mem::take(&mut conn.sp_subs),
         sp_scans: std::mem::take(&mut conn.sp_scans),
+        sp_waiting: std::mem::take(&mut conn.sp_waiting),
+        sp_spare: std::mem::take(&mut conn.sp_spare),
     };
     let (result, work, stamped, _ran) = spawn_dispatch(ctx, work, &asked)
         .await
@@ -1302,10 +1542,38 @@ async fn answer_one(
         conn,
         last_sent,
         asked,
-        result,
+        result.map_err(ReplyError::from),
         stamped,
         Took::Since(t0),
     ))
+}
+
+/// A method error and the JSON-RPC code to answer it with. A broadcast
+/// refusal is electrs's daemon-error class (2); other method errors are 1.
+pub(crate) struct ReplyError {
+    message: String,
+    code: i16,
+}
+
+impl From<String> for ReplyError {
+    fn from(message: String) -> Self {
+        Self { message, code: 1 }
+    }
+}
+
+impl From<&str> for ReplyError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            code: 1,
+        }
+    }
+}
+
+impl ReplyError {
+    fn daemon(message: String) -> Self {
+        Self { message, code: 2 }
+    }
 }
 
 /// Status bookkeeping, metering, the API log line, and the reply object.
@@ -1315,7 +1583,7 @@ fn finish_reply(
     conn: &ElectrumConn,
     last_sent: &mut HashMap<[u8; 32], String>,
     asked: Asked,
-    result: Result<Value, String>,
+    result: Result<Value, ReplyError>,
     stamped: Option<ChainView>,
     took: Took,
 ) -> Value {
@@ -1359,9 +1627,14 @@ fn finish_reply(
                 method,
                 &params_s,
                 wall_ms,
-                Some(&e),
+                Some(&e.message),
             );
-            json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": e}})
+            let code = if e.message == RAW_TX_NOT_FOUND {
+                2
+            } else {
+                e.code
+            };
+            json!({"jsonrpc":"2.0","id": id, "error": {"code": code, "message": e.message}})
         }
     }
 }
@@ -1386,7 +1659,6 @@ where
     W: AsyncWrite + Unpin,
 {
     let max_subs = config.max_sp_subs;
-    let tip = query.tip_height().map(|h| h.0);
     let mut sub = match parse_sp_sub(params_v, query, chain).await {
         Ok(s) => s,
         Err(e) => {
@@ -1403,7 +1675,7 @@ where
         // An open subscription stays open. Two ranges keep the later end.
         sub.end = sub.end.zip(end).map(|(new, held)| new.max(held));
     }
-    let held = conn.sp_subs.len() + conn.sp_scans.len();
+    let held = conn.sp_subs.len() + conn.sp_scans.len() + conn.sp_waiting.len();
     if held_range.is_none() && held >= max_subs {
         let message = format!("subscription limit reached ({max_subs}) for this connection");
         writer
@@ -1428,15 +1700,17 @@ where
         return Ok(());
     }
     // One slot per running scan, process-wide. A scan this subscribe
-    // replaces hands its slot on.
+    // replaces hands its slot on. Past `MAX_SP_SCANS_PER_CONN` running here,
+    // the subscribe waits for one of them to hand its slot on.
     let replaced = conn
         .sp_scans
         .iter()
         .position(|run| run.sub.address == sub.address)
         .map(|i| conn.sp_scans.remove(i));
     let slot = match replaced {
-        Some(run) => run.slot,
-        None => {
+        Some(run) => Some(run.slot),
+        None if conn.sp_scans.len() >= MAX_SP_SCANS_PER_CONN => None,
+        None => Some({
             match Arc::clone(&config.sp_scan_slots).try_acquire_owned() {
                 Ok(slot) => slot,
                 Err(_) => {
@@ -1447,7 +1721,7 @@ where
                     return Ok(());
                 }
             }
-        }
+        }),
     };
     let result = crate::silent_scan::subscribe_result(&sub);
     rbitcoin_log::api_call(
@@ -1459,19 +1733,56 @@ where
         None,
     );
     writer.line(rpc_result(&id, &result, None)).await?;
-    let last = sub.end.unwrap_or(tip.unwrap_or(sub.start).max(sub.start));
+    // A waiting address subscribed again keeps its turn.
+    let turn = conn
+        .sp_waiting
+        .iter()
+        .position(|w| w.address == sub.address)
+        .unwrap_or(conn.sp_waiting.len());
     drop_sp_address(conn, &sub.address);
-    let from = sub.start;
-    conn.sp_scans.push(SpScanRun::start(
-        query,
-        chain,
-        sub,
-        from,
-        last,
-        config.sp_scan_chunk,
-        slot,
-    ));
+    match slot {
+        Some(slot) => start_sp_scan(conn, query, chain, sub, config.sp_scan_chunk, slot),
+        None => conn.sp_waiting.insert(turn.min(conn.sp_waiting.len()), sub),
+    }
     Ok(())
+}
+
+/// Scan `sub` from its start to its end, or to the tip, in `slot`.
+fn start_sp_scan(
+    conn: &mut ElectrumConn,
+    query: &Arc<Query>,
+    chain: &Arc<ChainParams>,
+    sub: crate::silent_scan::SpSub,
+    chunk: u32,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) {
+    // A closed range ends at the tip when a reorg lowered it since the
+    // subscribe, as a running scan's does.
+    let tip = query.tip_height().map_or(sub.start, |h| h.0).max(sub.start);
+    let last = sub.end.map_or(tip, |end| end.min(tip)).max(sub.start);
+    let from = sub.start;
+    conn.sp_scans
+        .push(SpScanRun::start(query, chain, sub, from, last, chunk, slot));
+}
+
+/// Hand the slots of scans that ended to this connection's waiting
+/// subscribes, oldest first, and give back the rest.
+fn start_waiting_sp_scans(
+    conn: &mut ElectrumConn,
+    query: &Arc<Query>,
+    chain: &Arc<ChainParams>,
+    chunk: u32,
+) {
+    while conn.sp_scans.len() < MAX_SP_SCANS_PER_CONN {
+        let Some(slot) = conn.sp_spare.pop() else {
+            break;
+        };
+        let Some(sub) = conn.sp_waiting.pop_front() else {
+            break;
+        };
+        start_sp_scan(conn, query, chain, sub, chunk, slot);
+    }
+    conn.sp_spare.clear();
 }
 
 /// The start, and the end of a closed range, of the connection's
@@ -1480,14 +1791,21 @@ fn sp_held_range(conn: &ElectrumConn, address: &str) -> Option<(u32, Option<u32>
     let live = conn.sp_subs.iter().map(|live| &live.sub);
     let scanning = conn.sp_scans.iter().map(|run| &run.sub);
     live.chain(scanning)
+        .chain(conn.sp_waiting.iter())
         .find(|sub| sub.address == address)
         .map(|sub| (sub.start, sub.end))
 }
 
-/// End the subscription to `address`, live or still scanning.
+/// End the subscription to `address`, live, scanning or waiting. A scan's
+/// slot is kept for this connection's next waiting subscribe.
 fn drop_sp_address(conn: &mut ElectrumConn, address: &str) {
     conn.sp_subs.retain(|live| live.sub.address != address);
-    conn.sp_scans.retain(|run| run.sub.address != address);
+    conn.sp_waiting.retain(|sub| sub.address != address);
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut conn.sp_scans)
+        .into_iter()
+        .partition(|run| run.sub.address == address);
+    conn.sp_scans = kept;
+    conn.sp_spare.extend(gone.into_iter().map(|run| run.slot));
 }
 
 /// Parse against the confirmed chain: its tip, and its header times for a
@@ -1560,6 +1878,187 @@ async fn emit_sp_tips<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// One tip event's outpoint, silent-payment and scripthash notes. A lagged
+/// channel runs it for the tip [`lagged_tip`] builds; the events still
+/// queued push their own headers in order.
+#[allow(clippy::too_many_arguments)] // the session's state, unbundled
+async fn on_tip_notes<W: AsyncWrite + Unpin>(
+    writer: &mut ConnWrite<W>,
+    query: &Arc<Query>,
+    params: &Arc<ChainParams>,
+    mempool: &Option<Arc<MempoolHub>>,
+    conn: &mut ElectrumConn,
+    last_sent_status: &mut HashMap<[u8; 32], String>,
+    sh_rescan: &mut bool,
+    t: &TipNotify,
+) -> Result<(), std::io::Error> {
+    // A status that could not be read keeps the watermark back: the next
+    // tip restatuses everything.
+    let mut read_all = true;
+    // A queued plain event at or below the height every outpoint was last
+    // restatused at (a lag already caught up past it) changes none of them.
+    let stale = t.reorg_from_height.is_none() && conn.outpoint_tip.is_some_and(|h| t.height <= h);
+    if !conn.outpoint_subs.is_empty() && !stale {
+        // The next block: only the outpoints it creates or spends. A reorg,
+        // a gap, or a block that cannot be read restatuses every
+        // subscription.
+        let next = t.reorg_from_height.is_none()
+            && conn.outpoint_tip.and_then(|h| h.checked_add(1)) == Some(t.height);
+        let touch = if next {
+            block_outpoint_touch(query, t.height).await
+        } else {
+            None
+        };
+        let mut ops: Vec<([u8; 32], u32)> = conn
+            .outpoint_subs
+            .keys()
+            .copied()
+            .filter(|op| touch.as_ref().is_none_or(|t| t.touches(op)))
+            .collect();
+        if let Some(t) = &touch {
+            let rest: Vec<_> = conn
+                .outpoint_subs
+                .iter()
+                .filter(|(op, _)| !t.touches(op))
+                .map(|(op, sent)| (*op, sent.clone()))
+                .collect();
+            ops.extend(pool_spender_changed(query, mempool.clone(), rest).await);
+        }
+        if !ops.is_empty() {
+            read_all =
+                emit_outpoint_notes(writer, query, mempool.clone(), ops, &mut conn.outpoint_subs)
+                    .await?;
+        }
+    }
+    if !stale {
+        conn.outpoint_tip = read_all.then_some(t.height);
+    }
+    restart_sp_scans_after_reorg(&mut conn.sp_scans, query, params, t);
+    emit_sp_tips(writer, query, params, conn, t).await?;
+    if !conn.sh_subs.is_empty() {
+        let heights = if t.reorg_from_height.is_some() {
+            None
+        } else {
+            Some(vec![t.height])
+        };
+        *sh_rescan |= !emit_sh_notes(
+            writer,
+            query,
+            mempool.clone(),
+            &conn.sh_subs,
+            last_sent_status,
+            heights,
+        )
+        .await?;
+    }
+    // A queued event older than the tip a lag recovered to must not lower
+    // the mark: a later lag would test a block below what was scanned. A
+    // reorg event replaces it.
+    let behind =
+        t.reorg_from_height.is_none() && conn.last_tip.is_some_and(|(height, _)| t.height < height);
+    if !behind {
+        conn.last_tip = tip_block_hash(&t.header_hex).map(|hash| (t.height, hash));
+    }
+    Ok(())
+}
+
+/// The block hash of a tip event's header, or `None` when it does not decode.
+fn tip_block_hash(header_hex: &str) -> Option<[u8; 32]> {
+    use bitcoin::hashes::Hash;
+    let bytes = rbitcoin_primitives::hex_decode(header_hex).ok()?;
+    let header: bitcoin::block::Header = bitcoin::consensus::deserialize(&bytes).ok()?;
+    Some(header.block_hash().to_byte_array())
+}
+
+/// Blocks below the lowest silent-payment height a lagged reorg rescans when
+/// the replaced tip's header is not stored, so its fork cannot be walked
+/// ([`stored_fork`]). A deeper reorg then is missed.
+const LAG_REORG_DEPTH: u32 = 6;
+
+/// The lowest height this session's live silent-payment subscriptions and
+/// scans have reached, `None` when it has none.
+fn sp_fork_floor(conn: &ElectrumConn) -> Option<u32> {
+    let live = conn.sp_subs.iter().map(|l| l.through);
+    let scans = conn.sp_scans.iter().map(|r| r.next.saturating_sub(1));
+    live.chain(scans).min()
+}
+
+/// Steps [`stored_fork`] walks before it gives up on a replaced tip.
+const LAG_FORK_WALK: u32 = 2016;
+
+/// The active-chain height where the stored header `hash` (a replaced tip)
+/// leaves it, by its `prev` links. `None` when the header or an ancestor is
+/// not stored, or the walk passes [`LAG_FORK_WALK`] steps.
+fn stored_fork(query: &Query, hash: [u8; 32]) -> Option<u32> {
+    let (_, mut rec) = query.get_header_by_hash(&hash).ok()??;
+    for _ in 0..LAG_FORK_WALK {
+        let parent = query.get_header(rec.prev_fk).ok()?;
+        if let Some(h) = query.confirmed_height_of_hash(&parent.hash).ok()? {
+            return Some(h.0);
+        }
+        rec = parent;
+    }
+    None
+}
+
+/// The highest height this session's silent-payment subscriptions may have
+/// read. A running scan reads ahead of the steps the session has taken, up
+/// to its range's end or the store's tip, so it counts as its end.
+fn sp_scanned_top(conn: &ElectrumConn) -> Option<u32> {
+    let live = conn.sp_subs.iter().map(|l| l.through);
+    let scans = conn.sp_scans.iter().map(|r| r.sub.end.unwrap_or(u32::MAX));
+    live.chain(scans).max()
+}
+
+/// A tip event for the store's tip after the channel lagged. When `last`
+/// (the last tip this session handled) is still on the chain the lost events
+/// only extended it, unless a silent-payment subscription or running scan
+/// may have read past it (`sp_top`): no handled event checked those heights, so the event forks at
+/// `last` and they are scanned again. Otherwise one was a reorg: the event
+/// forks [`LAG_REORG_DEPTH`] below the lowest silent-payment height (or the
+/// last tip), so those scans start again there. `None` without a tip.
+fn lagged_tip(
+    query: &Query,
+    last: Option<(u32, [u8; 32])>,
+    sp_floor: Option<u32>,
+    sp_top: Option<u32>,
+) -> Option<TipNotify> {
+    use bitcoin::hashes::Hash;
+    let tip = query.tip_height()?;
+    let hdr = query.wire_header_at_height(tip).ok()?;
+    let kept = last.is_some_and(|(height, hash)| {
+        height <= tip.0
+            && query
+                .wire_header_at_height(Height(height))
+                .is_ok_and(|h| h.block_hash().to_byte_array() == hash)
+    });
+    let unchecked_above = last
+        .filter(|(height, _)| kept && sp_top.is_some_and(|top| top > *height))
+        .map(|(height, _)| height);
+    let reorg_from_height = unchecked_above.or_else(|| {
+        (!kept).then(|| {
+            if let Some(fork) = last.and_then(|(_, hash)| stored_fork(query, hash)) {
+                return fork;
+            }
+            let below = sp_floor
+                .or(last.map(|(h, _)| h))
+                .unwrap_or(tip.0)
+                .min(tip.0);
+            let fork = below.saturating_sub(LAG_REORG_DEPTH);
+            rbitcoin_log::info!(
+                "electrum: tip events lagged past a replaced tip whose header is not stored; \
+                 treating it as a reorg from {fork}"
+            );
+            fork
+        })
+    });
+    Some(TipNotify {
+        height: tip.0,
+        header_hex: header_hex(&hdr),
+        reorg_from_height,
+    })
+}
+
 /// Heights `from..=to` connected after the history: one note when any of
 /// them pays the subscription. `false` when a height could not be read; the
 /// error note is written.
@@ -1595,17 +2094,20 @@ async fn emit_sp_tip<W: AsyncWrite + Unpin>(
     Ok(true)
 }
 
-/// Push the current status of each of `outpoints`.
+/// Push the current status of each of `outpoints`, and note in `subs` the
+/// pool spender each status names. `false` when a status could not be read.
 pub async fn emit_outpoint_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
     outpoints: Vec<([u8; 32], u32)>,
-) -> Result<(), std::io::Error> {
+    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+) -> Result<bool, std::io::Error> {
+    let asked = outpoints.len();
     let q = Arc::clone(query);
     let looked = budgeted_blocking(query, move || {
         let mut out = Vec::with_capacity(outpoints.len());
-        for (txid, vout) in outpoints {
+        for &(txid, vout) in &outpoints {
             let params = json!([txid_hex(&txid), vout]);
             if let Ok(status) = outpoint_status(&q, mempool.as_deref(), &params) {
                 out.push((txid, vout, status));
@@ -1615,7 +2117,9 @@ pub async fn emit_outpoint_notes<W: AsyncWrite + Unpin>(
     })
     .await
     .unwrap_or_default();
+    let read_all = looked.len() == asked;
     for (txid, vout, status) in looked {
+        note_pool_spender(subs, (txid, vout), &status);
         let note = json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
@@ -1623,7 +2127,174 @@ pub async fn emit_outpoint_notes<W: AsyncWrite + Unpin>(
         });
         writer.line(note).await?;
     }
+    Ok(read_all)
+}
+
+/// Record the pool spender `status` names for the subscribed `op`.
+fn note_pool_spender(
+    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+    op: ([u8; 32], u32),
+    status: &Value,
+) {
+    if let Some(sent) = subs.get_mut(&op) {
+        *sent = status
+            .get("spending_txid")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+}
+
+/// A subscribed outpoint and the pool spender its last status named.
+type SentSpender = (([u8; 32], u32), Option<String>);
+
+/// The outpoints of `sent` (each with the pool spender its last status
+/// named) that the pool now spends with another transaction or not at all.
+/// A pool lookup each, no store read.
+async fn pool_spender_changed(
+    query: &Arc<Query>,
+    mempool: Option<Arc<MempoolHub>>,
+    sent: Vec<SentSpender>,
+) -> Vec<([u8; 32], u32)> {
+    let Some(mp) = mempool else {
+        return Vec::new();
+    };
+    if sent.is_empty() {
+        return Vec::new();
+    }
+    budgeted_blocking(query, move || {
+        use bitcoin::hashes::Hash;
+        sent.iter()
+            .filter(|((txid, vout), was)| {
+                let now = mp.spending_txid(&bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(*txid),
+                    vout: *vout,
+                });
+                now.map(|t| t.to_string()) != *was
+            })
+            .map(|(op, _)| *op)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Txids a block created and outpoints it spent: the outpoint
+/// subscriptions whose status that block can change.
+#[doc(hidden)]
+pub struct OutpointTouch {
+    created: HashSet<[u8; 32]>,
+    spent: HashSet<([u8; 32], u32)>,
+}
+
+impl OutpointTouch {
+    fn touches(&self, op: &([u8; 32], u32)) -> bool {
+        self.created.contains(&op.0) || self.spent.contains(op)
+    }
+}
+
+/// A point in a coin read where a test can act: move the tip, or fail the read.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutpointReadStep {
+    /// [`block_outpoint_touch`] after the header read.
+    TouchHeader,
+    /// The start of [`outpoint_status`].
+    StatusStart,
+    /// [`outpoint_status`] after the confirmed spender read.
+    StatusSpender,
+    /// `blockchain.scripthash.get_balance` after the confirmed balance read,
+    /// before the settle check.
+    BalanceConfirmed,
+}
+
+#[cfg(debug_assertions)]
+type OutpointReadHook = Box<dyn FnOnce(&Query) -> Result<(), String> + Send>;
+
+#[cfg(debug_assertions)]
+static OUTPOINT_READ_HOOKS: std::sync::Mutex<Vec<(usize, OutpointReadStep, OutpointReadHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Run `hook` once, the next time `step` is reached on this store, on
+/// whichever thread reaches it. An `Err` fails that read. Debug builds only.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_outpoint_read_hook_for_test(
+    query: &Query,
+    step: OutpointReadStep,
+    hook: impl FnOnce(&Query) -> Result<(), String> + Send + 'static,
+) {
+    OUTPOINT_READ_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((std::ptr::from_ref(query) as usize, step, Box::new(hook)));
+}
+
+#[cfg(debug_assertions)]
+fn outpoint_read_step(query: &Query, step: OutpointReadStep) -> Result<(), String> {
+    let key = std::ptr::from_ref(query) as usize;
+    let hook = {
+        let mut hooks = OUTPOINT_READ_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        hooks
+            .iter()
+            .position(|(k, s, _)| *k == key && *s == step)
+            .map(|i| hooks.remove(i).2)
+    };
+    hook.map_or(Ok(()), |hook| hook(query))
+}
+
+#[cfg(not(debug_assertions))]
+fn outpoint_read_step(_query: &Query, _step: OutpointReadStep) -> Result<(), String> {
     Ok(())
+}
+
+/// The touch set of the active block at `height`, built once per block for
+/// every connection: (store, height, block hash) → set. `None` when the
+/// block cannot be read (for example its bodies were pruned).
+async fn block_outpoint_touch(query: &Arc<Query>, height: u32) -> Option<Arc<OutpointTouch>> {
+    type Cached = Option<(usize, u32, [u8; 32], Arc<OutpointTouch>)>;
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Cached>> = std::sync::OnceLock::new();
+    let q = Arc::clone(query);
+    budgeted_blocking(query, move || {
+        let (fk, rec) = q.header_at_height(Height(height)).ok()??;
+        outpoint_read_step(&q, OutpointReadStep::TouchHeader).ok()?;
+        let store = Arc::as_ptr(&q) as usize;
+        let last = LAST.get_or_init(|| std::sync::Mutex::new(None));
+        if let Some((s, h, hash, touch)) = last.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *s == store && *h == height && *hash == rec.hash {
+                return Some(Arc::clone(touch));
+            }
+        }
+        let created = q.header_txids(fk).ok()?.into_iter().collect();
+        // Each input's parent and vout from the stored edges, and the
+        // parents' txids: no block rebuild, so a pruned witness window does
+        // not turn every tip into a full restatus.
+        let mut edges = Vec::new();
+        // By the header read above, not the height again: a reorg since
+        // then must not put another block's spends under this hash.
+        for tx in q.header_tx_fks(fk, None).ok()?? {
+            for (parent, vout) in q.tx_prevouts_for_fk(tx).ok()? {
+                if !parent.is_null() {
+                    edges.push((parent, vout));
+                }
+            }
+        }
+        let parents: Vec<Fk> = edges.iter().map(|(parent, _)| *parent).collect();
+        let txids = q.store().txids_get_many(&parents).ok()?;
+        let spent = edges
+            .iter()
+            .zip(txids)
+            .map(|((_, vout), txid)| txid.map(|t| (t, *vout)))
+            .collect::<Option<_>>()?;
+        let touch = Arc::new(OutpointTouch { created, spent });
+        *last.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((store, height, rec.hash, Arc::clone(&touch)));
+        Some(touch)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[doc(hidden)]
@@ -1823,7 +2494,7 @@ async fn run_sp_scan(
         };
         let (q, c, piece) = (Arc::clone(&query), Arc::clone(&chain), sub.clone());
         let outcome = budgeted_blocking(&query, move || {
-            let _sp = permit;
+            let _sp = &permit;
             crate::silent_scan::scan_hits(&q, &c, &piece, from, end)
         })
         .await
@@ -2146,11 +2817,7 @@ where
         let lim = limits;
         let last_h = last;
         tokio::spawn(async move {
-            let permit = q
-                .api_read_budget()
-                .acquire_owned()
-                .await
-                .expect("store budget");
+            let permit = q.acquire_api_read(ApiSurface::Electrum).await;
             match tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _g = BlockingRegion::enter();
@@ -2219,14 +2886,16 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let idle = writer.idle();
+    let idle = writer.read_idle();
     tokio::select! {
         biased;
         line = tokio::time::timeout(idle, reader.read_line()) => {
             match line {
                 Ok(Ok(Some(l))) => {
                     if !l.trim().is_empty() {
-                        if let Ok(req) = serde_json::from_str::<Value>(&l) {
+                        // The same parse as a request line, so a batch past
+                        // the cap is refused before it is built here too.
+                        if let RequestLine::Value(req) = parse_electrum_request_line(&l) {
                             let ping_id = req.get("id").cloned().unwrap_or(Value::Null);
                             if req.get("method").and_then(|m| m.as_str()) == Some("server.ping") {
                                 writer
@@ -2251,20 +2920,31 @@ where
     }
 }
 
-/// One connection's writes. Each write takes a fresh `idle` timeout.
+/// One connection's writes. Each write takes a fresh `idle` timeout (the
+/// write stall bound). `read_idle` is how long the session waits for the
+/// client's next request; it is `idle` until [`Self::with_read_idle`].
 #[doc(hidden)]
 pub struct ConnWrite<W> {
     inner: W,
     idle: Duration,
+    read_idle: Duration,
 }
 
 impl<W> ConnWrite<W> {
     pub fn new(inner: W, idle: Duration) -> Self {
-        Self { inner, idle }
+        Self {
+            inner,
+            idle,
+            read_idle: idle,
+        }
     }
 
-    pub fn idle(&self) -> Duration {
-        self.idle
+    pub fn with_read_idle(self, read_idle: Duration) -> Self {
+        Self { read_idle, ..self }
+    }
+
+    pub fn read_idle(&self) -> Duration {
+        self.read_idle
     }
 }
 
@@ -2329,29 +3009,23 @@ pub fn restatus_notes(
     heights: Option<&[u32]>,
 ) -> Vec<([u8; 32], String)> {
     let mut out = Vec::new();
-    // Each height's touch set is built at most once, and only when a sub with
-    // postings needs it: a hash with no history can't be touched, so a
-    // connection watching only fresh addresses never loads the block's
-    // prevouts. (Probing per sub reloaded the block and its prevouts for each
-    // subscribed hash with history.) A height whose set fails to load counts
-    // as untouched, as the per-sub probe's `.ok().unwrap_or(false)` did.
-    let mut touches: Option<Vec<rbitcoin_query::BlockTouch>> = None;
+    // Each height's touch set is the block's scripthashes, kept for recent
+    // blocks and shared by every connection ([`Query::block_touch`]); a sub
+    // is checked by a set lookup. A height whose set cannot be read could
+    // have touched any script, so every sub is read again.
+    let mut touches: Option<Option<Vec<Arc<rbitcoin_query::BlockTouch>>>> = None;
     for sh in subs {
         let hit = match heights {
             None => true,
-            Some(hs) => {
-                if !query.scripthash_has_postings(sh).unwrap_or(false) {
-                    false
-                } else {
-                    let ts = touches.get_or_insert_with(|| {
-                        hs.iter()
-                            .filter_map(|h| query.block_touch(Height(*h)).ok())
-                            .collect()
-                    });
-                    ts.iter()
-                        .any(|t| query.scripthash_touched_by(sh, t).ok().unwrap_or(false))
-                }
-            }
+            Some(hs) => touches
+                .get_or_insert_with(|| {
+                    hs.iter()
+                        .map(|h| query.block_touch(Height(*h)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                })
+                .as_ref()
+                .is_none_or(|ts| ts.iter().any(|t| t.touches(sh))),
         };
         if !hit {
             continue;
@@ -2677,6 +3351,9 @@ pub fn electrum_pin_kind(method: &str) -> ChainViewKind {
     }
 }
 
+/// Run `f` at the request's view: the `asof` block, or a pin of the live tip
+/// that [`Query::run_at_view`] retries while it dies mid-read. `f`'s `Err`
+/// ends those retries, and the read answers it.
 #[doc(hidden)]
 pub fn electrum_at_chain_view<F>(
     query: &Query,
@@ -2685,8 +3362,16 @@ pub fn electrum_at_chain_view<F>(
     mut f: F,
 ) -> (Result<Value, String>, Option<ChainView>)
 where
-    F: FnMut(&Query, &Value, Option<&ChainView>, bool) -> Result<Value, String>,
+    F: FnMut(
+        &Query,
+        &Value,
+        Option<&ChainView>,
+        bool,
+    ) -> Result<Result<Value, String>, rbitcoin_query::QueryError>,
 {
+    let reply = |out: Result<Result<Value, String>, rbitcoin_query::QueryError>| {
+        out.unwrap_or_else(|e| Err(e.to_string()))
+    };
     // A leftover watermark must not choose the error. `asof:` ahead of that
     // mark is `asof not on chain`; at or behind it the pin succeeds and the
     // later gate says the index is off. Refuse before any pin.
@@ -2697,7 +3382,7 @@ where
     match take_trailing_asof(method, params) {
         Ok((stripped, Some(hash))) => match query.pin_view(kind, Some(&hash)) {
             Ok(Some(view)) => {
-                let out = f(query, &stripped, Some(&view), true);
+                let out = reply(f(query, &stripped, Some(&view), true));
                 match view.still_live(query) {
                     Ok(true) => (out, Some(view)),
                     Ok(false) => (Err("asof not on chain".into()), None),
@@ -2707,15 +3392,59 @@ where
             Ok(None) => (Err("asof not on chain".into()), None),
             Err(e) => (Err(e.to_string()), None),
         },
-        Ok((stripped, None)) => match query.run_at_view(kind, |view| {
-            Ok::<_, rbitcoin_query::QueryError>(f(query, &stripped, Some(view), false))
-        }) {
-            Ok((view, inner)) => (inner, Some(view)),
-            Err(StoreError::NotFound) => (f(query, &stripped, None, false), None),
-            Err(StoreError::Stale(_)) => (Err("chain view moved".into()), None),
-            Err(e) => (Err(e.to_string()), None),
-        },
+        Ok((stripped, None)) => {
+            match query.run_at_view(kind, |view| f(query, &stripped, Some(view), false)) {
+                Ok((view, inner)) => (inner, Some(view)),
+                Err(StoreError::NotFound) => (reply(f(query, &stripped, None, false)), None),
+                Err(StoreError::Stale(_)) => (Err("chain view moved".into()), None),
+                Err(e) => (Err(e.to_string()), None),
+            }
+        }
         Err(e) => (Err(e), None),
+    }
+}
+
+/// Methods whose answer [`rbitcoin_net::require_settled`] guards. They
+/// sample the settle generation before the request's view is pinned.
+fn method_reads_settled(method: &str) -> bool {
+    matches!(
+        method,
+        "blockchain.scripthash.get_balance" | "blockchain.scripthash.listunspent"
+    )
+}
+
+/// A coin read's settle generation ([`rbitcoin_net::pool_settle`]), sampled
+/// before its view is pinned. [`Self::require`] is the read's
+/// [`rbitcoin_net::require_settled`], and a refusal sets `refused`, so the
+/// caller can pin again on a new sample.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ReadSettle<'a> {
+    gen: u64,
+    refused: Option<&'a std::cell::Cell<bool>>,
+}
+
+impl<'a> ReadSettle<'a> {
+    /// Waits out a hold, so it runs off the reactor and before the pin.
+    fn sample(mempool: Option<&MempoolHub>, refused: Option<&'a std::cell::Cell<bool>>) -> Self {
+        Self {
+            gen: rbitcoin_net::pool_settle(mempool),
+            refused,
+        }
+    }
+
+    fn require(self, mempool: Option<&MempoolHub>) -> Result<(), StoreError> {
+        let settled = rbitcoin_net::require_settled(mempool, self.gen);
+        if let (Err(_), Some(refused)) = (&settled, self.refused) {
+            refused.set(true);
+        }
+        settled
+    }
+
+    /// A connect, disconnect or reorg began or ended since the sample. While
+    /// the hold that refused a read is still on, a new sample is refused too.
+    fn moved(self, mempool: Option<&MempoolHub>) -> bool {
+        mempool.is_some_and(|m| m.pool_settle_gen() != self.gen)
     }
 }
 
@@ -2736,7 +3465,7 @@ pub fn dispatch_with_join(
         return Ok(json!([SERVER_VERSION, conn.protocol.as_str()]));
     }
     dispatch_pinned(
-        method, params, query, config, chain, mempool, conn, None, false,
+        method, params, query, config, chain, mempool, conn, None, false, None,
     )
 }
 
@@ -2846,38 +3575,77 @@ fn package_broadcast_value(verbose: bool, accepted: &[rbitcoin_net::AcceptResult
 }
 
 /// Accept one raw tx, with script verify awaited on the connection task. A tx
-/// whose txid is already pooled answers the txid too.
-pub async fn broadcast_raw_tx_async(
+/// whose txid is already pooled answers the txid too. A refusal is the
+/// message `sendrawtransaction` gives, which electrs forwards from Core, at
+/// electrs's daemon-error code.
+pub(crate) async fn broadcast_raw_tx_async(
     params: &Value,
     config: &ElectrumConfig,
     mempool: Option<&Arc<MempoolHub>>,
-) -> Result<Value, String> {
+) -> Result<Value, ReplyError> {
     let tx = broadcast_tx_from_params(params, config)?;
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
     let txid = tx.compute_txid();
     let budget = mp.query.api_read_budget();
-    rbitcoin_net::with_store_budget(budget, mp.broadcast_local_async(tx))
+    rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.broadcast_client_async(tx))
         .await
-        .map_err(|e| format!("broadcast reject: {e}"))?;
+        .map_err(|reject| ReplyError::daemon(reject.message))?;
     Ok(json!(txid.to_string()))
 }
 
 /// Accept a package, with each member's scripts awaited on the connection task.
-pub async fn broadcast_package_async(
+pub(crate) async fn broadcast_package_async(
     params: &Value,
     config: &ElectrumConfig,
     mempool: Option<&Arc<MempoolHub>>,
-) -> Result<Value, String> {
+) -> Result<Value, ReplyError> {
     let (txs, verbose) = decode_broadcast_package(params, config)?;
+    // Count and weight before the fee walk. An over-size package never
+    // hashes members against each other, and needs no mempool.
+    if let Err(e) = MempoolHub::check_package_shape(&txs) {
+        return Err(ReplyError::daemon(
+            rbitcoin_net::BroadcastReject::of(&e).message,
+        ));
+    }
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
+    if txs.iter().any(rbitcoin_net::submit_tx_version_nonstandard) {
+        return Err(ReplyError::daemon(
+            rbitcoin_net::BroadcastReject::version().message,
+        ));
+    }
+    let mp_fee = Arc::clone(&mp);
+    let txs_fee = txs.clone();
     let budget = mp.query.api_read_budget();
-    let accepted = rbitcoin_net::with_store_budget(budget, mp.accept_package_async(txs))
-        .await
-        .map_err(|e| format!("broadcast_package reject: {e}"))?;
+    // The package walk reads the chain, so it holds the Electrum store permit.
+    let over_max = rbitcoin_net::with_store_budget(
+        budget,
+        ApiSurface::Electrum,
+        rbitcoin_net::off_pool_budgeted(move || {
+            txs_fee.iter().any(|tx| {
+                rbitcoin_net::package_tx_fee_exceeds_max(
+                    &mp_fee,
+                    tx,
+                    &txs_fee,
+                    rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                ) == Some(true)
+            })
+        }),
+    )
+    .await;
+    if over_max {
+        return Err(ReplyError::daemon(
+            rbitcoin_net::BroadcastReject::max_fee().message,
+        ));
+    }
+    let budget = mp.query.api_read_budget();
+    let accepted =
+        rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
+            .await
+            .map_err(|e| ReplyError::daemon(rbitcoin_net::BroadcastReject::of(&e).message))?;
     Ok(package_broadcast_value(verbose, &accepted))
 }
 
@@ -2893,6 +3661,7 @@ pub fn dispatch_pinned(
     conn: &mut ElectrumConn,
     pinned: Option<&ChainView>,
     is_asof: bool,
+    settle: Option<ReadSettle<'_>>,
 ) -> Result<Value, String> {
     // Held for the whole dispatch: the rebuild's wipe waits for it. A read a
     // fault, a rebuild step or an unlink batch overlapped is not an answer.
@@ -2912,9 +3681,29 @@ pub fn dispatch_pinned(
         }
     };
     let out = dispatch_method(
-        method, params, query, config, chain, mempool, conn, pinned, is_asof,
+        method, params, query, config, chain, mempool, conn, pinned, is_asof, settle,
     );
     settle_sh_dispatch(sh_guard, query, conn, out)
+}
+
+/// The settle sample a coin read checks. A caller that pinned a view
+/// sampled it first ([`method_reads_settled`]); without a pin it is sampled
+/// here, before the read pins. A read at a named block (`is_asof` pinned, or
+/// a trailing `asof`) never meets the pool, so it does not wait out a hold
+/// and its `0` is never checked.
+fn read_settle<'a>(
+    settle: Option<ReadSettle<'a>>,
+    mempool: Option<&MempoolHub>,
+    is_asof: bool,
+    asof: bool,
+) -> ReadSettle<'a> {
+    if is_asof || asof {
+        return ReadSettle {
+            gen: 0,
+            refused: None,
+        };
+    }
+    settle.unwrap_or_else(|| ReadSettle::sample(mempool, None))
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
@@ -2928,7 +3717,9 @@ fn dispatch_method(
     conn: &mut ElectrumConn,
     pinned: Option<&ChainView>,
     is_asof: bool,
+    settle: Option<ReadSettle<'_>>,
 ) -> Result<Value, String> {
+    let settle = |asof: bool| read_settle(settle, mempool, is_asof, asof);
     let protocol = conn.protocol.clone();
     let header_sub = &mut conn.header_sub;
     let sh_subs = &mut conn.sh_subs;
@@ -3034,6 +3825,7 @@ fn dispatch_method(
                 take_trailing_asof(method, params)?
             };
             let sh = param_scripthash(&params, 0)?;
+            let settle = settle(asof.is_some());
             let mut b = sh_at_view(
                 query,
                 pinned,
@@ -3053,11 +3845,17 @@ fn dispatch_method(
                         .map_err(|e| e.to_string())
                 },
             )?;
+            outpoint_read_step(query, OutpointReadStep::BalanceConfirmed)?;
             if !is_asof && asof.is_none() {
                 if let Some(mp) = mempool {
                     b.unconfirmed = mp
                         .scripthash_unconfirmed_delta(&sh)
                         .map_err(|e| e.to_string())?;
+                }
+                // A coin whose spend is re-entering the pool counts as
+                // confirmed and no delta takes it off.
+                if b.confirmed != 0 || b.unconfirmed != 0 {
+                    settle.require(mempool).map_err(|e| e.to_string())?;
                 }
             }
             Ok(json!({"confirmed": b.confirmed, "unconfirmed": b.unconfirmed}))
@@ -3069,6 +3867,7 @@ fn dispatch_method(
                 take_trailing_asof(method, params)?
             };
             let sh = param_scripthash(&params, 0)?;
+            let settle = settle(asof.is_some());
             let u = sh_at_view(
                 query,
                 pinned,
@@ -3081,13 +3880,24 @@ fn dispatch_method(
                 },
                 |q, slot, view| {
                     crate::unspent::scripthash_utxos_with_mempool_slot_in(
-                        q, mempool, &sh, slot, view,
+                        q,
+                        mempool,
+                        &sh,
+                        slot,
+                        view,
+                        || settle.require(mempool),
                     )
                     .map_err(|e| e.to_string())
                 },
                 |q, slot| {
-                    crate::unspent::scripthash_utxos_with_mempool_slot(q, mempool, &sh, slot)
-                        .map_err(|e| e.to_string())
+                    crate::unspent::scripthash_utxos_with_mempool_slot(
+                        q,
+                        mempool,
+                        &sh,
+                        slot,
+                        || settle.require(mempool),
+                    )
+                    .map_err(|e| e.to_string())
                 },
             )?;
             let arr: Vec<Value> = u
@@ -3205,7 +4015,7 @@ fn dispatch_method(
                     }
                 }
             }
-            Err("tx not found".into())
+            Err(RAW_TX_NOT_FOUND.into())
         }
         "blockchain.transaction.get_merkle" => {
             let txid = param_txid(params, 0)?;
@@ -3244,17 +4054,25 @@ fn dispatch_method(
         "blockchain.outpoint.get_status" => outpoint_status(query, mempool, params),
         "blockchain.outpoint.subscribe" => {
             let (txid, vout) = param_outpoint(params)?;
+            let first = conn.outpoint_subs.is_empty();
             admit_outpoint_sub(
                 &mut conn.outpoint_subs,
                 txid,
                 vout,
                 config.max_scripthash_subs,
             )?;
-            outpoint_status(query, mempool, params)
+            // With other subscriptions, an unset watermark is a pending
+            // restatus of all of them, not a fresh connection.
+            if first {
+                conn.outpoint_tip = query.tip_height().map(|h| h.0);
+            }
+            let status = outpoint_status(query, mempool, params)?;
+            note_pool_spender(&mut conn.outpoint_subs, (txid, vout), &status);
+            Ok(status)
         }
         "blockchain.outpoint.unsubscribe" => {
             let (txid, vout) = param_outpoint(params)?;
-            Ok(json!(conn.outpoint_subs.remove(&(txid, vout))))
+            Ok(json!(conn.outpoint_subs.remove(&(txid, vout)).is_some()))
         }
         "blockchain.silentpayments.unsubscribe" => {
             silentpayments_unsubscribe(conn, query, chain, params)
@@ -3363,16 +4181,16 @@ pub fn protocol_ge_1_6(protocol: &str) -> bool {
 
 #[doc(hidden)]
 pub fn admit_outpoint_sub(
-    subs: &mut HashSet<([u8; 32], u32)>,
+    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
     txid: [u8; 32],
     vout: u32,
     cap: usize,
 ) -> Result<(), String> {
     let key = (txid, vout);
-    if !subs.contains(&key) && subs.len() >= cap {
+    if !subs.contains_key(&key) && subs.len() >= cap {
         return Err(format!("too many outpoint subscriptions (max {cap})"));
     }
-    subs.insert(key);
+    subs.entry(key).or_insert(None);
     Ok(())
 }
 
@@ -3390,15 +4208,34 @@ pub fn outpoint_status(
     params: &Value,
 ) -> Result<Value, String> {
     let (txid, vout) = param_outpoint(params)?;
-    if query
-        .is_outpoint_spent(&txid, vout)
-        .map_err(|e| e.to_string())?
-    {
+    let settle0 = rbitcoin_net::pool_settle(mempool);
+    outpoint_read_step(query, OutpointReadStep::StatusStart)?;
+    // A confirmed spend reports the spending block's height, not the tip's:
+    // the status then holds until a block touches the outpoint, which is
+    // when a tip pushes it.
+    let tip = query.tip_height().map(|h| h.0);
+    let spenders = query
+        .spenders_at(&txid, vout, tip)
+        .map_err(|e| e.to_string())?;
+    outpoint_read_step(query, OutpointReadStep::StatusSpender)?;
+    // A spender with no height was disconnected after the spender read: it
+    // is not a confirmed spend, so read on to the pool.
+    let height = match spenders.first() {
+        Some(spend) => query
+            .store()
+            .tx_height_get_batch(&[spend.spending_tx_fk])
+            .map_err(|e| e.to_string())?
+            .first()
+            .copied()
+            .flatten(),
+        None => None,
+    };
+    if let Some(height) = height {
         return Ok(json!({
             "txid": txid_hex(&txid),
             "vout": vout,
             "spent": true,
-            "height": query.tip_height().map(|h| h.0).unwrap_or(0),
+            "height": height,
         }));
     }
     if let Some(mp) = mempool {
@@ -3417,6 +4254,8 @@ pub fn outpoint_status(
             }));
         }
     }
+    // A spend that a disconnect took out may not be back in the pool yet.
+    rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
     Ok(json!({
         "txid": txid_hex(&txid),
         "vout": vout,

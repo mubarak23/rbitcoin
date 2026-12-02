@@ -822,6 +822,34 @@ impl TxGraph {
         (seen.len(), weight)
     }
 
+    /// Whether `txids` touch more than `limit` distinct clusters. Each
+    /// cluster is walked once, and the walk stops at cluster `limit + 1`.
+    pub fn clusters_exceed(&self, txids: &[Txid], limit: usize) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut clusters = 0usize;
+        for t in txids {
+            if !self.entries.contains_key(t) || !seen.insert(*t) {
+                continue;
+            }
+            clusters += 1;
+            if clusters > limit {
+                return true;
+            }
+            let mut q = VecDeque::from([*t]);
+            while let Some(cur) = q.pop_front() {
+                let Some(e) = self.entries.get(&cur) else {
+                    continue;
+                };
+                for n in e.parents.iter().chain(e.children.iter()) {
+                    if seen.insert(*n) {
+                        q.push_back(*n);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Connected component containing `txid` (undirected parent/child).
     fn component_members(&self, txid: &Txid) -> Option<(BTreeSet<Txid>, u64)> {
         if !self.entries.contains_key(txid) {
@@ -876,20 +904,15 @@ impl TxGraph {
     /// `seed` members would exceed cluster limits. `seed` = parent txids already
     /// in mempool that the new tx spends (+ the new tx itself counts as 1).
     /// Live members count at raw weight (Libre: sigops never shrink the cap).
+    /// One membership walk over the union; nothing is linearized.
     pub fn cluster_would_exceed(
         &self,
         parent_txids: &BTreeSet<Txid>,
         extra_count: usize,
         extra_weight: u64,
     ) -> bool {
-        let mut members = BTreeSet::new();
-        for p in parent_txids {
-            if let Some(c) = self.cluster_of(p) {
-                members.extend(c.members);
-            }
-        }
-        let base_weight = self.raw_weight_of(&members);
-        let count = members.len() + extra_count;
+        let (members, base_weight) = self.connected_weight(parent_txids);
+        let count = members + extra_count;
         let vsize = base_weight.saturating_add(extra_weight).saturating_add(3) / 4;
         count > self.cluster_count_limit || vsize > self.cluster_vsize_limit
     }

@@ -25,12 +25,17 @@ env:
 # fmt/clippy do not drift with GitHub Actions “stable”. The runner image's
 # rustup auto-installs that toolchain and its components on first cargo.
 #
-# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, src-test-modules, doc-attach, deny, scripts, clippy.
+# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
 # test, windows, macos, and macos-test each have their own runner.
-# coverage, pread, rust-forward, and nixos-module-eval wait for qc and test.
-# The module eval runs beside pread and rust-forward. It does not gate coverage.
+# coverage waits for qc and test. pread-release, toolchains, and
+# nixos-module-eval wait for qc only. They read no suite artifact.
+# Balance: qc stays shorter than test, so it never holds that wait. The
+# release-profile check and rustdoc run in pread-release, and the fuzz-run
+# dry-run contract in toolchains: both finish well before coverage, the longest
+# job after the wait. Move a step out of qc before adding a runner.
+# The module eval runs beside pread-release and toolchains. It does not gate coverage.
 # It is not a Protected status check until the ruleset names nixos-module-eval.
-# pread is the Linux libc backend (`RBITCOIN_IO=pread`) for store and query.
+# pread-release runs the Linux libc backend (`RBITCOIN_IO=pread`) for store and query.
 # `test` leaves that variable unset, so Linux stays on io_uring.
 # Mutants are not a PR check. Nightly workspace runs live in mutants.yml.
 # nixos-module-runtime is a labeled job (nixos-module-runtime.yml), not this file.
@@ -60,7 +65,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       # Not in taiki-e TOOLS.md; install-action falls back to cargo-binstall
       # (GitHub Release prebuilt). Do not cargo install.
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: ast-grep@0.45.1
       - name: ast-grep fixture self-test
@@ -77,18 +82,28 @@ jobs:
         run: ./scripts/hex-ratchet.test.sh
       - name: hex ratchet
         run: ./scripts/hex-ratchet.sh
+      - name: page-write ratchet self-test
+        run: ./scripts/page-write-ratchet.test.sh
+      - name: page-write ratchet
+        run: ./scripts/page-write-ratchet.sh
       - name: src test modules self-test
         run: ./scripts/src-test-modules.test.sh
       - name: src test modules
         run: ./scripts/src-test-modules.sh
+      - name: write probe classifier self-test
+        run: ./scripts/write-probe-classify.test.sh
       - name: doc attach self-test
         run: ./scripts/doc-attach.test.sh
       - name: doc attach
         if: github.event_name == 'pull_request'
         run: ./scripts/doc-attach.sh --base HEAD^1
+      - name: unused pub self-test
+        run: ./scripts/unused-pub.test.sh
+      - name: unused pub
+        run: ./scripts/unused-pub.sh
       # Prebuilt cargo-deny — do not cargo install. Pin the action commit.
       # 0.18.x cannot parse rustsec CVSS 4.0 advisories (2026).
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
@@ -107,8 +122,6 @@ jobs:
         run: ./scripts/docker-tags.test.sh
       - name: nightly-guard self-test
         run: ./scripts/nightly-guard.test.sh
-      - name: fuzz-run self-test
-        run: ./scripts/fuzz-run.test.sh
       - name: release-pin self-test
         run: ./scripts/core-functional/release_pin.test.sh
       - name: fetch-bitcoind self-test
@@ -135,6 +148,8 @@ jobs:
         run: ./scripts/workflow-concurrency.test.sh
       - name: tmpfs test runner self-test
         run: ./scripts/tmpfs-test-runner.test.sh
+      - name: macos ramdisk self-test
+        run: ./scripts/macos-test-ramdisk.test.sh
       - name: overlay-functional runner self-test
         run: ./scripts/overlay-functional/run.sh.test.sh
       - name: journeys manifest
@@ -145,15 +160,9 @@ jobs:
           workspaces: ". -> target/dev"
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # Both shapes TESTING.md names: workspace, and the product set that
-      # nix/rbitcoin.nix and release.yml build (consensus without `corpus`).
-      - name: cargo check --release
-        run: |
-          cargo check --release --workspace
-          cargo check --release -p rbitcoin-node -p rbitcoin-cli -p rbitcoin-store
-      # doc(hidden) pub modules are rustdoc-visible; a broken link is an error.
-      - name: cargo doc
-        run: cargo doc --workspace --no-deps
+      # Excluded from the instrumented suite. Clippy already built this lib.
+      - name: bench scripthash pin
+        run: cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a -- --quiet
 
   test:
     runs-on: ubuntu-latest
@@ -177,14 +186,40 @@ jobs:
         with:
           shared-key: ci-test
           workspaces: ". -> target/dev"
+      # The suite runs once, instrumented. This is the same cache the
+      # coverage job used when it re-ran the tests.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-coverage
+          workspaces: ". -> target/cov"
       - name: tmpfs headroom
         run: df -h /dev/shm && free -m
-      - name: cargo test
-        run: cargo test --workspace --exclude rbitcoin-bench
-      # The workspace exclude stays (coverage.test.sh). This one lib test is
-      # the address-corpus pin: sha256::Hash Display is internal order.
-      - name: bench scripthash pin
-        run: cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a -- --quiet
+      - name: rustup llvm-tools-preview
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov@0.6.14,cargo-crap@0.4.3
+      # One workspace run. coverage.sh writes lcov, enforces the 92% floor,
+      # and the write probe classifies that same run. The coverage job
+      # checks the lcov again; it does not run the suite.
+      - name: workspace suite
+        timeout-minutes: 15
+        env:
+          WRITE_PROBE_OUT: ${{ runner.temp }}/write-probe.log
+          COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          COVERAGE_HTML: "0"
+          COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe
+        run: ./scripts/coverage.sh
+      - name: write probe
+        run: python3 scripts/write-probe-classify.py "${{ runner.temp }}/write-probe.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          if-no-files-found: error
+          retention-days: 5
 
   # Windows IOCP store + mmap fuse + query confirm + --smoke. Required. Not a CRT-static snapshot.
   windows:
@@ -250,29 +285,45 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
+      # Workspace crates are about two minutes of this job. Other jobs
+      # leave them out of the cache so a source edit does not thrash it.
+      # v2-ws is a new entry. v1-ws is already full, and a full hit does
+      # not upload again. Do not rewind checkout mtimes onto this cache:
+      # a later source edit still hits it, and the restored binaries
+      # would not match that edit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-macos-26-test
+          prefix-key: v2-ws
           workspaces: ". -> target/dev"
+          cache-workspace-crates: "true"
       # Tests run init-submodule.sh when the Core data is missing, and the
       # script takes a flock first. macOS has no flock.
       - name: flock
         run: brew install flock
+      # skip-flushes is on for suites that call the macro. Store does
+      # not, so its F_FULLFSYNC still runs. A ram disk returns from
+      # that flush the way Linux CI uses tmpfs.
+      - name: ram disk
+        run: |
+          mount="$(./scripts/macos-test-ramdisk.sh)"
+          test -n "$mount"
+          echo "TMPDIR=$mount" >> "$GITHUB_ENV"
       - name: cargo test
         run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
 
-  # NixOS module eval. Same wait as pread and rust-forward, so it takes a
-  # runner only after qc and test. coverage does not need this job.
+  # NixOS module eval. It reads no suite artifact, so it waits for qc
+  # only. coverage does not need this job.
   nixos-module-eval:
     name: nixos-module-eval
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [qc, test]
+    needs: [qc]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ github.token }}
           enable_kvm: false
@@ -284,13 +335,14 @@ jobs:
       - name: Evaluate NixOS module
         run: timeout 5m nix build .#checks.x86_64-linux.nixos-module-eval --no-link
 
-  # Linux libc pread. Same wait as coverage: a red `test` does not compile it.
-  # Store and query own bulk IO. The `test` job does not set `RBITCOIN_IO`.
-  pread:
-    name: pread
+  # Linux libc pread. Store and query own bulk IO. The `test` job does
+  # not set `RBITCOIN_IO`. This job reads no suite artifact, so a finished
+  # `qc` is the wait. coverage still waits for the lcov from `test`.
+  pread-release:
+    name: pread-release
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [qc, test]
+    needs: [qc]
     env:
       CARGO_TARGET_DIR: target/dev
       RBITCOIN_IO: pread
@@ -314,23 +366,43 @@ jobs:
         run: >-
           env -u RBITCOIN_IO
           cargo test -p rbitcoin-query -p rbitcoin-net -p rbitcoin-rpc
-          -p rbitcoin-ibd -p rbitcoin-test --features skip-flushes --test suite
+          -p rbitcoin-ibd -p rbitcoin-test -p rbitcoin-electrum
+          -p rbitcoin-esplora -p rbitcoin-sv2 -p rbitcoin-node
+          --features skip-flushes --test suite
           -- --quiet flushes_skipped_matches_the_skip_flushes_feature
+      # Moved from qc, which must stay shorter than test. This job has the same
+      # stable toolchain and ends well before coverage.
+      # Both shapes TESTING.md names: workspace, and the product set that
+      # nix/rbitcoin.nix and release.yml build (consensus without `corpus`).
+      - name: cargo check --release
+        run: |
+          cargo check --release --workspace
+          cargo check --release -p rbitcoin-node -p rbitcoin-cli -p rbitcoin-store
+      # doc(hidden) pub modules are rustdoc-visible; a broken link is an error.
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps
 
-  # Forward rustc. Same wait as pread: a red `test` does not compile it.
+  # Toolchains other than rust-toolchain.toml: the forward rustc check, and
+  # the fuzz runner's nightly contract. It reads no suite artifact, so it
+  # waits for qc only, beside pread-release.
   # Product MSRV stays rust-toolchain.toml. This job checks the dialect still
-  # builds on the channel in rust-forward.toml, beside pread.
-  rust-forward:
-    name: rust-forward
+  # builds on the channel in rust-forward.toml.
+  toolchains:
+    name: toolchains
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [qc, test]
+    needs: [qc]
     env:
       CARGO_TARGET_DIR: target/forward
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Moved from qc. It runs before the forward toolchain is set: the
+      # contract checks the runner's default (nightly) when RUSTUP_TOOLCHAIN
+      # is unset.
+      - name: fuzz-run self-test
+        run: ./scripts/fuzz-run.test.sh
       - name: install forward toolchain
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-forward.toml)
@@ -344,10 +416,9 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets
 
-  # Line-coverage 91% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
-  # Slow; waits for qc and test so a red check does not start
-  # this job. Required. Job+step timeouts so a hung llvm-cov test binary
-  # cannot sit until the runner's 6h default.
+  # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
+  # The test job already ran the suite and wrote lcov. This job checks
+  # that file. Required. A red test does not start it.
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -366,25 +437,23 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
-      # rustup >= 1.30 no longer auto-installs for `rustup component`, so
-      # install the rust-toolchain.toml toolchain first.
-      - name: rustup llvm-tools-preview
-        run: |
-          rustup toolchain install --no-self-update
-          rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          shared-key: ci-coverage
-          workspaces: ". -> target/cov"
+          name: coverage-lcov
+          path: coverage
       # Prebuilt binary — do not `cargo install` (compiles llvm-cov from crates.io).
-      # Pin the action commit. Unpinned third-party tags are not immutable.
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      # The gate script still checks that cargo-llvm-cov exists. It does not
+      # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.6.14,cargo-crap@0.4.3
       - name: coverage (line gate)
         timeout-minutes: 15
         env:
           COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Only badge.json and crap.json are uploaded; skip the HTML tree.
+          COVERAGE_HTML: "0"
+          COVERAGE_SKIP_TESTS: "1"
         run: ./scripts/coverage.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

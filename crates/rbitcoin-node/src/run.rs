@@ -79,6 +79,8 @@ pub struct Shutdown {
     /// Set only by [`Self::fail`]. SIGTERM, Ctrl+C, and RPC `stop` leave it empty.
     failure: std::sync::Mutex<Option<NodeError>>,
     pub notify: Notify,
+    /// When the first [`Self::request`] landed.
+    requested_at: OnceLock<Instant>,
 }
 
 impl Shutdown {
@@ -87,6 +89,7 @@ impl Shutdown {
             flag: Arc::new(AtomicBool::new(false)),
             failure: std::sync::Mutex::new(None),
             notify: Notify::new(),
+            requested_at: OnceLock::new(),
         })
     }
 
@@ -122,9 +125,18 @@ impl Shutdown {
     }
 
     pub fn request(&self) {
+        // A write-behind thread stores the flag before it calls `fail`.
+        self.requested_at.get_or_init(Instant::now);
         if !self.flag.swap(true, Ordering::SeqCst) {
             self.notify.notify_waiters();
         }
+    }
+
+    /// Time since shutdown was first requested, zero before that.
+    pub fn since_requested(&self) -> Duration {
+        self.requested_at
+            .get()
+            .map_or(Duration::ZERO, Instant::elapsed)
     }
 
     pub fn requested(&self) -> bool {
@@ -338,10 +350,43 @@ pub fn spawn_fee_history_backfill(mempool: &Arc<MempoolHub>) {
     });
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    /// `(calls to let through, then calls to fail)`.
+    static FAIL_MEMPOOL_TASKS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Let `skip` [`mempool_blocking`] calls on this thread through, then fail
+/// the next one, as a panicked task does.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_fail_mempool_task(skip: u32) {
+    FAIL_MEMPOOL_TASKS.with(|c| c.set((skip, 1)));
+}
+
+#[cfg(debug_assertions)]
+fn take_armed_mempool_failure() -> bool {
+    FAIL_MEMPOOL_TASKS.with(|c| match c.get() {
+        (_, 0) => false,
+        (0, fail) => {
+            c.set((0, fail - 1));
+            true
+        }
+        (skip, fail) => {
+            c.set((skip - 1, fail));
+            false
+        }
+    })
+}
+
 pub async fn mempool_blocking<T: Send + 'static>(
     mp: &Arc<MempoolHub>,
     f: impl FnOnce(&MempoolHub) -> T + Send + 'static,
 ) -> Result<T, NodeError> {
+    #[cfg(debug_assertions)]
+    if take_armed_mempool_failure() {
+        return Err(NodeError::Config("mempool task: armed failure".into()));
+    }
     let mp = Arc::clone(mp);
     tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
@@ -587,6 +632,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         .map_err(|e| crate::error::NodeError::Init(format!("index startup repair failed: {e}")))?;
     let clearnet_listen = config.listen.p2p_bind_addr(config.network).is_some();
     let bind = config.listen.start_p2p_bind(config.network);
+    let p2p_inbound = bind.is_some() && config.listen.max_inbound > 0;
 
     let start_tip = handle.query.tip_height().map(|h| h.0).unwrap_or(0);
     let run_started = Instant::now();
@@ -609,33 +655,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let p2p_ua =
         rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &config.uacomments)
             .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION")));
-    let mut node = match bind {
-        Some(listen) => {
-            P2PNode::start_with_dialer(
-                listen,
-                query,
-                params.clone(),
-                milestone,
-                p2p_ua,
-                config.listen.max_inbound as usize,
-                config.listen.dialer(),
-                config.connect_redial,
-            )
-            .await
-        }
-        None => {
-            P2PNode::start_outbound_only(
-                query,
-                params.clone(),
-                milestone,
-                p2p_ua,
-                config.listen.max_inbound as usize,
-                config.listen.dialer(),
-                config.connect_redial,
-            )
-            .await
-        }
-    }
+    // Inbound waits for `publish_local_endpoints` below: until then the
+    // node does not know which loopback peers an operator's own hidden
+    // service forwards, nor its asmap or prune state.
+    let mut node = P2PNode::start_inner(
+        bind.filter(|_| config.listen.max_inbound > 0),
+        query,
+        params.clone(),
+        milestone,
+        p2p_ua,
+        config.listen.max_inbound as usize,
+        config.listen.dialer(),
+        config.connect_redial,
+        true,
+    )
+    .await
     .map_err(|e| p2p_start_err("p2p start", e))?;
     node.peers
         .set_trust_peer(config.trust_peer, config.trust_peer_host.clone());
@@ -650,25 +684,37 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     publish_listener_addr(config.datadir.path(), "p2p", node.local_addr);
     let spend_sync = SpendSync::spawn(std::sync::Arc::clone(&node.hub.query));
     status.attach_p2p(&node.hub, &node.peers);
-    let mut onion_bind = config
-        .listen
-        .onion_bind
-        .filter(|_| !clearnet_listen)
+    let implicit_onion_bind = config.listen.implicit_onion_bind(config.network);
+    let requested_onion_bind = config.listen.onion_bind.or(implicit_onion_bind);
+    // With --no-listen and SAM enabled, the primary loopback socket is SAM's.
+    let onion_is_primary = !clearnet_listen && !config.listen.i2p_accept_incoming;
+    let mut onion_bind = requested_onion_bind
+        .filter(|_| onion_is_primary)
         .map(|_| node.local_addr);
-    let extra_onion_bind = config.listen.onion_bind.iter().filter(|_| clearnet_listen);
-    for extra in config.listen.p2p_extra.iter().chain(extra_onion_bind) {
+    for extra in &config.listen.p2p_extra {
         let bound = node
             .add_listen(*extra)
             .await
             .map_err(|e| p2p_start_err(&format!("p2p extra listen {extra}"), e))?;
-        if config.listen.onion_bind == Some(*extra) {
-            onion_bind = Some(bound);
-        }
         info!(
             "rbitcoin-node listening on {} ({})",
             bound,
             config.network.as_str()
         );
+    }
+    if let Some(addr) = requested_onion_bind.filter(|_| !onion_is_primary) {
+        let bound = node.add_listen(addr).await.map_err(|e| {
+            if implicit_onion_bind.is_some() && addr.port() != 0 {
+                NodeError::Init(format!(
+                    "Unable to open implicit Tor listener {addr}: {e}. Set --listen {} to keep ordinary P2P listening there and let the OS pick a free Tor port. To choose the Tor port as well, add --listen ADDR:PORT=onion.",
+                    node.local_addr,
+                ))
+            } else {
+                p2p_start_err("p2p onion listen", e)
+            }
+        })?;
+        onion_bind = Some(bound);
+        info!("rbitcoin-node Tor P2P listener on {bound}");
     }
     node.hub.set_minimum_chain_work(config.minimum_chain_work);
     node.hub.set_blocks_only(config.mempool.blocksonly);
@@ -720,6 +766,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let expiry_hours = config.mempool.expiry_hours;
     let mut table = config.finalized_net_perms();
     table.onion_bind = onion_bind;
+    table.onion_bind_is_implicit = implicit_onion_bind.is_some();
     let immediate_relay = config.trusted;
     let hub = Arc::clone(&node.hub);
     let enforce_bip54 = hub.params.enforce_bip54;
@@ -763,7 +810,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         mempool.set_isolated_broadcast(true);
     }
     node.peers
-        .set_overlay_loopback_forward(config.listen.overlay_loopback_forward());
+        .set_overlay_loopback_forward(config.listen.i2p_accept_incoming);
     if let Some(secs) = config.listen.peer_timeout_secs {
         node.peers.set_peer_timeout_secs(secs);
     }
@@ -786,8 +833,24 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.local_addr,
         config.listen.cjdns_reachable && clearnet_listen,
     );
+    // Accepted inbound is grouped by asmap and told whether this node prunes,
+    // so both are set before the listeners open below.
+    let asmap = load_asmap(config.datadir.path(), config.asmap.as_deref());
+    node.peers.set_pruned(config.prune_seqsigwit);
+    node.peers.set_asmap(asmap.clone());
     node.peers
         .publish_local_endpoints(node.local_addr.port(), external, table.clone());
+    if p2p_inbound && node.peers.forwarded_loopback_drops_grants() {
+        let onion_fix = if config.listen.i2p_accept_incoming {
+            ""
+        } else {
+            ", or mark the Tor bind with --listen <addr>:<port>=onion"
+        };
+        warn!(
+            "--net-permission grants for loopback do not apply on the P2P listener {}: Tor or I2P peers arrive from loopback there. Give local clients --net-permission-bind=<perms>@127.0.0.1:<port> on a port the forwarder does not use{onion_fix}",
+            node.local_addr
+        );
+    }
     if immediate_relay {
         node.peers.set_noban(true);
     }
@@ -850,8 +913,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let ctl = tor_ctl
             .as_ref()
             .expect("validate requires --tor-control with --listen-onion");
-        let target = onion_bind
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], node.local_addr.port())));
+        let target = onion_bind.expect("native Tor requires a marked P2P listener");
         shutdown
             .run_until_cancelled(ctl.add_p2p_onion(
                 config.datadir.path(),
@@ -944,8 +1006,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             AddrMan::new()
         }
     };
-    let asmap = load_asmap(config.datadir.path(), config.asmap.as_deref());
-    addrman.set_asmap(asmap.clone());
+    addrman.set_asmap(asmap);
     let len_before_reach = addrman.len();
     // Reachability before `--only-net`, so a sweep does not drop a net this
     // process can dial and then forget the rows.
@@ -960,8 +1021,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         dialer: config.listen.dialer(),
         i2p_sam: config.listen.i2p_sam,
     });
-    node.peers.set_pruned(config.prune_seqsigwit);
-    node.peers.set_asmap(asmap);
     node.peers.set_connect_hosts(
         config.listen.connect_dns.clone(),
         config.network.default_p2p_port(),
@@ -1166,7 +1225,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             enter_tip_mode(&query, Some(cancel), shindex)
         })
         .await
-        .map_err(|e| NodeError::Config(format!("tip entry: {e}")))?;
+        .map_err(|e| NodeError::Config(format!("tip entry: {e}")));
+        // Closed gates: the shutdown tail still joins the write-behind and
+        // flushes the store.
+        let gates = shutdown.or_fail(gates);
         ensure_sh_writebehind(
             &mut sh_writebehind,
             Arc::clone(&node.hub.query),
@@ -1211,16 +1273,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     },
                 ));
             }
-            sync_tx_relay(&node, &config, &mempool).await?;
-            let mp_live = mempool_blocking(&mempool, MempoolHub::live_count).await?;
-            info!(
-                "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
-                 (mempool live={}, shindex={}, sh_tip_ready={})",
-                node.tip_height(),
-                mp_live,
-                config.shindex,
-                sh_tip_ready
-            );
+            let live = match sync_tx_relay(&node, &config, &mempool).await {
+                Ok(()) => mempool_blocking(&mempool, MempoolHub::live_count).await,
+                Err(e) => Err(e),
+            };
+            match live {
+                Ok(mp_live) => info!(
+                    "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
+                     (mempool live={}, shindex={}, sh_tip_ready={})",
+                    node.tip_height(),
+                    mp_live,
+                    config.shindex,
+                    sh_tip_ready
+                ),
+                Err(e) => shutdown.fail(e),
+            }
         } else if shutdown.requested() {
             warn!("node: tip entry interrupted — restart to resume");
         }
@@ -1365,7 +1432,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.peers.set_connect_addrs(config.listen.connect.clone());
         // Dial can leave IBD before the tip-follow loop. Relay has to match
         // that edge before Electrum binds.
-        sync_tx_relay(&node, &config, &mempool).await?;
+        shutdown.or_fail(sync_tx_relay(&node, &config, &mempool).await);
     }
 
     let (mut electrum_handles, mut electrum_bridge, electrum_onion) = shutdown.or_fail(
@@ -1375,6 +1442,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             config.sptweaks_dust,
             config.electrum_max_subs,
             config.electrum_max_sp_subs,
+            config.electrum_idle_timeout,
             &shutdown,
             &node.hub,
             &params,
@@ -1408,6 +1476,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 .esplora_block_template
                 .then_some(config.mempool.blocksonly),
             config.esplora_max_inflight,
+            config.esplora_min_drain_rate,
             &shutdown,
             Arc::clone(&node.hub),
             &mempool,
@@ -1434,7 +1503,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         rpc_handle =
             shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
     }
-    let sv2_tp = shutdown.or_fail(start_sv2_tp(&config, &node.hub).await);
+    let sv2_tp = if shutdown.requested() {
+        None
+    } else {
+        shutdown.or_fail(start_sv2_tp(&config, &node.hub).await)
+    };
     let sv2_stats = sv2_tp.as_ref().map(Sv2TpHandle::stats);
     if let Some(s) = &sv2_stats {
         status.attach_sv2(Arc::clone(s));
@@ -1538,6 +1611,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                             config.sptweaks_dust,
                             config.electrum_max_subs,
                             config.electrum_max_sp_subs,
+                            config.electrum_idle_timeout,
                             &shutdown,
                             &node.hub,
                             &params,
@@ -1591,6 +1665,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                                 .esplora_block_template
                                 .then_some(config.mempool.blocksonly),
                             config.esplora_max_inflight,
+                            config.esplora_min_drain_rate,
                             &shutdown,
                             Arc::clone(&node.hub),
                             &mempool,
@@ -1651,7 +1726,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 deadline,
             )
             .await;
-            if finish_tip_follow_wake(
+            match finish_tip_follow_wake(
                 &node,
                 &config,
                 &mempool,
@@ -1659,21 +1734,32 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 &wake,
                 &shutdown,
             )
-            .await?
+            .await
             {
-                break;
+                Ok(false) => {}
+                Ok(true) => break,
+                Err(e) => {
+                    shutdown.fail(e);
+                    break;
+                }
             }
 
             if matches!(wake, TipFollowWake::Perf) {
-                if let Err(e) = mempool_blocking(&mempool, |mp| {
+                match mempool_blocking(&mempool, |mp| {
                     mp.publish_fee_floor();
                     mp.reattempt_unbroadcast_due();
                     mp.persist_due()
                 })
-                .await?
+                .await
                 {
-                    warn!("mempool persist_due: {e}");
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => warn!("mempool persist_due: {e}"),
+                    Err(e) => {
+                        shutdown.fail(e);
+                        break;
+                    }
                 }
+                log_settle_waits();
                 let mp = mempool.sample_reset_perf();
                 let (esp_n, esp_us, esp_max) = rbitcoin_esplora::sample_reset_perf();
                 let (el_n, el_us, el_max) = rbitcoin_electrum::sample_reset_perf();
@@ -1683,7 +1769,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     .map(|s| (s.fee_checks.take_window().0, s.builds.take_window()));
                 let blks = std::mem::take(&mut window_blocks);
                 if log_enabled(Level::Debug, Category::Tip) {
-                    let live = mempool_blocking(&mempool, MempoolHub::live_count).await?;
+                    let live = match mempool_blocking(&mempool, MempoolHub::live_count).await {
+                        Ok(live) => live,
+                        Err(e) => {
+                            shutdown.fail(e);
+                            break;
+                        }
+                    };
                     let follow_live = node.follow_live_count();
                     let acc_avg = mp
                         .accept_us
@@ -1831,19 +1923,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         );
     }
 
-    if let Ok(g) = shared_peers.lock() {
-        addrman.merge_from(&g);
-    }
-    if let Err(e) = addrman.save(&peers_path) {
-        warn!("peers: final save {}: {e}", peers_path.display());
-    } else {
-        info!(
-            "peers: saved {} address(es) to {}",
-            addrman.len(),
-            peers_path.display()
-        );
-    }
-
+    // Shutdown tail. Every step runs: a failed one is logged and skipped
+    // past, and a failed task or store flush is kept as the exit error.
+    // First the writers stop. Then the saves
+    // run in order of what each costs to rebuild: the store (a dirty
+    // scripthash index is a full rebuild), the mempool (relay refills it),
+    // then the address book.
+    let tail_start = Instant::now();
     for e in electrum_handles {
         e.shutdown().await;
     }
@@ -1864,6 +1950,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         h.shutdown().await;
     }
     shutdown.request();
+    let listeners = tail_start.elapsed();
+    let mut step = Instant::now();
+    let mut lap = || {
+        let took = step.elapsed();
+        step = Instant::now();
+        took
+    };
     if let Some(h) = sh_writebehind {
         let _ = h.join();
     }
@@ -1873,34 +1966,93 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(h) = index_writebehind {
         let _ = h.join();
     }
+    let writebehind = lap();
     // In-flight tip accepts hold the hub. Drain them before the store flush.
     let hub = std::sync::Arc::clone(&node.hub);
-    tokio::task::spawn_blocking(move || {
+    let idle = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         hub.wait_tip_accept_idle();
     })
-    .await
-    .map_err(|e| NodeError::Config(format!("tip-accept idle: {e}")))?;
+    .await;
+    // The flush still takes the tip commit lock.
+    shutdown.or_fail(idle.map_err(|e| NodeError::Config(format!("tip-accept idle: {e}"))));
+    let tip_accept = lap();
     // One spend checkpoint at the snapshot, then Class C. Not `Store::flush`.
     spend_sync.shutdown();
+    let spend_checkpoint = lap();
     // Host-friendly: fsync tip tables; MS_ASYNC Class A.
     // Full multi‑GiB fdatasync froze the desktop for 1–2+ minutes on exit.
-    if let Err(e) = node.hub.query.flush_for_shutdown() {
-        warn!("node: flush warning: {e}");
-    } else {
-        info!("node: store flushed (shutdown-friendly)");
+    flush_store_for_exit(&node.hub.query, &shutdown);
+    let store_flush = lap();
+    let flushed = mempool_blocking(&mempool, |mp| {
+        mp.flush().map(|()| (mp.generation(), mp.live_count()))
+    })
+    .await;
+    match flushed {
+        Ok(Ok((gen, live))) => info!("node: mempool flushed gen={gen} live={live}"),
+        Ok(Err(e)) => warn!("node: mempool flush warning: {e}"),
+        Err(e) => {
+            warn!("node: mempool flush warning: {e}");
+            shutdown.fail(e);
+        }
     }
-    if let Err(e) = mempool_blocking(&mempool, |mp| mp.flush()).await? {
-        warn!("node: mempool flush warning: {e}");
+    let mempool_flush = lap();
+    if let Ok(g) = shared_peers.lock() {
+        addrman.merge_from(&g);
+    }
+    if let Err(e) = addrman.save(&peers_path) {
+        warn!("peers: final save {}: {e}", peers_path.display());
     } else {
-        let (gen, live) =
-            mempool_blocking(&mempool, |mp| (mp.generation(), mp.live_count())).await?;
-        info!("node: mempool flushed gen={gen} live={live}");
+        info!(
+            "peers: saved {} address(es) to {}",
+            addrman.len(),
+            peers_path.display()
+        );
     }
     node.shutdown().await;
+    let peers = lap();
+    info!(
+        "node: shutdown steps since_request={:?} tail={:?} listeners={listeners:?} \
+         writebehind={writebehind:?} tip_accept={tip_accept:?} \
+         spend_checkpoint={spend_checkpoint:?} store_flush={store_flush:?} \
+         mempool_flush={mempool_flush:?} peers={peers:?}",
+        shutdown.since_requested(),
+        tail_start.elapsed()
+    );
     shutdown.result()?;
     info!("node: clean exit");
     Ok(())
+}
+
+/// One INFO line per 5 s window in which an Esplora or Electrum read met a
+/// block connect holding the pool. Quiet otherwise.
+fn log_settle_waits() {
+    let settle = &rbitcoin_net::SETTLE_WAITS;
+    let (n, us, max_us) = settle.waits.take_window();
+    let gave_up = settle.gave_up.take_window();
+    let refused = settle.refused.take_window();
+    if n == 0 && refused == 0 {
+        return;
+    }
+    info!(
+        "api: settle waits={n} total_ms={} max_ms={} gave_up={gave_up} refused={refused} \
+         (reads that met a block connect)",
+        us / 1000,
+        max_us / 1000
+    );
+}
+
+/// The store flush of the shutdown tail. A store that did not reach the
+/// disk fails the stop, so the process exits non-zero.
+#[doc(hidden)]
+pub fn flush_store_for_exit(query: &Query, shutdown: &Shutdown) {
+    match query.flush_for_shutdown() {
+        Ok(()) => info!("node: store flushed (shutdown-friendly)"),
+        Err(e) => {
+            warn!("node: flush warning: {e}");
+            shutdown.fail(NodeError::Store(e));
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -2378,12 +2530,30 @@ pub async fn startup_follows_without_catch_up(hub: &Arc<ChainHub>) -> bool {
 /// Open-time SH head handling: wipe a head a previous run marked degraded (or
 /// that `RBITCOIN_SH_FORCE_REBUILD` names), then drop a head nothing proves.
 fn prepare_sh_head_at_open(query: &Query, shindex: bool) -> Result<(), NodeError> {
+    if let Some(refusal) = query.sh_dirty_refusal(shindex) {
+        return Err(NodeError::Config(refusal));
+    }
     query
         .startup_sh_rebuild(shindex)
         .map_err(|e| NodeError::Config(format!("scripthash rebuild at open: {e}")))?;
     query
         .discard_unproven_scripthash_head()
         .map_err(|e| NodeError::Config(format!("scripthash index: {e}")))
+}
+
+/// The API surfaces `config` serves. They split the store-read budget.
+fn api_surfaces(config: &NodeConfig) -> Vec<rbitcoin_query::ApiSurface> {
+    use rbitcoin_query::ApiSurface;
+    let rpc = config.rpc.socket || config.rpc.listen.is_some();
+    [
+        (ApiSurface::Rpc, rpc),
+        (ApiSurface::Rest, rpc && config.rpc.rest),
+        (ApiSurface::Esplora, config.listen.esplora.is_some()),
+        (ApiSurface::Electrum, config.listen.electrum.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(surface, on)| on.then_some(surface))
+    .collect()
 }
 
 #[doc(hidden)]
@@ -2396,6 +2566,7 @@ pub fn apply_startup_index_mode(
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    query.set_api_surfaces(&api_surfaces(config));
     query.set_api_read_budget(crate::cli::store_read_budget(
         config.datadir_hdd,
         cores,
@@ -2968,6 +3139,7 @@ pub async fn start_electrum_if_ready(
     tweaks_min_dust: u64,
     electrum_max_subs: usize,
     electrum_max_sp_subs: usize,
+    electrum_idle_timeout: Duration,
     shutdown: &Shutdown,
     hub: &ChainHub,
     params: &rbitcoin_consensus::ChainParams,
@@ -3000,6 +3172,7 @@ pub async fn start_electrum_if_ready(
     let mut ecfg = ElectrumConfig::for_params(addr, params);
     ecfg.max_scripthash_subs = electrum_max_subs;
     ecfg.max_sp_subs = electrum_max_sp_subs;
+    ecfg.limits.idle_timeout = electrum_idle_timeout;
     ecfg.tweaks_min_dust = tweaks_min_dust;
     ecfg.onion_tcp = Arc::clone(&onion_tcp);
     ecfg.listen_state = Some(Arc::clone(electrum_listen));
@@ -3039,6 +3212,8 @@ pub async fn start_esplora_if_ready(
     block_template: Option<bool>,
     // Requests in flight across the listener (`--esplora-max-inflight`).
     max_inflight: usize,
+    // Response write floor (`--esplora-min-drain-rate`).
+    min_drain_rate: u64,
     shutdown: &Shutdown,
     hub: Arc<ChainHub>,
     mempool: &std::sync::Arc<MempoolHub>,
@@ -3053,6 +3228,7 @@ pub async fn start_esplora_if_ready(
     let btc_net = rbitcoin_rpc::methods::mine::rpc_btc_network(network);
     let mut ecfg = EsploraConfig::with_listen(listen, btc_net);
     ecfg.limits.max_connections = max_inflight;
+    ecfg.min_drain_rate = min_drain_rate;
     if let Some(blocksonly) = block_template {
         let q = Arc::clone(&hub.query);
         let mp = Arc::clone(mempool);
@@ -3128,6 +3304,7 @@ pub async fn start_sv2_tp(
         fee_delta: config.sv2_tp_fee_delta,
         template_interval: config.sv2_tp_template_interval,
         constraints_cooldown: config.sv2_tp_constraints_cooldown,
+        netgroup_sessions: config.sv2_tp_netgroup_sessions,
     };
     let h = run_sv2_tp(cfg)
         .await
@@ -3141,7 +3318,7 @@ pub async fn start_sv2_tp(
 }
 
 /// Result of post-IBD tip entry: follow/mempool gates vs Electrum SH gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TipModeGates {
     /// Class A + spends ready: follow peers, tip loop, mempool tip-relay.
     pub tip_follow_ready: bool,

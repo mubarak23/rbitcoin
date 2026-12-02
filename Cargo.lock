@@ -8,7 +8,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
 dependencies = [
- "crypto-common 0.1.7",
+ "crypto-common",
  "generic-array",
 ]
 
@@ -297,7 +297,7 @@ checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures 0.2.17",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -325,9 +325,18 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
- "crypto-common 0.1.7",
+ "crypto-common",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -351,12 +360,6 @@ checksum = "05e2f4a94a3a7708873b266f409575df8eb5f71196aa59598040a0c4ac2b5588"
 dependencies = [
  "binary_sv2",
 ]
-
-[[package]]
-name = "const-oid"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "const-siphasher"
@@ -387,15 +390,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cpufeatures"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -406,29 +400,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "crypto-common"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "derive_codec_sv2"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05768350591ccb368bd0ec96dc9ca27ca6a04a4cc298718f139e323c27a89835"
-
-[[package]]
-name = "digest"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
-dependencies = [
- "const-oid",
- "crypto-common 0.2.2",
-]
 
 [[package]]
 name = "errno"
@@ -638,19 +613,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
-name = "hybrid-array"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
-dependencies = [
- "typenum",
-]
-
-[[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -707,16 +673,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "keccak"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,12 +685,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
+name = "libmimalloc-sys2"
+version = "0.1.67"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+checksum = "a5f8772c54b32a4cdea52a5a1ceb389452909a2f8b3fc25a9639dc111a5f8750"
 dependencies = [
  "cc",
+ "cmake",
+ "libc",
 ]
 
 [[package]]
@@ -778,12 +736,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mimalloc"
-version = "0.1.52"
+name = "mimalloc-safe"
+version = "0.1.71"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+checksum = "915a7731eae8d29959b7e97d15a430e556339966d5430b586bddfced749e4a23"
 dependencies = [
- "libmimalloc-sys",
+ "libmimalloc-sys2",
 ]
 
 [[package]]
@@ -866,7 +824,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
 dependencies = [
- "cpufeatures 0.2.17",
+ "cpufeatures",
  "opaque-debug",
  "universal-hash",
 ]
@@ -951,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-bench"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin",
  "rbitcoin-primitives",
@@ -961,9 +919,9 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-cli"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
- "mimalloc",
+ "mimalloc-safe",
  "rbitcoin-primitives",
  "serde_json",
  "socket2",
@@ -971,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-consensus"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "arc-swap",
  "bitcoin",
@@ -986,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-electrum"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin",
  "libc",
@@ -1004,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-esplora"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "axum",
  "bitcoin",
@@ -1028,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-ibd"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin",
  "libc",
@@ -1046,11 +1004,11 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-log"
-version = "0.9.99"
+version = "0.10.99"
 
 [[package]]
 name = "rbitcoin-mempool"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin",
  "rbitcoin-consensus",
@@ -1061,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-net"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "arc-swap",
  "bip324",
@@ -1069,21 +1027,20 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "rbitcoin-consensus",
- "rbitcoin-ibd",
  "rbitcoin-log",
  "rbitcoin-mempool",
  "rbitcoin-primitives",
  "rbitcoin-query",
  "rbitcoin-store",
  "serde_json",
- "sha3",
+ "socket2",
  "tokio",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rbitcoin-node"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "axum",
  "base64",
@@ -1093,7 +1050,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "mimalloc",
+ "mimalloc-safe",
  "rbitcoin-consensus",
  "rbitcoin-electrum",
  "rbitcoin-esplora",
@@ -1113,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-primitives"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin_hashes 0.14.101",
  "hex-conservative 0.2.3",
@@ -1121,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-query"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "arc-swap",
  "bitcoin",
@@ -1135,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-rpc"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "axum",
  "base64",
@@ -1156,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-store"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "bitcoin_hashes 0.14.101",
  "getrandom 0.4.3",
@@ -1169,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "rbitcoin-sv2"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "binary_sv2",
  "bitcoin",
@@ -1182,13 +1139,14 @@ dependencies = [
  "rbitcoin-primitives",
  "rbitcoin-query",
  "rbitcoin-store",
+ "socket2",
  "template_distribution_sv2",
  "tokio",
 ]
 
 [[package]]
 name = "rbitcoin-test"
-version = "0.9.99"
+version = "0.10.99"
 dependencies = [
  "base64",
  "binary_sv2",
@@ -1368,17 +1326,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha3"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
-dependencies = [
- "digest",
- "keccak",
- "sponge-cursor",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1493,12 +1440,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "sponge-cursor"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "subtle"
@@ -1719,7 +1660,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
- "crypto-common 0.1.7",
+ "crypto-common",
  "subtle",
 ]
 

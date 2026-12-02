@@ -51,7 +51,7 @@ depend on the builder’s checkout path or username.
 ### Heap allocator
 
 Product binaries (`rbitcoin-node`, `rbitcoin-cli`) use
-**mimalloc** as the process-wide `#[global_allocator]` on both targets:
+**mimalloc** (`mimalloc-safe`, v3, secure mode off) as the process-wide `#[global_allocator]` on both targets:
 
 | Package | Link | Allocator |
 |---------|------|-----------|

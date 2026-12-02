@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Contract: LCOV gate ignores test files (not substring "test"), runs default
-# workspace tests (Tier A IBD included), 91% floor (no never-falls ratchet),
+# workspace tests (Tier A IBD included), 92% floor (no never-falls ratchet),
 # writes Shields JSON. Does not run llvm-cov.
 set -euo pipefail
 
@@ -32,6 +32,7 @@ excluded = [
     "/repo/crates/rbitcoin-test/tests/integration_multinode.rs",
     "/repo/crates/rbitcoin-bench/src/suite.rs",
     "/repo/crates/rbitcoin-store/src/testutil.rs",
+    "/repo/crates/rbitcoin-store/src/write_probe.rs",
     "/repo/crates/rbitcoin-query/src/testutil.rs",
     "/repo/crates/rbitcoin-consensus/tests/script/tests_verify.rs",
     "/repo/crates/rbitcoin-node/src/main.rs",
@@ -77,14 +78,35 @@ assert_ok "llvm-cov test is GNU-timeout wrapped" \
   grep -q 'timeout --kill-after=30s' "$COV"
 assert_ok "llvm-cov test does not pass --report-time (stable rustc)" \
   bash -c '! grep -E "report-time" "$1"' _ "$COV"
+# CI uploads badge.json and crap.json, never the HTML tree.
+assert_ok "COVERAGE_HTML=0 runs llvm-cov test with --no-report" \
+  bash -c 'grep -q "COVERAGE_HTML:-1" "$1" && grep -q -- "--no-report" "$1"' _ "$COV"
+assert_ok "ci coverage step skips the HTML report" \
+  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq "COVERAGE_HTML: \"0\""' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "ci coverage job has a wall timeout" \
   bash -c 'awk "/^  coverage:/{p=1} p&&/timeout-minutes:/{print; exit}" "$1" | grep -q timeout-minutes' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job excludes rbitcoin-bench" \
-  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench$"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job still pins the bench scripthash" \
+assert_ok "required test job runs the suite once" \
+  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: \\./scripts/coverage.sh$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "required test job enables the write probe on that run" \
+  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "required test job does not run a second plain workspace suite" \
+  bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "cargo test --workspace"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "coverage job checks the lcov and does not re-run the suite" \
+  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_TESTS: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "coverage job still waits for the suite lcov" \
+  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc, test\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "pread-release waits for qc only" \
+  bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "toolchains waits for qc only" \
+  bash -c 'awk "/^  toolchains:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "nixos-module-eval waits for qc only" \
+  bash -c 'awk "/^  nixos-module-eval:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "required test job classifies the write probe" \
+  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "scripts/write-probe-classify.py"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "ci still pins the bench scripthash" \
   grep -q 'cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a' "$ROOT/.github/workflows/ci.yml"
-assert_ok "pread job runs the skip-flushes switch test" \
-  bash -c 'awk "/^  pread:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "--features skip-flushes --test suite"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "pread-release job runs the skip-flushes switch test" \
+  bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "--features skip-flushes --test suite"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "macos-test job runs the workspace suite with skip-flushes" \
   bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes$"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "macos-test job starts with the other jobs (no needs)" \
@@ -96,11 +118,11 @@ assert_ok "coverage.sh reads the badge gate from gate.json, not a literal" \
 assert_ok "coverage-badge.py has no default gate" \
   bash -c 'grep -q "\"--gate\", type=int, required=True" "$1" && ! grep -qE "default=[0-9]{2}" "$1"' _ "$ROOT/scripts/coverage-badge.py"
 # TESTING.md (Coverage): release is check-only, in both shapes CI names.
-assert_ok "qc checks the release profile compiles (workspace shape)" \
+assert_ok "pread-release checks the release profile compiles (workspace shape)" \
   grep -q 'cargo check --release --workspace$' "$ROOT/.github/workflows/ci.yml"
-assert_ok "qc checks the release profile compiles (product shape)" \
+assert_ok "pread-release checks the release profile compiles (product shape)" \
   grep -q 'cargo check --release -p rbitcoin-node -p rbitcoin-cli -p rbitcoin-store$' "$ROOT/.github/workflows/ci.yml"
-assert_ok "qc builds rustdoc for the workspace" \
+assert_ok "pread-release builds rustdoc for the workspace" \
   grep -q 'cargo doc --workspace --no-deps$' "$ROOT/.github/workflows/ci.yml"
 assert_ok "gitignore ignores apilog jsonl" \
   bash -c 'grep -q "apilog\\*\\.jsonl" "$1/.gitignore" && git -C "$1" check-ignore -q -- apilog.jsonl && git -C "$1" check-ignore -q -- apilog-old.jsonl' _ "$ROOT"
@@ -237,24 +259,24 @@ assert_gate_fail() {
   fi
 }
 
-assert_gate_pass "91.00% floor passes" --lh 91 --lf 100
-assert_gate_fail "90.99% floor fails" --lh 9099 --lf 10000
-assert_gate_pass "suite-rlib 91.26% passes the 91% floor" \
+assert_gate_pass "92.00% floor passes" --lh 92 --lf 100
+assert_gate_fail "91.99% floor fails" --lh 9199 --lf 10000
+assert_gate_fail "suite-rlib 91.26% fails the 92% floor" \
   --lh 93410 --lf 102361
-assert_gate_fail "89.71% fails the 91% floor" \
-  --lh 91583 --lf 102091
+assert_gate_pass "92.40% passes the 92% floor" \
+  --lh 94582 --lf 102361
 
 st="$(mktemp)"
-python3 "$GATE" --lh 93410 --lf 102361 --status-out "$st" >/dev/null
+python3 "$GATE" --lh 94582 --lf 102361 --status-out "$st" >/dev/null
 python3 - "$st" <<'PY'
 import json, sys
 from pathlib import Path
 d = json.loads(Path(sys.argv[1]).read_text())
 assert d["ok"] is True, d
 assert d["mode"] == "floor", d
-assert d["floor"] == 91, d
+assert d["floor"] == 92, d
 PY
-assert_ok "status-out JSON names 91% floor" true
+assert_ok "status-out JSON names 92% floor" true
 rm -f "$st"
 
 assert_ok "coverage.sh calls coverage-gate.py" \

@@ -19,39 +19,65 @@ fn temp_tx() -> (std::path::PathBuf, TxTable) {
 #[test]
 fn group_body_peeks_merges_a_small_hole_inside_the_span_cap() {
     let page = BODY_OS_PAGE;
-    let hole = 8 * 1024;
     let a = (page, 32u64);
-    let b_off = a.0 + a.1 + hole;
-    let grouped = group_body_peeks(&[a, (b_off, 32)]);
-    assert_eq!(grouped.len(), 1, "8 KiB hole");
-    assert_eq!(grouped[0].2, vec![0, 1]);
+    let over_ssd = 4 * 1024 + 1;
+    let under_ssd = 4 * 1024;
+    let over_hdd = 64 * 1024 + 1;
 
-    let over = 64 * 1024 + 1;
-    let split = group_body_peeks(&[a, (a.0 + a.1 + over, 32)]);
-    assert_eq!(split.len(), 2, "hole just over 64 KiB");
+    let ssd_over = group_body_peeks(&[a, (a.0 + a.1 + over_ssd, 32)], false);
+    assert_eq!(ssd_over.len(), 2, "hole just over 4 KiB stays split on SSD");
+    let hdd_over = group_body_peeks(&[a, (a.0 + a.1 + over_ssd, 32)], true);
+    assert_eq!(hdd_over.len(), 1, "hole just over 4 KiB merges on HDD");
+    assert_eq!(hdd_over[0].2, vec![0, 1]);
+
+    let ssd_under = group_body_peeks(&[a, (a.0 + a.1 + under_ssd, 32)], false);
+    assert_eq!(ssd_under.len(), 1, "4 KiB hole merges on SSD");
+    assert_eq!(ssd_under[0].2, vec![0, 1]);
+
+    let eight = 8 * 1024;
+    assert_eq!(
+        group_body_peeks(&[a, (a.0 + a.1 + eight, 32)], false).len(),
+        2,
+        "8 KiB hole stays split on SSD"
+    );
+    assert_eq!(
+        group_body_peeks(&[a, (a.0 + a.1 + eight, 32)], true).len(),
+        1,
+        "8 KiB hole merges on HDD"
+    );
+
+    assert_eq!(
+        group_body_peeks(&[a, (a.0 + a.1 + over_hdd, 32)], false).len(),
+        2,
+        "hole just over 64 KiB splits on SSD"
+    );
+    assert_eq!(
+        group_body_peeks(&[a, (a.0 + a.1 + over_hdd, 32)], true).len(),
+        2,
+        "hole just over 64 KiB splits on HDD"
+    );
 
     let big = 200 * 1024;
-    let wide = group_body_peeks(&[(0, big), (big + hole, 80 * 1024)]);
-    assert!(big + hole + 80 * 1024 > 256 * 1024);
+    let wide = group_body_peeks(&[(0, big), (big + under_ssd, 80 * 1024)], true);
+    assert!(big + under_ssd + 80 * 1024 > 256 * 1024);
     assert_eq!(wide.len(), 2, "span past 256 KiB");
 
-    let straddle = group_body_peeks(&[(page - 8, 16), (page + 100, 16)]);
+    let straddle = group_body_peeks(&[(page - 8, 16), (page + 100, 16)], false);
     assert_eq!(straddle.len(), 1, "two-page straddle");
     assert_eq!(straddle[0].2, vec![0, 1]);
 }
 
 #[test]
-fn plan_spend_slot_peeks_merges_like_pin_reads() {
+fn plan_spend_slot_peeks_merges_on_a_shared_page() {
     let page = BODY_OS_PAGE;
     let slot = rbitcoin_store::tx_table::OutputRecord::SPENT_SLOT_LEN as u64;
-    let near = plan_spend_slot_peeks(&[page, page + slot + 8 * 1024]);
-    assert_eq!(near.len(), 1, "8 KiB hole");
-    assert_eq!(near[0].members, vec![0, 1]);
-    assert_eq!(near[0].off, page);
-    assert!(near[0].len >= slot + 8 * 1024);
+    let apart = plan_spend_slot_peeks(&[page, page + slot + 8 * 1024]);
+    assert_eq!(apart.len(), 2, "8 KiB hole");
+    assert!(apart.iter().all(|g| g.len == slot));
 
     let over = plan_spend_slot_peeks(&[page, page + slot + 64 * 1024 + 1]);
     assert_eq!(over.len(), 2, "hole just over 64 KiB");
+    assert!(over.iter().all(|g| g.len == slot));
 
     let mut wide = Vec::new();
     let mut at = 0u64;
@@ -59,30 +85,41 @@ fn plan_spend_slot_peeks_merges_like_pin_reads() {
         wide.push(at);
         at += 32 * 1024;
     }
-    wide.push(at);
     let split = plan_spend_slot_peeks(&wide);
-    assert_eq!(split.len(), 2, "a run past 256 KiB splits");
-    assert!(split.iter().all(|g| g.len <= 256 * 1024));
+    assert!(split.len() > 2, "slots a page apart stay separate reads");
+    assert!(split.iter().all(|g| g.len == slot));
 
     let same = plan_spend_slot_peeks(&[page + 100, page + 10]);
     assert_eq!(same.len(), 1, "same page, caller order is not file order");
     assert_eq!(same[0].members, vec![1, 0]);
+
+    let straddle = plan_spend_slot_peeks(&[page - 4, page + 100]);
+    assert_eq!(straddle.len(), 1, "two-page straddle");
+    assert_eq!(straddle[0].members, vec![0, 1]);
 }
 
 #[test]
 fn spend_slot_run_closes_when_the_grouper_splits() {
     let page = BODY_OS_PAGE;
     let slot = rbitcoin_store::tx_table::OutputRecord::SPENT_SLOT_LEN as u64;
-    let near = [page, page + slot + 8 * 1024];
+    let apart = [page, page + slot + 8 * 1024];
     let mut run = SpendSlotRun::new();
-    assert!(run.accepts_all(&near), "8 KiB hole");
-    run.push_all(&near);
-    let far = near[1] + slot + 64 * 1024 + 1;
-    assert!(!run.accepts_all(&[far]), "hole just over 64 KiB");
-    let mut wide = Vec::new();
-    wide.extend_from_slice(&near);
-    wide.push(far);
-    assert_eq!(plan_spend_slot_peeks(&wide).len(), 2);
+    assert!(!run.accepts_all(&apart), "8 KiB hole");
+    assert_eq!(plan_spend_slot_peeks(&apart).len(), 2);
+
+    let same = [page + 10, page + 100];
+    assert!(run.accepts_all(&same), "same page");
+    run.push_all(&same);
+    assert!(
+        !run.accepts_all(&[page + 8 * 1024]),
+        "a slot on a later page closes the run"
+    );
+
+    let straddle = SpendSlotRun::new();
+    assert!(
+        straddle.accepts_all(&[page - 4, page + 100]),
+        "two-page straddle"
+    );
 
     let mut stepped = Vec::new();
     let mut at = 0u64;
@@ -90,12 +127,9 @@ fn spend_slot_run_closes_when_the_grouper_splits() {
         stepped.push(at);
         at += 32 * 1024;
     }
-    let mut run = SpendSlotRun::new();
-    assert!(run.accepts_all(&stepped), "steps inside the span cap");
-    run.push_all(&stepped);
     assert!(
-        !run.accepts_all(&[at]),
-        "the next step past 256 KiB closes the run"
+        !SpendSlotRun::new().accepts_all(&stepped),
+        "slots a page apart are not one run"
     );
 
     let reversed = SpendSlotRun::new();
@@ -157,7 +191,7 @@ fn from_fk_and_empty_pipeline() {
     assert_eq!(j.id, 7);
     assert_eq!(j.range, Some((16, 8)));
     let (dir, t) = temp_tx();
-    run_idx_body_pipeline(&t.body, &mut [], BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut [], BodyMode::Full, false).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -167,7 +201,7 @@ fn pipeline_outs_coalesces_same_page_peeks() {
     let fks = put_n(&t, 8);
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(stats.body_sqe_n >= 1);
     assert!(
         stats.body_sqe_n < jobs.len() as u64,
@@ -200,7 +234,7 @@ fn pipeline_outs_extends_past_first_page() {
     assert!(full_len > 4096, "fixture must exceed first-page cap");
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(jobs[0].body.len() as u64, full_len);
     assert_eq!(stats.extend_n, 0);
@@ -288,7 +322,7 @@ fn pipeline_outs_guess_full_when_late_vout_likely_spills() {
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     jobs[0].need_vouts = vec![119];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(jobs[0].body.len() as u64, full_len);
     assert_eq!(stats.extend_n, 0);
@@ -322,7 +356,7 @@ fn pipeline_outs_guess_full_when_body_starts_near_page_end() {
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     jobs[0].need_vouts = vec![0];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(jobs[0].body.len() as u64, full_len);
     assert_eq!(stats.extend_n, 0);
@@ -357,7 +391,7 @@ fn pipeline_outs_peeks_page_remainder_when_k0_fits() {
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     jobs[0].need_vouts = vec![0];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(jobs[0].body.len() as u64, want);
     assert_eq!(stats.extend_n, 0);
@@ -386,7 +420,7 @@ fn pipeline_outs_skips_extend_when_need_fits_first_page() {
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     jobs[0].need_vouts = vec![0];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(
         jobs[0].body.len() as u64,
@@ -420,7 +454,7 @@ fn pipeline_outs_extends_when_need_past_first_page() {
     let mut jobs = vec![IdxBodyJob::new(fk.0, None)];
     jobs[0].need_vouts = vec![79];
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     assert!(jobs[0].ok);
     assert_eq!(jobs[0].body.len() as u64, full_len);
     assert_eq!(stats.extend_n, 1);
@@ -448,7 +482,7 @@ fn pipeline_body_backends_agree() {
     for backend in [ReadIoBackend::Uring, ReadIoBackend::Pread] {
         let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
         stamp_txout(&t, &mut jobs);
-        run_idx_body_pipeline_backend(&t.body, &mut jobs, BodyMode::Full, backend).unwrap();
+        run_idx_body_pipeline_backend(&t.body, &mut jobs, BodyMode::Full, backend, false).unwrap();
         let mut batch = Vec::new();
         for j in &jobs {
             assert!(j.ok, "backend={backend:?} id={}", j.id);
@@ -461,7 +495,7 @@ fn pipeline_body_backends_agree() {
 }
 
 const PEEK_LEN: usize = 64;
-/// Hole between merged groups: over [`BODY_GROUP_MAX_HOLE`], so they stay apart.
+/// Far enough apart that neither hole cap joins the groups.
 const PEEK_GROUP_STRIDE: u64 = 300 * 1024;
 
 /// A body file holding one 3 MiB patterned script, and the offset where the
@@ -490,14 +524,15 @@ fn small_group(at: u64) -> [u64; 2] {
     [at, at + 4096]
 }
 
-/// Four windows 60 KiB apart: one merged group of about 180 KiB.
-fn large_group(at: u64) -> [u64; 4] {
-    [at, at + 60 * 1024, at + 120 * 1024, at + 180 * 1024]
+/// Windows a page apart: one merged group of about 180 KiB under the 4 KiB hole cap.
+fn large_group(at: u64) -> Vec<u64> {
+    let step = 4 * 1024;
+    (0..46).map(|i| at + i * step).collect()
 }
 
-fn merged_bytes(offs: &[u64]) -> u64 {
+fn merged_bytes(offs: &[u64], datadir_hdd: bool) -> u64 {
     let windows: Vec<(u64, u64)> = offs.iter().map(|o| (*o, PEEK_LEN as u64)).collect();
-    group_body_peeks(&windows)
+    group_body_peeks(&windows, datadir_hdd)
         .iter()
         .filter(|(_, _, members)| members.len() > 1)
         .map(|(_, span, _)| *span)
@@ -511,7 +546,7 @@ struct PeekWave {
 }
 
 /// One job per window, read with the shipped pread grouper.
-fn peek_wave(t: &TxTable, offs: &[u64]) -> PeekWave {
+fn peek_wave(t: &TxTable, offs: &[u64], datadir_hdd: bool) -> PeekWave {
     let mut jobs: Vec<IdxBodyJob> = (0..offs.len())
         .map(|i| IdxBodyJob {
             id: i as u64 + 1,
@@ -535,7 +570,7 @@ fn peek_wave(t: &TxTable, offs: &[u64]) -> PeekWave {
     let fd = t.body.body_read_fd();
     let path = t.body.body_file_path();
     let backend = rbitcoin_store::io_backend::ReadIoBackend::Pread;
-    let io = pread_grouped_peeks(&mut jobs, &dests, fd, path, backend, true).unwrap();
+    let io = pread_grouped_peeks(&mut jobs, &dests, fd, path, backend, true, datadir_hdd).unwrap();
     PeekWave {
         jobs,
         groups: io.sqe_n,
@@ -558,12 +593,15 @@ fn assert_peeked(t: &TxTable, offs: &[u64], wave: &PeekWave) {
 fn grouped_peeks_count_bytes_read_and_kept() {
     let (dir, t, base) = peek_body_file();
     let offs = large_group(base);
-    let wave = peek_wave(&t, &offs);
+    let wave = peek_wave(&t, &offs, false);
     assert_peeked(&t, &offs, &wave);
     assert_eq!(wave.io.sqe_n, 1);
-    assert_eq!(wave.io.read_bytes, merged_bytes(&offs));
+    assert_eq!(wave.io.read_bytes, merged_bytes(&offs, false));
     assert_eq!(wave.io.kept_bytes, (offs.len() * PEEK_LEN) as u64);
-    let lone = peek_wave(&t, &[base]);
+    let apart = [base, base + 8 * 1024];
+    assert_eq!(peek_wave(&t, &apart, false).groups, 2, "8 KiB hole on SSD");
+    assert_eq!(peek_wave(&t, &apart, true).groups, 1, "8 KiB hole on HDD");
+    let lone = peek_wave(&t, &[base], false);
     assert_eq!(
         (lone.io.read_bytes, lone.io.kept_bytes),
         (PEEK_LEN as u64, PEEK_LEN as u64)
@@ -574,7 +612,7 @@ fn grouped_peeks_count_bytes_read_and_kept() {
     let fks = put_n(&t, 8);
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
-    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    let stats = run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     let kept: u64 = jobs.iter().map(|j| j.body.len() as u64).sum();
     assert_eq!(stats.kept_bytes, kept);
     assert!(
@@ -593,11 +631,11 @@ fn a_large_span_after_many_small_groups_reads_every_window() {
         .collect();
     let large = large_group(base + 9 * PEEK_GROUP_STRIDE + 8192);
 
-    assert_eq!(peek_wave(&t, &small).groups, 17);
-    let first = peek_wave(&t, &large);
+    assert_eq!(peek_wave(&t, &small, false).groups, 17);
+    let first = peek_wave(&t, &large, false);
     assert_eq!(first.groups, 1);
     assert_peeked(&t, &large, &first);
-    let again = peek_wave(&t, &large);
+    let again = peek_wave(&t, &large, false);
     assert_peeked(&t, &large, &again);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -609,15 +647,15 @@ fn waves_over_the_bounce_keep_cap_read_every_window() {
     let many: Vec<u64> = (1..=7)
         .flat_map(|k| large_group(base + k * PEEK_GROUP_STRIDE))
         .collect();
-    let many_bytes = merged_bytes(&many);
+    let many_bytes = merged_bytes(&many, false);
     assert!(many_bytes > 1024 * 1024, "{many_bytes}");
 
-    peek_wave(&t, &one);
-    peek_wave(&t, &many);
-    let many_again = peek_wave(&t, &many);
+    peek_wave(&t, &one, false);
+    peek_wave(&t, &many, false);
+    let many_again = peek_wave(&t, &many, false);
     assert_eq!(many_again.groups, 7);
     assert_peeked(&t, &many, &many_again);
-    let one_again = peek_wave(&t, &one);
+    let one_again = peek_wave(&t, &one, false);
     assert_peeked(&t, &one, &one_again);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -631,11 +669,14 @@ fn a_wave_past_the_kept_bounce_reads_every_window() {
             .collect()
     };
     let (three, five) = (wave(3), wave(5));
-    let need = merged_bytes(&five);
-    assert!(need > merged_bytes(&three) && need <= 1024 * 1024, "{need}");
+    let need = merged_bytes(&five, false);
+    assert!(
+        need > merged_bytes(&three, false) && need <= 1024 * 1024,
+        "{need}"
+    );
 
-    peek_wave(&t, &three);
-    let grown = peek_wave(&t, &five);
+    peek_wave(&t, &three, false);
+    let grown = peek_wave(&t, &five, false);
     assert_peeked(&t, &five, &grown);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -644,11 +685,11 @@ fn a_wave_past_the_kept_bounce_reads_every_window() {
 fn a_reused_bounce_never_fills_a_window_past_a_short_read() {
     let (dir, t, base) = peek_body_file();
     let large = large_group(base);
-    peek_wave(&t, &large);
+    peek_wave(&t, &large, false);
 
     let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
     let tail = [file_len - 200, file_len - 32];
-    let wave = peek_wave(&t, &tail);
+    let wave = peek_wave(&t, &tail, false);
     assert_eq!(wave.groups, 1);
     assert_peeked(&t, &tail[..1], &wave);
     assert!(!wave.jobs[1].ok, "a window past EOF read as ok");
@@ -680,7 +721,7 @@ fn pipeline_full_matches_record_range_and_decode() {
     jobs.swap(0, 7);
     jobs.swap(2, 10);
     stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     for j in &jobs {
         assert!(j.ok, "id={}", j.id);
         let seq = t.body_range(Fk(j.id)).unwrap();
@@ -698,7 +739,7 @@ fn pipeline_outs_decodes_denserels() {
     let fks = put_n(&t, 5);
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
     for j in &jobs {
         assert!(j.ok);
         let (_tx, outs, rels) =
@@ -728,7 +769,7 @@ fn pipeline_preknown_range_skips_idx_identity() {
         })
         .collect();
     stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     for j in &jobs {
         assert!(j.ok, "id={}", j.id);
         let seq = t.body_range(Fk(j.id)).unwrap();
@@ -740,7 +781,7 @@ fn pipeline_preknown_range_skips_idx_identity() {
     // Second wave reuses bulk_io TL ring; results stable.
     let mut jobs2: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs2);
-    run_idx_body_pipeline(&t.body, &mut jobs2, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs2, BodyMode::Full, false).unwrap();
     for (a, b) in jobs.iter().zip(jobs2.iter()) {
         assert_eq!(a.range, b.range);
         assert_eq!(a.body, b.body);
@@ -759,7 +800,7 @@ fn pre_stamped_range_fills_n_out_from_loc() {
     t.fill_txout_job_ranges(&mut jobs).unwrap();
     assert_eq!(jobs[0].n_out, pair.n_out);
     assert!(jobs[0].n_out >= 1);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     let (tx, outs, _) =
         decode_packed_tx_outs_with_spender_rels(&jobs[0].body, jobs[0].n_out).unwrap();
     assert_eq!(tx.output_count as usize, outs.len());
@@ -776,7 +817,7 @@ fn oob_and_null_ids_not_ok() {
         IdxBodyJob::new(99_999, None),
     ];
     stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     assert!(!jobs[0].ok);
     assert!(jobs[1].ok);
     assert!(!jobs[2].ok);
@@ -793,7 +834,7 @@ fn synthetic_cold_batch_timed_identity() {
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     let t0 = Instant::now();
     stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     let cold_us = t0.elapsed().as_micros();
     assert_eq!(jobs.iter().filter(|j| j.ok).count(), fks.len());
     let bodies: Vec<Vec<u8>> = jobs.iter().map(|j| j.body.clone()).collect();
@@ -807,7 +848,7 @@ fn synthetic_cold_batch_timed_identity() {
         .collect();
     let t1 = Instant::now();
     stamp_txout(&t, &mut jobs2);
-    run_idx_body_pipeline(&t.body, &mut jobs2, BodyMode::Full).unwrap();
+    run_idx_body_pipeline(&t.body, &mut jobs2, BodyMode::Full, false).unwrap();
     let warm_us = t1.elapsed().as_micros();
     for (i, j) in jobs2.iter().enumerate() {
         assert!(j.ok, "i={i}");

@@ -15,9 +15,11 @@
 //! a hop is not one pread per open-address step.
 
 use crate::error::StoreError;
-use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::file::{self, TableFile, FILE_HEADER_LEN};
+use crate::page_guard::{self, PAGE};
 use rbitcoin_primitives::{bytes, le_u64, Fk, TableKind};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -191,6 +193,8 @@ pub fn sh_main_shard_count(scale: HeadScale) -> usize {
 pub struct MultiList {
     pub file: TableFile,
     pub count: Mutex<u64>,
+    /// Records `append` assigned that `SlotPageCache::flush` has not written.
+    pending: Mutex<Vec<(u64, [u8; MULTI_REC_LEN])>>,
 }
 
 impl MultiList {
@@ -210,6 +214,7 @@ impl MultiList {
         Ok(Self {
             file,
             count: Mutex::new(0),
+            pending: Mutex::new(Vec::new()),
         })
     }
 
@@ -227,6 +232,7 @@ impl MultiList {
         Ok(Self {
             file,
             count: Mutex::new(body / MULTI_REC_LEN as u64),
+            pending: Mutex::new(Vec::new()),
         })
     }
 
@@ -238,11 +244,12 @@ impl MultiList {
     #[doc(hidden)]
     pub fn append(&self, create_fk: Fk, next: Fk) -> Result<Fk, StoreError> {
         let mut count = self.count.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
         let id = *count + 1;
         let mut buf = [0u8; MULTI_REC_LEN];
         buf[0..8].copy_from_slice(&create_fk.0.to_le_bytes());
         buf[8..16].copy_from_slice(&next.0.to_le_bytes());
-        self.file.write_at(Self::offset(id), &buf)?;
+        pending.push((id, buf));
         *count = id;
         Ok(Fk(id))
     }
@@ -253,6 +260,12 @@ impl MultiList {
         let count = *self.count.lock().unwrap();
         if id == 0 || id > count {
             return Err(StoreError::NotFound);
+        }
+        {
+            let pending = self.pending.lock().unwrap();
+            if let Some((_, buf)) = pending.iter().rev().find(|(have, _)| *have == id) {
+                return Ok((Fk(le_u64!(buf, 0)), Fk(le_u64!(buf, 8))));
+            }
         }
         let mut buf = [0u8; MULTI_REC_LEN];
         self.file.read_at(Self::offset(id), &mut buf)?;
@@ -279,6 +292,34 @@ impl MultiList {
     #[doc(hidden)]
     pub fn contains(&self, head: Fk, target: Fk) -> Result<bool, StoreError> {
         Ok(self.collect(head)?.contains(&target))
+    }
+
+    /// Append the pending rows past the published end, then publish the length.
+    ///
+    /// Rows take consecutive ids, so they are one run. `commit_appends` makes
+    /// them durable before the length that names them, with no mark, so the
+    /// head mark armed after this never images `.mlt`. A failed commit
+    /// poisons `.mlt`: later inserts are refused until reopen.
+    fn commit_pending(&self) -> Result<(), StoreError> {
+        let mut pending = self.pending.lock().unwrap();
+        let Some((first, _)) = pending.first() else {
+            return Ok(());
+        };
+        let at = Self::offset(*first);
+        let bytes: Vec<u8> = pending
+            .iter()
+            .flat_map(|(_, buf)| buf.iter().copied())
+            .collect();
+        page_guard::commit_appends(&[page_guard::Append {
+            file: &self.file,
+            at,
+            bytes: &bytes,
+            new_logical: at + bytes.len() as u64,
+            length_wave: 0,
+            length_order: 0,
+        }])?;
+        pending.clear();
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -335,6 +376,72 @@ pub fn install_grown_oa(from: &Path, to: &Path) -> Result<(), StoreError> {
     }
 }
 
+#[cfg(debug_assertions)]
+static FAIL_AHEAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+#[cfg(debug_assertions)]
+static FAIL_SECOND_WRITE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Leave the next group mark for `path` behind and fail before the pwrite.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_hash_head_flush_after_ahead(path: &Path) {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+/// Fail after the second dirty-chunk pwrite of the next flush of `path`.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_hash_head_flush_on_second_write(path: &Path) {
+    FAIL_SECOND_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_ahead(path: &Path) -> bool {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_second_write(path: &Path) -> bool {
+    FAIL_SECOND_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+fn read_page(path: &Path, file: &TableFile, block: u64) -> Result<[u8; PAGE as usize], StoreError> {
+    let mut image = [0u8; PAGE as usize];
+    let len = std::fs::metadata(path)
+        .map_err(|e| StoreError::io(path, e))?
+        .len();
+    if block < len {
+        let n = ((len - block) as usize).min(PAGE as usize);
+        file.pread_all(block, &mut image[..n])?;
+    }
+    Ok(image)
+}
+
+fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[u8]) {
+    let end = off.saturating_add(bytes.len() as u64);
+    let lo = off.max(page);
+    let hi = end.min(page + PAGE);
+    if lo >= hi {
+        return;
+    }
+    let src = (lo - off) as usize;
+    let dst = (lo - page) as usize;
+    let n = (hi - lo) as usize;
+    image[dst..dst + n].copy_from_slice(&bytes[src..src + n]);
+}
+
 impl HashHead {
     /// Create with an explicit power-of-two slot count (sparse-allocated).
     pub fn create_with_slots(
@@ -350,6 +457,16 @@ impl HashHead {
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
         file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
+        // Each header is two pwrites, unordered without a sync. The first
+        // insert keeps the length, so its mark need not image page 0, and
+        // `.mlt` gets no sync until a row lands. Sync both, then their names,
+        // before any mark (`header.head` or the first `header.body` append)
+        // can arm over them: a restore recreates a lost name with only the
+        // imaged pages.
+        file.sync_data_only()?;
+        multi.file.sync_data_only()?;
+        let dir = head_dir(&path)?;
+        file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
         if slots > DEFAULT_SLOTS {
             rbitcoin_log::trace!(
                 Store,
@@ -368,6 +485,7 @@ impl HashHead {
 
     pub fn open(path: impl Into<std::path::PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
+        page_guard::restore_store_group(head_dir(&path)?, page_guard::HEADER_HEAD_MARK)?;
         let file = TableFile::open(&path, TableKind::HashHead)?;
         let multi = MultiList::open(&path)?;
         let body = file.logical_len().saturating_sub(FILE_HEADER_LEN as u64);
@@ -633,9 +751,62 @@ impl HashHead {
             }
         }
 
-        self.file.write_at(FILE_HEADER_LEN as u64, &table)?;
+        self.persist_table_image(FILE_HEADER_LEN as u64, &table)?;
         self.state.lock().unwrap().occupied = occupied;
         Ok(())
+    }
+
+    /// Write a filled empty table at `offset`. The table on disk is all
+    /// zeros (a head only inserts), so only the pages that hold a non-zero
+    /// byte change: those are imaged and written, plus the page that holds
+    /// a new end.
+    fn persist_table_image(&self, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let old = self.file.logical_len();
+        let new_end = offset.saturating_add(bytes.len() as u64);
+        let mut pages = BTreeSet::new();
+        if new_end != old {
+            pages.insert(0u64);
+            pages.insert(((new_end - 1) / PAGE) * PAGE);
+        }
+        let first = (offset / PAGE) * PAGE;
+        let last = ((new_end - 1) / PAGE) * PAGE;
+        let span = |page: u64| {
+            let lo = page.max(offset);
+            let hi = (page + PAGE).min(new_end);
+            (lo, &bytes[(lo - offset) as usize..(hi - offset) as usize])
+        };
+        let mut page = first;
+        while page <= last {
+            if span(page).1.iter().any(|b| *b != 0) {
+                pages.insert(page);
+            }
+            page += PAGE;
+        }
+        let mut images = Vec::with_capacity(pages.len());
+        for &page in &pages {
+            let mut image = read_page(self.file.path(), &self.file, page)?;
+            if page == 0 {
+                image[..FILE_HEADER_LEN].copy_from_slice(&file::encode_leading_header(
+                    TableKind::HashHead,
+                    new_end.max(old),
+                ));
+            }
+            overlay_bytes(&mut image, page, offset, bytes);
+            images.push((page, image));
+        }
+        self.multi.commit_pending()?;
+        let _hold = page_guard::hold_marks();
+        self.arm_head_pages(&images)?;
+        for &page in &pages {
+            let (at, part) = span(page);
+            if !part.is_empty() {
+                self.file.write_at(at, part)?;
+            }
+        }
+        self.clear_head_mark()
     }
 
     /// Create a new OA file at `path`, reopening an existing `.mlt` if present.
@@ -728,6 +899,27 @@ impl HashHead {
         Self::open(&path)
     }
 
+    fn arm_head_pages(&self, head: &[(u64, [u8; PAGE as usize])]) -> Result<(), StoreError> {
+        if head.is_empty() {
+            return Ok(());
+        }
+        let dir = head_dir(self.file.path())?;
+        let head_name = page_guard::guard_file_name(self.file.path())?;
+        let refs: Vec<(&str, u64, &[u8])> = head
+            .iter()
+            .map(|(off, image)| (head_name, *off, image.as_slice()))
+            .collect();
+        page_guard::arm_store_group(dir, page_guard::HEADER_HEAD_MARK, &refs)
+    }
+
+    fn clear_head_mark(&self) -> Result<(), StoreError> {
+        let dir = head_dir(self.file.path())?;
+        page_guard::clear_page_guard_files(
+            &dir.join(page_guard::HEADER_HEAD_MARK),
+            &[(&self.file.read_file, self.file.path())],
+        )
+    }
+
     pub fn flush(&self) -> Result<(), StoreError> {
         self.multi.flush()?;
         self.file.flush()
@@ -736,6 +928,15 @@ impl HashHead {
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.multi.flush_async()?;
         self.file.flush_async()
+    }
+}
+
+/// Directory that holds `path` and `guard/header.head`. A bare file name
+/// has none, so open, arm, and clear all refuse it the same way.
+fn head_dir(path: &std::path::Path) -> Result<&std::path::Path, StoreError> {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => Ok(dir),
+        _ => Err(StoreError::Rejected("page guard mark has no directory")),
     }
 }
 
@@ -876,13 +1077,53 @@ impl<'a> SlotPageCache<'a> {
 
     #[doc(hidden)]
     pub fn flush(&mut self) -> Result<(), StoreError> {
-        // BTreeMap iterates in chunk/slot order → sequential writeback (map or pwrite).
-        for (_, chunk) in self.chunks.iter_mut() {
-            if chunk.dirty {
-                let off = HashHead::slot_file_off(chunk.base_slot);
-                self.head.file.write_at(off, &chunk.data)?;
-                chunk.dirty = false;
+        let mut blocks: BTreeMap<u64, [u8; PAGE as usize]> = BTreeMap::new();
+        for chunk in self.chunks.values().filter(|chunk| chunk.dirty) {
+            let off = HashHead::slot_file_off(chunk.base_slot);
+            let len = chunk.data.len() as u64;
+            let first = (off / PAGE) * PAGE;
+            let last = ((off + len - 1) / PAGE) * PAGE;
+            let mut block = first;
+            while block <= last {
+                if let std::collections::btree_map::Entry::Vacant(entry) = blocks.entry(block) {
+                    entry.insert(read_page(self.head.file.path(), &self.head.file, block)?);
+                }
+                let Some(image) = blocks.get_mut(&block) else {
+                    block += PAGE;
+                    continue;
+                };
+                overlay_bytes(image, block, off, &chunk.data);
+                block += PAGE;
             }
+        }
+        self.head.multi.commit_pending()?;
+        let head_pages: Vec<(u64, [u8; PAGE as usize])> = blocks.into_iter().collect();
+        if !head_pages.is_empty() {
+            let _hold = page_guard::hold_marks();
+            self.head.arm_head_pages(&head_pages)?;
+            #[cfg(debug_assertions)]
+            if take_fail_ahead(self.head.file.path()) {
+                return Err(StoreError::io(
+                    self.head.file.path(),
+                    std::io::Error::other("injected hash head ahead failure"),
+                ));
+            }
+            let mut writes = 0u32;
+            for (_, chunk) in self.chunks.iter_mut() {
+                if chunk.dirty {
+                    let off = HashHead::slot_file_off(chunk.base_slot);
+                    self.head.file.write_at(off, &chunk.data)?;
+                    writes = writes.saturating_add(1);
+                    #[cfg(debug_assertions)]
+                    if writes >= 2 && take_fail_second_write(self.head.file.path()) {
+                        return Err(StoreError::io(
+                            self.head.file.path(),
+                            std::io::Error::other("injected hash head second-write failure"),
+                        ));
+                    }
+                }
+            }
+            self.head.clear_head_mark()?;
         }
         self.chunks.clear();
         Ok(())

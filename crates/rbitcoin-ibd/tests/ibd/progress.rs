@@ -401,6 +401,7 @@ fn progress_tick_logs_a_walk_and_a_quiet_header_line() {
         header_work_ok: false,
         header_walk: true,
         header_quiet: false,
+        confirm_hold: None,
     };
     rbitcoin_ibd::ibd::progress::log_progress_tick(
         &mut clock,
@@ -458,5 +459,234 @@ fn progress_tick_logs_a_walk_and_a_quiet_header_line() {
     assert!(
         !clock.saw_quiet,
         "leaving the walk clears the caught-up latch"
+    );
+}
+
+fn lead_lines() -> Vec<String> {
+    rbitcoin_log::take_logs()
+        .into_iter()
+        .filter_map(|(_, line)| line.contains("unproven lead").then_some(line))
+        .collect()
+}
+
+#[test]
+fn work_under_the_minimum_is_a_percent_of_that_work() {
+    use rbitcoin_ibd::ibd::progress::work_toward_minimum;
+
+    let mut minimum = [0u8; 32];
+    minimum[24] = 2;
+    let mut half = [0u8; 32];
+    half[24] = 1;
+    assert_eq!(work_toward_minimum(&half, &minimum), 50);
+    assert_eq!(work_toward_minimum(&minimum, &minimum), 100);
+    assert_eq!(work_toward_minimum(&[0; 32], &minimum), 0);
+    assert_eq!(work_toward_minimum(&half, &[0; 32]), 100);
+    let mut minimum_100 = [0u8; 32];
+    minimum_100[24] = 100;
+    let mut near = [0u8; 32];
+    near[24] = 99;
+    assert_eq!(work_toward_minimum(&near, &minimum_100), 99);
+    let mut wide_min = [0u8; 32];
+    wide_min[0] = 1;
+    wide_min[20] = 1;
+    let mut wide_work = wide_min;
+    wide_work[20] = 0;
+    assert_eq!(
+        work_toward_minimum(&wide_work, &wide_min),
+        99,
+        "work still under the floor does not print as finished"
+    );
+}
+
+#[test]
+fn confirm_is_held_only_at_the_cap_while_headers_are_ahead() {
+    use rbitcoin_ibd::ibd::progress::{
+        confirm_hold, format_unproven_hold, ConfirmHoldView, UnprovenHold, UnprovenHoldWhy,
+    };
+
+    let mut minimum = [0u8; 32];
+    minimum[24] = 2;
+    let mut work = [0u8; 32];
+    work[24] = 1;
+    let at_cap = ConfirmHoldView {
+        height_limit: Some(65_536),
+        matched: 0,
+        tip: 65_536,
+        headers: 120_000,
+        work,
+        minimum_work: minimum,
+        byte_blocked: false,
+        clock_refused: false,
+    };
+    assert_eq!(
+        confirm_hold(&at_cap),
+        Some(UnprovenHold {
+            cap: 65_536,
+            matched: 0,
+            headers: 120_000,
+            why: UnprovenHoldWhy::Work(50),
+            bytes: false,
+        })
+    );
+    assert!(confirm_hold(&ConfirmHoldView {
+        tip: 1_000,
+        ..at_cap
+    })
+    .is_none());
+    assert!(confirm_hold(&ConfirmHoldView {
+        headers: 65_536,
+        ..at_cap
+    })
+    .is_none());
+    assert!(confirm_hold(&ConfirmHoldView {
+        height_limit: None,
+        ..at_cap
+    })
+    .is_none());
+    assert_eq!(
+        confirm_hold(&ConfirmHoldView {
+            tip: 1_000,
+            byte_blocked: true,
+            ..at_cap
+        }),
+        Some(UnprovenHold {
+            cap: 65_536,
+            matched: 0,
+            headers: 120_000,
+            why: UnprovenHoldWhy::Work(50),
+            bytes: true,
+        }),
+        "a spent byte lead holds confirm before the height cap"
+    );
+    assert!(
+        confirm_hold(&ConfirmHoldView {
+            tip: 0,
+            byte_blocked: true,
+            ..at_cap
+        })
+        .is_none(),
+        "nothing confirmed above the match is not a byte hold"
+    );
+    let clock = confirm_hold(&ConfirmHoldView {
+        clock_refused: true,
+        minimum_work: [0; 32],
+        ..at_cap
+    })
+    .expect("the height cap still holds");
+    assert_eq!(clock.why, UnprovenHoldWhy::Clock);
+    assert_eq!(
+        format_unproven_hold(&clock),
+        "ibd: confirm waiting on the unproven lead cap=65536 matched=0 headers=120000 clock behind"
+    );
+    let no_anchor = confirm_hold(&ConfirmHoldView {
+        minimum_work: [0; 32],
+        ..at_cap
+    })
+    .expect("the height cap still holds");
+    assert_eq!(no_anchor.why, UnprovenHoldWhy::NoAnchor);
+    assert!(
+        format_unproven_hold(&no_anchor).ends_with("no anchor"),
+        "a missing anchor is not finished work"
+    );
+}
+
+#[test]
+fn a_confirm_hold_is_logged_on_the_first_tick_and_then_every_thirty_seconds() {
+    use rbitcoin_ibd::ibd::progress::{
+        format_unproven_hold, log_progress_tick, ProgressPublished, StatusClock, StatusSnap,
+        UnprovenHold, UnprovenHoldWhy, UNPROVEN_HOLD_LOG,
+    };
+
+    let hold = UnprovenHold {
+        cap: 65_536,
+        matched: 0,
+        headers: 120_000,
+        why: UnprovenHoldWhy::Work(12),
+        bytes: false,
+    };
+    let t0 = Instant::now();
+    let mut clock = StatusClock::new(65_536, t0);
+    let mut snap = StatusSnap {
+        peers: 2,
+        horizon: 120_000,
+        hole: 0,
+        header_origin: true,
+        header_height: 120_000,
+        header_stored: 120_000,
+        header_queue: 1,
+        header_work_ok: false,
+        header_walk: true,
+        header_quiet: false,
+        confirm_hold: Some(hold),
+    };
+    let published = ProgressPublished {
+        tip: Some(65_536),
+        txs: 0,
+        sh_runs: 0,
+        owned: rbitcoin_query::ProcessOwnedSizes::default(),
+    };
+    rbitcoin_log::capture_logs(true);
+    log_progress_tick(&mut clock, &snap, &published, (0, 0, 0), 0, 0, t0);
+    let first = lead_lines();
+    log_progress_tick(
+        &mut clock,
+        &snap,
+        &published,
+        (0, 0, 0),
+        0,
+        0,
+        t0 + UNPROVEN_HOLD_LOG - Duration::from_secs(1),
+    );
+    let quiet = lead_lines();
+    let later = UnprovenHold {
+        headers: 200_000,
+        why: UnprovenHoldWhy::Work(40),
+        ..hold
+    };
+    snap.confirm_hold = Some(later);
+    log_progress_tick(
+        &mut clock,
+        &snap,
+        &published,
+        (0, 0, 0),
+        0,
+        0,
+        t0 + UNPROVEN_HOLD_LOG,
+    );
+    let second = lead_lines();
+    snap.confirm_hold = None;
+    log_progress_tick(
+        &mut clock,
+        &snap,
+        &published,
+        (0, 0, 0),
+        0,
+        0,
+        t0 + UNPROVEN_HOLD_LOG + Duration::from_secs(5),
+    );
+    let cleared = lead_lines();
+    snap.confirm_hold = Some(hold);
+    log_progress_tick(
+        &mut clock,
+        &snap,
+        &published,
+        (0, 0, 0),
+        0,
+        0,
+        t0 + UNPROVEN_HOLD_LOG + Duration::from_secs(6),
+    );
+    let again = lead_lines();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(first, vec![format_unproven_hold(&hold)]);
+    assert!(
+        quiet.is_empty(),
+        "a tick inside the interval does not repeat the hold"
+    );
+    assert_eq!(second, vec![format_unproven_hold(&later)]);
+    assert!(cleared.is_empty(), "a moving tip stops the hold line");
+    assert_eq!(
+        again,
+        vec![format_unproven_hold(&hold)],
+        "the next hold logs on that tick"
     );
 }

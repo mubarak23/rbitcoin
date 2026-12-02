@@ -389,7 +389,7 @@ fn spend_op_true(
 }
 
 /// A one-block catch-up still returns the spend. A clipped window above
-/// eight weeks is refused before the block scan.
+/// eight weeks is refused before its spend-slot read.
 #[test]
 fn history_window_wider_than_eight_weeks_is_refused() {
     let (dir, q) = temp_query("history-window-width");
@@ -1367,9 +1367,10 @@ fn block_tx_summary_rows_match_the_wire_block() {
     assert!(q.stamped_txstat_block(Height(1)).unwrap().is_none());
     assert_eq!(rows(&q), want, "unstamped rows come from the wire block");
     assert!(
-        q.stamped_txstat_block(Height(1)).unwrap().is_none(),
-        "a summary read does not stamp"
+        q.stamped_txstat_block(Height(1)).unwrap().is_some(),
+        "the rebuild stamps the rows, so the next summary is a txstat read"
     );
+    assert_eq!(rows(&q), want, "the stamped rows match the wire block");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2232,5 +2233,47 @@ fn sh_history_retries_when_a_torn_posting_read_errors() {
         .expect("a torn posting read retries once the sequence moves");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].txid, txid0);
+    drop(dir);
+}
+
+/// A torn strong bit inside the revalidation window must not shrink a good
+/// tip. Restore runs against the pre-revalidation fence.
+#[test]
+fn open_restores_in_window_strong_before_revalidate() {
+    let (dir, q) = temp_query("strong-open-order");
+    let mut prev = Fk::NULL;
+    let mut hash: Option<[u8; 32]> = None;
+    for h in 0u32..8 {
+        let (mut header, tx) = coinbase_block(h, prev, hash);
+        // A real merkle root and genesis hash, so a reopen revalidates.
+        header.merkle_root = tx.tx.txid;
+        header.hash = rbitcoin_store::block_header_hash(
+            header.version,
+            &hash.unwrap_or([0u8; 32]),
+            &header.merkle_root,
+            header.timestamp,
+            header.bits,
+            header.nonce,
+        );
+        hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[tx]).unwrap();
+    }
+    let tip_tx = q.block_tx_fks(Height(7)).unwrap()[0];
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    q.store().strong_tx.set_unstrong(&write, tip_tx).unwrap();
+    q.store().strong_tx.flush().unwrap();
+    assert!(!q.store().is_confirmed_strong(tip_tx).unwrap());
+    drop(q);
+
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    assert_eq!(
+        q.tip_height(),
+        Some(Height(7)),
+        "a torn in-window strong bit must not shrink the tip"
+    );
+    assert!(
+        q.store().is_confirmed_strong(tip_tx).unwrap(),
+        "open must restore the fence bit before revalidation"
+    );
     drop(dir);
 }

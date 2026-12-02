@@ -31,13 +31,23 @@ pub const DEFAULT_RPC_WORK_QUEUE: usize = 16;
 /// Accept cap, copied from the Electrum public listener. Not a knob.
 #[doc(hidden)]
 pub const RPC_MAX_CONNECTIONS: usize = 256;
+/// Built REST reply bytes still waiting to be written, across every listener.
+/// A reply holds its share until hyper drops its body. A reply larger than
+/// this takes the whole budget, so one still goes out at a time.
+#[doc(hidden)]
+pub const REST_REPLY_BYTES: usize = 64 * 1024 * 1024;
+/// How long a built REST reply waits for its share of [`REST_REPLY_BYTES`]
+/// before it is dropped and answered 503. It is the fixed part of a reply's
+/// write deadline: a reply that stalls frees its bytes within it, but one
+/// draining at the minimum rate can hold them longer.
+const REST_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const RPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 use rbitcoin_log::info;
 #[cfg(unix)]
 use rbitcoin_log::warn;
 use rbitcoin_net::{BlockingRegion, MempoolHub};
 use rbitcoin_primitives::Network;
-use rbitcoin_query::Query;
+use rbitcoin_query::{ApiSurface, Query, StorePermit};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(debug_assertions)]
@@ -89,22 +99,69 @@ pub async fn serve_rpc<L>(
                     );
                     continue;
                 };
-                let service = TowerToHyperService::new(app.clone());
-                let mut shutdown_rx = shutdown_tx.subscribe();
+                let connection = serve_rpc_connection(
+                    io,
+                    app.clone(),
+                    RPC_WRITE_TIMEOUT,
+                    RPC_MIN_DRAIN_RATE,
+                    shutdown_tx.subscribe(),
+                );
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut http = http1::Builder::new();
-                    http.timer(TokioTimer::new()).header_read_timeout(RPC_READ_TIMEOUT);
-                    let connection = http.serve_connection(TokioIo::new(io), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        _ = &mut connection => {}
-                        _ = shutdown_rx.changed() => {
-                            connection.as_mut().graceful_shutdown();
-                            let _ = connection.await;
-                        }
-                    }
+                    connection.await;
                 });
+            }
+        }
+    }
+}
+
+/// A response write that makes no progress for this long is cancelled, and
+/// so is one whose stalled time passes this plus `written / RPC_MIN_DRAIN_RATE`.
+pub const RPC_WRITE_TIMEOUT: std::time::Duration = RPC_READ_TIMEOUT;
+
+/// Slowest drain rate a response may average, in bytes per second.
+pub const RPC_MIN_DRAIN_RATE: u64 = 16 * 1024;
+
+/// Serve one accepted RPC/REST socket with the header read deadline, until
+/// it closes or `shutdown` fires.
+#[doc(hidden)]
+pub fn serve_rpc_connection<S>(
+    io: S,
+    app: Router,
+    write_timeout: std::time::Duration,
+    min_drain_rate: u64,
+    mut shutdown: tokio::sync::watch::Receiver<()>,
+) -> impl std::future::Future<Output = ()> + Send
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use rbitcoin_net::write_deadline::{ResponseBudget, WriteDeadline};
+    let budget = Arc::new(ResponseBudget::default());
+    let starts = Arc::clone(&budget);
+    // Each response starts its own byte and stall totals.
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: Next| {
+            let starts = Arc::clone(&starts);
+            async move {
+                let response = next.run(req).await;
+                starts.start();
+                response
+            }
+        },
+    ));
+    let service = TowerToHyperService::new(app);
+    async move {
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(RPC_READ_TIMEOUT);
+        let io = WriteDeadline::new(io, write_timeout, min_drain_rate, budget);
+        let connection = http.serve_connection(TokioIo::new(io), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = &mut connection => {}
+            _ = shutdown.changed() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
             }
         }
     }
@@ -180,8 +237,59 @@ pub struct AppState {
     pub work_queue: Arc<tokio::sync::Semaphore>,
     /// Separate from [`Self::work_queue`]. REST must not take an RPC slot.
     pub rest_queue: Arc<tokio::sync::Semaphore>,
+    /// Built REST reply bytes not yet written. [`REST_REPLY_BYTES`] in a server.
+    pub rest_reply_bytes: ReplyBytes,
     pub rest: bool,
     pub require_auth: bool,
+}
+
+/// A byte budget shared by the replies it was built for. One permit is one
+/// byte.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ReplyBytes {
+    permits: Arc<Semaphore>,
+    total: u32,
+}
+
+impl ReplyBytes {
+    pub fn new(total: usize) -> Self {
+        let total = u32::try_from(total).unwrap_or(u32::MAX);
+        Self {
+            permits: Arc::new(Semaphore::new(total as usize)),
+            total,
+        }
+    }
+
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    /// `len` bytes, or the whole budget when `len` is larger, once they are
+    /// free. A waiter takes the bytes as they come back, ahead of later
+    /// requests, so [`Self::available`] stays 0 while it waits. `None` after
+    /// [`REST_REPLY_WAIT`].
+    async fn take(&self, len: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let want = u32::try_from(len).map_or(self.total, |n| n.min(self.total));
+        let bytes = Arc::clone(&self.permits).acquire_many_owned(want);
+        tokio::time::timeout(REST_REPLY_WAIT, bytes)
+            .await
+            .ok()?
+            .ok()
+    }
+
+    /// A built reply as a body that holds its bytes of this budget until the
+    /// body and every slice it handed out are dropped. `None` when they are
+    /// not free within [`REST_REPLY_WAIT`].
+    pub async fn body(&self, reply: Vec<u8>) -> Option<axum::body::Body> {
+        let bytes = self.take(reply.len()).await?;
+        Some(axum::body::Body::new(RestReplyBody {
+            rest: Bytes::from_owner(BudgetedReply {
+                body: reply,
+                _bytes: bytes,
+            }),
+        }))
+    }
 }
 
 /// Omitted and `0` are [`DEFAULT_RPC_WORK_QUEUE`]. A positive `N` is `N`.
@@ -251,9 +359,9 @@ pub async fn run_rpc(
     let n = work_queue_permits(config.work_queue);
     let work_queue = Arc::new(tokio::sync::Semaphore::new(n));
     let rest_queue = Arc::new(tokio::sync::Semaphore::new(DEFAULT_RPC_WORK_QUEUE));
+    let rest_reply_bytes = ReplyBytes::new(REST_REPLY_BYTES);
     let shutdown = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, _) = tokio::sync::watch::channel(());
-    let accept_sem = Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS));
     let mut tasks = Vec::new();
     let mut local_addr = None;
 
@@ -281,12 +389,13 @@ pub async fn run_rpc(
             cookie: cookie.clone(),
             work_queue: work_queue.clone(),
             rest_queue: rest_queue.clone(),
+            rest_reply_bytes: rest_reply_bytes.clone(),
             rest: config.rest,
             require_auth: true,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
-        let accept_sem = Arc::clone(&accept_sem);
+        let accept_sem = Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS));
         tasks.push(tokio::spawn(serve_rpc(
             listener,
             app,
@@ -336,12 +445,15 @@ pub async fn run_rpc(
             cookie,
             work_queue,
             rest_queue,
+            rest_reply_bytes,
             rest: config.rest,
             require_auth: false,
         };
         let app = rpc_app(state);
         let shutdown_w = Arc::clone(&shutdown);
-        let accept_sem = Arc::clone(&accept_sem);
+        // Each listener has its own connection slots, so TCP clients
+        // (authenticated or not) cannot lock out the local socket.
+        let accept_sem = Arc::new(Semaphore::new(RPC_MAX_CONNECTIONS));
         tasks.push(tokio::spawn(serve_rpc(
             listener,
             app,
@@ -414,18 +526,16 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         Ok(body) => body,
         Err(response) => return response,
     };
-    let _permit = match state.rest_queue.try_acquire() {
-        Ok(p) => p,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Work queue depth exceeded\n",
-            )
-                .into_response();
-        }
+    // A spent reply budget refuses before the build, so a slow reader's body
+    // also stops new ones being built.
+    if state.rest_reply_bytes.available() == 0 {
+        return rest_queue_full();
+    }
+    let Ok(_permit) = state.rest_queue.try_acquire() else {
+        return rest_queue_full();
     };
     let ctx = Arc::clone(&state.ctx);
-    let store_permit = acquire_store_budget(&ctx).await;
+    let store_permit = acquire_store_budget(&ctx, ApiSurface::Rest).await;
     let reply = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         let _store = store_permit;
@@ -437,12 +547,74 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         content_type: "text/plain",
         body: b"rest failed\n".to_vec(),
     });
+    let Some(body) = state.rest_reply_bytes.body(reply.body).await else {
+        return rest_queue_full();
+    };
     (
         reply.status,
         [(header::CONTENT_TYPE, reply.content_type)],
-        reply.body,
+        body,
     )
         .into_response()
+}
+
+fn rest_queue_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Work queue depth exceeded\n",
+    )
+        .into_response()
+}
+
+/// Largest slice of a REST reply handed to hyper at once. Hyper polls for
+/// the next slice only once its write buffer has room.
+#[doc(hidden)]
+pub const REST_REPLY_CHUNK: usize = 64 * 1024;
+
+/// A built REST reply's bytes and their share of [`REST_REPLY_BYTES`]. Every
+/// slice handed to hyper shares this allocation, so the share goes back only
+/// when the body and the last slice are dropped: written, or the connection
+/// gone. Hyper drops the body once it has queued the last slice, before that
+/// slice is written.
+struct BudgetedReply {
+    body: Vec<u8>,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedReply {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+/// The unsent rest of a [`BudgetedReply`].
+struct RestReplyBody {
+    rest: Bytes,
+}
+
+impl HttpBody for RestReplyBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.rest.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        let n = self.rest.len().min(REST_REPLY_CHUNK);
+        let chunk = self.rest.split_to(n);
+        std::task::Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.rest.len() as u64)
+    }
 }
 
 pub async fn reject_unauthorized(
@@ -461,12 +633,16 @@ pub async fn reject_unauthorized(
         } else {
             "Bearer realm=\"jsonrpc\""
         };
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, challenge)],
-            "Unauthorized\n",
-        )
-            .into_response();
+        // Close after the 401: an unauthenticated client must not keep a
+        // connection slot with keep-alive.
+        return closing(
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, challenge)],
+                "Unauthorized\n",
+            )
+                .into_response(),
+        );
     }
     next.run(req).await
 }
@@ -669,16 +845,16 @@ fn store_budget_waiters(ctx: &RpcContext) -> Arc<AtomicUsize> {
     )
 }
 
-async fn acquire_store_budget(ctx: &RpcContext) -> tokio::sync::OwnedSemaphorePermit {
+/// A store-read permit for `surface`, within its ceiling of the budget the
+/// other readers share.
+async fn acquire_store_budget(ctx: &RpcContext, surface: ApiSurface) -> StorePermit {
     let budget = ctx.query.api_read_budget();
-    match Arc::clone(&budget).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            #[cfg(debug_assertions)]
-            let _waiting = rbitcoin_net::StoreBudgetWait::enter(store_budget_waiters(ctx));
-            budget.acquire_owned().await.expect("store budget")
-        }
+    if let Some(permit) = budget.try_acquire(surface) {
+        return permit;
     }
+    #[cfg(debug_assertions)]
+    let _waiting = rbitcoin_net::StoreBudgetWait::enter(store_budget_waiters(ctx));
+    budget.acquire(surface).await
 }
 
 async fn read_http_body(req: Request) -> Result<Bytes, Response> {
@@ -824,7 +1000,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         let rpc = exec_http_rpc_async(ctx, parsed, &state.work_queue);
         #[cfg(debug_assertions)]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
-        let out = rbitcoin_net::with_store_budget(budget, rpc).await;
+        let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
         return match out {
             Err(()) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -849,7 +1025,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     // never reads it does not wait, so a full disk budget still answers
     // `getblockcount`.
     let store_permit = if http_body_reads_store(&parsed) {
-        Some(acquire_store_budget(&ctx).await)
+        Some(acquire_store_budget(&ctx, ApiSurface::Rpc).await)
     } else {
         None
     };
@@ -1290,6 +1466,69 @@ async fn exec_blocking_method(
     }
 }
 
+/// Request fields that decide the reply shape. Parsed once per entry point.
+struct Envelope {
+    ver: JsonRpcVer,
+    id: Option<serde_json::Value>,
+    notification: bool,
+}
+
+fn parse_envelope(req: &serde_json::Value) -> Result<Envelope, OneOut> {
+    let ver = match parse_jsonrpc_ver(req) {
+        Ok(v) => v,
+        Err((code, msg)) => {
+            return Err(OneOut::BadVersion {
+                error: serde_json::json!({ "code": code, "message": msg }),
+            });
+        }
+    };
+    let has_id = req.as_object().is_some_and(|m| m.contains_key("id"));
+    Ok(Envelope {
+        ver,
+        notification: ver == JsonRpcVer::V2 && !has_id,
+        id: has_id.then(|| req.get("id").cloned().unwrap_or(serde_json::Value::Null)),
+    })
+}
+
+fn parse_params(req: &serde_json::Value) -> Result<crate::methods::RpcParams, serde_json::Value> {
+    match req.get("params") {
+        None | Some(serde_json::Value::Null) => Ok(crate::methods::RpcParams::empty()),
+        Some(v) => crate::methods::RpcParams::from_json(v).ok_or_else(|| {
+            serde_json::json!({
+                "code": -32602,
+                "message": "params must be array or object",
+            })
+        }),
+    }
+}
+
+/// Error reply in the request's version, or no reply for a notification.
+fn error_reply(env: &Envelope, error: serde_json::Value) -> OneOut {
+    if env.notification {
+        return OneOut::Notification;
+    }
+    let id = env.id.clone();
+    OneOut::Reply(match env.ver {
+        JsonRpcVer::V2 => reply_v2(id.unwrap_or(serde_json::Value::Null), None, Some(error)),
+        JsonRpcVer::V1 => reply_v1(id, None, Some(error)),
+    })
+}
+
+/// Dispatch result in the request's version, or no reply for a notification.
+fn dispatch_reply(env: &Envelope, result: Result<serde_json::Value, serde_json::Value>) -> OneOut {
+    if env.notification {
+        return OneOut::Notification;
+    }
+    let id_v1 = env.id.clone();
+    let id_v2 = env.id.clone().unwrap_or(serde_json::Value::Null);
+    OneOut::Reply(match (env.ver, result) {
+        (JsonRpcVer::V2, Ok(v)) => reply_v2(id_v2, Some(v), None),
+        (JsonRpcVer::V1, Ok(v)) => reply_v1(id_v1, Some(v), None),
+        (JsonRpcVer::V2, Err(e)) => reply_v2(id_v2, None, Some(e)),
+        (JsonRpcVer::V1, Err(e)) => reply_v1(id_v1, None, Some(e)),
+    })
+}
+
 async fn exec_one_async(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
@@ -1300,41 +1539,13 @@ async fn exec_one_async(
     if !crate::methods::request_task_method(method) {
         return exec_blocking_method(ctx, req, method, waited, snap).await;
     }
-    let ver = match parse_jsonrpc_ver(req) {
-        Ok(v) => v,
-        Err((code, msg)) => {
-            return OneOut::BadVersion {
-                error: serde_json::json!({ "code": code, "message": msg }),
-            };
-        }
+    let env = match parse_envelope(req) {
+        Ok(env) => env,
+        Err(out) => return out,
     };
-    let has_id = req.as_object().is_some_and(|m| m.contains_key("id"));
-    let notification = ver == JsonRpcVer::V2 && !has_id;
-    let id = if has_id {
-        Some(req.get("id").cloned().unwrap_or(serde_json::Value::Null))
-    } else {
-        None
-    };
-    let params = match req.get("params") {
-        None | Some(serde_json::Value::Null) => crate::methods::RpcParams::empty(),
-        Some(v) => match crate::methods::RpcParams::from_json(v) {
-            Some(p) => p,
-            None => {
-                let err = serde_json::json!({
-                    "code": -32602,
-                    "message": "params must be array or object",
-                });
-                if notification {
-                    return OneOut::Notification;
-                }
-                return OneOut::Reply(match ver {
-                    JsonRpcVer::V2 => {
-                        reply_v2(id.unwrap_or(serde_json::Value::Null), None, Some(err))
-                    }
-                    JsonRpcVer::V1 => reply_v1(id, None, Some(err)),
-                });
-            }
-        },
+    let params = match parse_params(req) {
+        Ok(p) => p,
+        Err(err) => return error_reply(&env, err),
     };
     let params_s = req
         .get("params")
@@ -1351,21 +1562,7 @@ async fn exec_one_async(
         Ok(_) => None,
     };
     rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s.as_deref());
-    if notification {
-        return OneOut::Notification;
-    }
-    let id_v1 = id.clone();
-    let id_v2 = id.unwrap_or(serde_json::Value::Null);
-    OneOut::Reply(match dispatched {
-        Ok(result) => match ver {
-            JsonRpcVer::V2 => reply_v2(id_v2, Some(result), None),
-            JsonRpcVer::V1 => reply_v1(id_v1, Some(result), None),
-        },
-        Err(error) => match ver {
-            JsonRpcVer::V2 => reply_v2(id_v2, None, Some(error)),
-            JsonRpcVer::V1 => reply_v1(id_v1, None, Some(error)),
-        },
-    })
+    dispatch_reply(&env, dispatched)
 }
 
 #[doc(hidden)]
@@ -1454,54 +1651,22 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
             Some(serde_json::json!({ "code": -32600, "message": "Invalid Request object" })),
         ));
     }
-    let ver = match parse_jsonrpc_ver(req) {
-        Ok(v) => v,
-        Err((code, msg)) => {
-            return OneOut::BadVersion {
-                error: serde_json::json!({ "code": code, "message": msg }),
-            };
-        }
-    };
-    let has_id = req.as_object().is_some_and(|m| m.contains_key("id"));
-    let notification = ver == JsonRpcVer::V2 && !has_id;
-    let id = if has_id {
-        Some(req.get("id").cloned().unwrap_or(serde_json::Value::Null))
-    } else {
-        None
+    let env = match parse_envelope(req) {
+        Ok(env) => env,
+        Err(out) => return out,
     };
     let method = match req.get("method").and_then(|m| m.as_str()) {
         Some(m) => m,
         None => {
-            let err = serde_json::json!({ "code": -32600, "message": "Missing method" });
-            if notification {
-                return OneOut::Notification;
-            }
-            return OneOut::Reply(match ver {
-                JsonRpcVer::V2 => reply_v2(id.unwrap_or(serde_json::Value::Null), None, Some(err)),
-                JsonRpcVer::V1 => reply_v1(id, None, Some(err)),
-            });
+            return error_reply(
+                &env,
+                serde_json::json!({ "code": -32600, "message": "Missing method" }),
+            );
         }
     };
-    let params = match req.get("params") {
-        None | Some(serde_json::Value::Null) => crate::methods::RpcParams::empty(),
-        Some(v) => match crate::methods::RpcParams::from_json(v) {
-            Some(p) => p,
-            None => {
-                let err = serde_json::json!({
-                    "code": -32602,
-                    "message": "params must be array or object",
-                });
-                if notification {
-                    return OneOut::Notification;
-                }
-                return OneOut::Reply(match ver {
-                    JsonRpcVer::V2 => {
-                        reply_v2(id.unwrap_or(serde_json::Value::Null), None, Some(err))
-                    }
-                    JsonRpcVer::V1 => reply_v1(id, None, Some(err)),
-                });
-            }
-        },
+    let params = match parse_params(req) {
+        Ok(p) => p,
+        Err(err) => return error_reply(&env, err),
     };
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
@@ -1521,21 +1686,7 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
         Ok(_) => None,
     };
     rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s.as_deref());
-    if notification {
-        return OneOut::Notification;
-    }
-    let id_v1 = id.clone();
-    let id_v2 = id.clone().unwrap_or(serde_json::Value::Null);
-    OneOut::Reply(match dispatched {
-        Ok(result) => match ver {
-            JsonRpcVer::V2 => reply_v2(id_v2.clone(), Some(result), None),
-            JsonRpcVer::V1 => reply_v1(id_v1.clone(), Some(result), None),
-        },
-        Err(error) => match ver {
-            JsonRpcVer::V2 => reply_v2(id_v2, None, Some(error)),
-            JsonRpcVer::V1 => reply_v1(id_v1, None, Some(error)),
-        },
-    })
+    dispatch_reply(&env, dispatched)
 }
 
 #[doc(hidden)]

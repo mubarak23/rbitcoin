@@ -357,21 +357,62 @@ fn kept_trust_structural(
     }
 }
 
-/// Maturity, absolute finality (`is_final_tx`), and BIP68 at the next block.
+/// Core `CheckTransaction`: the shape and output values, then repeated
+/// inputs before any value sum (Finding 011: phantom fee), then a
+/// coinbase's scriptSig length (2 to 100 bytes) or, for any other tx, null
+/// prevouts.
+pub fn check_transaction(tx: &Transaction, waive: bool) -> Result<(), AcceptError> {
+    let check_tx = |r: Result<(), rbitcoin_consensus::ConsensusError>| {
+        r.map_err(|e| AcceptError::CheckTransaction(rbitcoin_consensus::block_reject_reason(&e)))
+    };
+    check_tx(rbitcoin_consensus::block::check_tx_shape(
+        tx,
+        tx.base_size(),
+    ))?;
+    // One input cannot repeat an outpoint.
+    if tx.input.len() >= 2 {
+        let mut seen = BTreeSet::new();
+        if !tx.input.iter().all(|inp| seen.insert(inp.previous_output)) {
+            return Err(duplicate_inputs(waive, tx.compute_txid()));
+        }
+    }
+    if tx.is_coinbase() {
+        let len = tx.input[0].script_sig.len();
+        if !(2..=100).contains(&len) {
+            return Err(AcceptError::CheckTransaction("bad-cb-length".into()));
+        }
+    }
+    check_tx(rbitcoin_consensus::block::reject_null_prevouts(tx))
+}
+
+/// Absolute finality (`is_final_tx`), BIP68, then coinbase maturity at the
+/// next block, in Core's order.
 pub fn check_mempool_structural(
     tx: &Transaction,
     chain_coins: &[Option<Coin>],
     tip: ChainTipCtx,
 ) -> Result<(), AcceptError> {
+    check_final_at_tip(tx, tip)?;
+    check_coin_locks(tx, chain_coins, tip)
+}
+
+/// Absolute finality at the next block. It needs only the tip, so admission
+/// asks it before the pool and the coins (Core `PreChecks`).
+fn check_final_at_tip(tx: &Transaction, tip: ChainTipCtx) -> Result<(), AcceptError> {
+    if rbitcoin_consensus::is_final_tx(tx, tip.height.saturating_add(1), tip.mtp) {
+        Ok(())
+    } else {
+        Err(AcceptError::NotFinal)
+    }
+}
+
+/// BIP68, then coinbase maturity, at the next block. Both need the coins.
+fn check_coin_locks(
+    tx: &Transaction,
+    chain_coins: &[Option<Coin>],
+    tip: ChainTipCtx,
+) -> Result<(), AcceptError> {
     let next_height = tip.height.saturating_add(1);
-    for c in chain_coins.iter().flatten() {
-        if c.is_coinbase && next_height < c.create_height.saturating_add(100) {
-            return Err(AcceptError::ImmatureCoinbase);
-        }
-    }
-    if !rbitcoin_consensus::is_final_tx(tx, next_height, tip.mtp) {
-        return Err(AcceptError::NotFinal);
-    }
     if rbitcoin_consensus::tx_has_relative_lock(tx) {
         let mut prev_heights = Vec::with_capacity(tx.input.len());
         let mut prev_mtps = Vec::with_capacity(tx.input.len());
@@ -396,6 +437,11 @@ pub fn check_mempool_structural(
             tip.mtp,
         ) {
             return Err(AcceptError::NonBip68Final);
+        }
+    }
+    for c in chain_coins.iter().flatten() {
+        if c.is_coinbase && next_height < c.create_height.saturating_add(100) {
+            return Err(AcceptError::ImmatureCoinbase);
         }
     }
     Ok(())
@@ -472,6 +518,17 @@ pub fn fee_and_adjusted_weight(
     ))
 }
 
+/// `txn-already-known`: the active chain holds this txid, its outputs spent
+/// or not. Only a tx the chain does not hold reads
+/// [`ChainPrevout::Unknown`], so output 0 answers for all of them. Asked
+/// only once an input is spent on chain, so an orphan costs no read.
+fn chain_holds_tx(txid: Txid, utxos: &impl UtxoProvider) -> bool {
+    !matches!(
+        utxos.chain_prevout(&OutPoint::new(txid, 0)),
+        ChainPrevout::Unknown
+    )
+}
+
 #[doc(hidden)]
 pub fn first_missing_outpoint(
     tx: &Transaction,
@@ -493,6 +550,10 @@ pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), A
         .map_err(|e| AcceptError::Script(e.to_string()))
 }
 
+/// Core `MAX_REPLACEMENT_CANDIDATES`: the most distinct clusters one
+/// replacement may conflict with.
+pub const MAX_REPLACEMENT_CANDIDATES: usize = 100;
+
 /// Knobs for [`ActiveMempool::prepare_admit`]. One argument so the admit
 /// helper stays within the argument cap.
 #[doc(hidden)]
@@ -501,6 +562,12 @@ pub struct PrepareOpts {
     pub report_orphans: bool,
     pub min_relay: Option<u64>,
     pub waive: bool,
+    /// Carried into [`PreparedAdmit::sibling_eviction`]; the replacement
+    /// and cluster checks in prepare use it.
+    pub sibling_eviction: SiblingEviction,
+    /// Earlier members of a package dry run, which also may not replace.
+    /// `None` for every real admit.
+    pub tested: Option<Arc<TestedMembers>>,
 }
 
 /// Result of accept prepare (resolve + policy + structural), before script verify.
@@ -540,6 +607,86 @@ pub struct PreparedAdmit {
     /// Whether a second child of a version-3 parent may evict the first
     /// (BIP 431 sibling eviction). Off unless the admit turns it on.
     pub sibling_eviction: SiblingEviction,
+    /// From [`PrepareOpts::tested`]. The plan after script sees them too.
+    pub tested: Option<Arc<TestedMembers>>,
+}
+
+/// The members of a multi-tx `testmempoolaccept` so far that passed every
+/// check before scripts.
+/// A later member spends their outputs as unconfirmed parents, and none of
+/// them enters the pool, so the dry run publishes nothing and has nothing to
+/// remove.
+///
+/// The admit leaves the cluster limit to the check after the walk, which
+/// bounds each cluster these members make with the pool.
+#[derive(Debug, Clone, Default)]
+pub struct TestedMembers {
+    members: BTreeMap<Txid, TestedMember>,
+}
+
+#[derive(Debug, Clone)]
+struct TestedMember {
+    tx: Arc<Transaction>,
+    parents: BTreeSet<Txid>,
+}
+
+static NO_TESTED: TestedMembers = TestedMembers {
+    members: BTreeMap::new(),
+};
+
+impl TestedMembers {
+    fn of(tested: &Option<Arc<TestedMembers>>) -> &TestedMembers {
+        tested.as_deref().unwrap_or(&NO_TESTED)
+    }
+
+    /// Add a member that passed, for the members after it.
+    pub fn push(&mut self, tx: Arc<Transaction>) {
+        let txid = tx.compute_txid();
+        let parents: BTreeSet<Txid> = tx
+            .input
+            .iter()
+            .map(|i| i.previous_output.txid)
+            .filter(|p| self.members.contains_key(p))
+            .collect();
+        self.members.insert(txid, TestedMember { tx, parents });
+    }
+
+    fn contains(&self, txid: &Txid) -> bool {
+        self.members.contains_key(txid)
+    }
+
+    /// Some member spends an output of `parent`, a pool tx or a member.
+    fn has_child(&self, parent: &Txid) -> bool {
+        self.members
+            .values()
+            .any(|m| m.tx.input.iter().any(|i| i.previous_output.txid == *parent))
+    }
+
+    /// Member `txid` spends another member or a pool tx.
+    fn spends_unconfirmed(&self, txid: &Txid, graph: &TxGraph) -> bool {
+        self.members.get(txid).is_some_and(|m| {
+            !m.parents.is_empty()
+                || m.tx
+                    .input
+                    .iter()
+                    .any(|i| graph.contains(&i.previous_output.txid))
+        })
+    }
+
+    fn body(&self, txid: &Txid) -> Option<&Transaction> {
+        self.members.get(txid).map(|m| m.tx.as_ref())
+    }
+
+    /// Output `op` of a tested member, or `None` when no member created it.
+    fn output(&self, op: &OutPoint) -> Result<Option<TxOut>, AcceptError> {
+        let Some(m) = self.members.get(&op.txid) else {
+            return Ok(None);
+        };
+        match m.tx.output.get(op.vout as usize) {
+            Some(out) => Ok(Some(out.clone())),
+            None => Err(AcceptError::MissingPrevout(*op)),
+        }
+    }
 }
 
 /// BIP 431 sibling eviction for one admit. Core allows it only for a tx
@@ -581,6 +728,8 @@ struct AdmitInputs {
 pub struct ConflictScan {
     pub direct_conflicts: BTreeSet<Txid>,
     pub parent_txids: BTreeSet<Txid>,
+    /// Parents that are [`TestedMembers`].
+    pub tested_parents: BTreeSet<Txid>,
 }
 
 #[doc(hidden)]
@@ -657,6 +806,9 @@ pub struct ActiveMempool {
     pub trust_kept: HashSet<Txid>,
     /// The chain enforces BIP 54 ([`Self::set_enforce_bip54`]).
     pub enforce_bip54: bool,
+    /// Live members an admit committed and may still take back, with the
+    /// admits that hold each one. See [`Self::is_tentative`].
+    tentative: std::collections::HashMap<Txid, Vec<u64>>,
     sequence: PoolSequence,
 }
 
@@ -699,6 +851,52 @@ impl ActiveMempool {
     pub fn take_undone_replacements(&mut self) -> Vec<Transaction> {
         self.undone_accept_secs.clear();
         std::mem::take(&mut self.undone_replacements)
+    }
+
+    /// `admit` committed `txid` and may still take it back: a package or a
+    /// 1p1c pair.
+    pub fn hold_tentative(&mut self, txid: Txid, admit: u64) {
+        let held_by = self.tentative.entry(txid).or_default();
+        if !held_by.contains(&admit) {
+            held_by.push(admit);
+        }
+    }
+
+    /// `admit` is done. Its members still in the pool stay.
+    pub fn settle_tentative(&mut self, admit: u64) {
+        self.tentative.retain(|_, held_by| {
+            held_by.retain(|a| *a != admit);
+            !held_by.is_empty()
+        });
+    }
+
+    /// Taking a tentative parent back takes its spenders with it, so a
+    /// spender just committed is held by the parent's admits too.
+    fn inherit_tentative(&mut self, txid: Txid, tx: &Transaction) {
+        if self.tentative.is_empty() {
+            return;
+        }
+        let admits: Vec<u64> = tx
+            .input
+            .iter()
+            .filter_map(|i| self.tentative.get(&i.previous_output.txid))
+            .flatten()
+            .copied()
+            .collect();
+        for admit in admits {
+            self.hold_tentative(txid, admit);
+        }
+    }
+
+    /// `txid` was committed by an admit that has not settled, so it may
+    /// still leave. A mark outlives its removal until that admit settles.
+    pub fn is_tentative(&self, txid: &Txid) -> bool {
+        self.tentative.contains_key(txid)
+    }
+
+    /// Unsettled admits that still hold at least one txid.
+    pub fn tentative_len(&self) -> usize {
+        self.tentative.len()
     }
 }
 
@@ -825,6 +1023,7 @@ impl ActiveMempool {
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
             enforce_bip54: false,
+            tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
         })
     }
@@ -964,8 +1163,14 @@ impl ActiveMempool {
 
     /// Compact durable storage (drop DEAD holes) and rebuild RAM graph.
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
-        let (live, body_len) = self.store.compact()?;
+        let compacted = self.store.compact();
+        // The store adopts its packed images before the last fallible steps
+        // (reopen and meta). Rebuild from the slots it now reports on either
+        // outcome; an earlier failure reloads the unchanged image. Returning
+        // with the old graph and packed store is what let a later removal
+        // mark the wrong slot.
         let loaded = self.store.load_live_txs()?;
+        let live = loaded.len() as u32;
         // The same entries in new slots: each keeps the sequence its insert took.
         let live_seq = |txid: &Txid| self.graph.get(txid).map_or(0, |e| e.seq);
         let mut ingested = Self::ingest_loaded(loaded, live_seq);
@@ -987,7 +1192,7 @@ impl ActiveMempool {
         self.vin_aux = ingested.vin_aux;
         self.trust_kept = ingested.trust_kept;
         self.store.set_live_count(live);
-        Ok((live, body_len))
+        compacted
     }
 
     #[doc(hidden)]
@@ -1136,9 +1341,10 @@ impl ActiveMempool {
                 report_orphans,
                 min_relay,
                 waive,
+                sibling_eviction,
+                tested: None,
             },
         )?;
-        prep.sibling_eviction = sibling_eviction;
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
         let script_res = verify_tx_scripts(tx, prep.prevouts.clone());
@@ -1203,13 +1409,19 @@ impl ActiveMempool {
         txid: Txid,
         tx: &Transaction,
         chain_coins: &[Option<Coin>],
+        tested: &TestedMembers,
     ) -> Result<ConflictScan, AcceptError> {
         let mut scan = ConflictScan {
             direct_conflicts: BTreeSet::new(),
             parent_txids: BTreeSet::new(),
+            tested_parents: BTreeSet::new(),
         };
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
+            if tested.contains(&op.txid) {
+                scan.tested_parents.insert(op.txid);
+                continue;
+            }
             if let Some(creator) = self.note_conflict_and_parent(txid, op, Some(&mut scan))? {
                 if !self.bodies.contains_key(&creator) {
                     return Err(AcceptError::Durable("parent body missing".into()));
@@ -1237,31 +1449,36 @@ impl ActiveMempool {
             report_orphans,
             min_relay,
             waive,
+            sibling_eviction,
+            tested,
         } = opts;
+        check_transaction(tx, waive)?;
         let check_tx = |r: Result<(), rbitcoin_consensus::ConsensusError>| {
             r.map_err(|e| {
                 AcceptError::CheckTransaction(rbitcoin_consensus::block_reject_reason(&e))
             })
         };
-        let base_size = tx.base_size();
-        check_tx(rbitcoin_consensus::block::check_tx_shape(tx, base_size))?;
-        if self.enforce_bip54 && rbitcoin_consensus::block::reject_bip54_tx_size(base_size).is_err()
-        {
-            return Err(AcceptError::CheckTransaction("txn-size-64".into()));
-        }
-        let txid = tx.compute_txid();
-        // Core CheckTransaction: repeated inputs after the outputs and before
-        // null prevouts, and before any value sum (Finding 011: phantom fee).
-        if tx.input.len() >= 2 {
-            let mut seen = BTreeSet::new();
-            if !tx.input.iter().all(|inp| seen.insert(inp.previous_output)) {
-                return Err(duplicate_inputs(waive, txid));
-            }
-        }
         if tx.is_coinbase() {
             return Err(AcceptError::Coinbase);
         }
-        check_tx(rbitcoin_consensus::block::reject_null_prevouts(tx))?;
+        // A 64-byte tx has one input, so `check_transaction` cannot refuse it
+        // first. A coinbase is `coinbase` before its size (Core `PreChecks`).
+        if self.enforce_bip54
+            && rbitcoin_consensus::block::reject_bip54_tx_size(tx.base_size()).is_err()
+        {
+            return Err(AcceptError::CheckTransaction("txn-size-64".into()));
+        }
+        // What needs only the tx and the tip comes before the pool and the
+        // coins (Core `PreChecks`).
+        let weight = tx.weight().to_wu();
+        if let PolicyResult::NonStandard(s) = policy::check_libre_shape(tx, weight) {
+            return Err(AcceptError::Policy(s));
+        }
+        let trust_final = match check_final_at_tip(tx, tip) {
+            Ok(()) => None,
+            Err(err) => kept_trust_structural(waive, err)?,
+        };
+        let txid = tx.compute_txid();
         let wtxid = tx.compute_wtxid();
         if let Some(live) = self.graph.get(&txid) {
             if live.wtxid == wtxid {
@@ -1271,16 +1488,31 @@ impl ActiveMempool {
             // mempool_accept_wtxid.py).
             return Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool"));
         }
+        // A package dry run may not replace (Core `m_allow_replacement`). Every
+        // input is asked before any resolves, as Core asks before the coins.
+        if tested.is_some()
+            && tx
+                .input
+                .iter()
+                .any(|i| self.graph.conflict_txid(&i.previous_output).is_some())
+        {
+            return Err(AcceptError::Policy("bip125-replacement-disallowed"));
+        }
         let AdmitInputs {
             prevouts,
             chain_coins,
             input_value,
             utxo_us,
-        } = self.collect_admit_inputs(tx, txid, utxos, report_orphans)?;
+        } =
+            self.collect_admit_inputs(tx, txid, utxos, report_orphans, TestedMembers::of(&tested))?;
 
-        let trust_structural = match check_mempool_structural(tx, &chain_coins, tip) {
-            Ok(()) => None,
-            Err(err) => kept_trust_structural(waive, err)?,
+        // A trusted session keeps one structural fault, and the rest go unasked.
+        let trust_structural = match trust_final {
+            Some(err) => Some(err),
+            None => match check_coin_locks(tx, &chain_coins, tip) {
+                Ok(()) => None,
+                Err(err) => kept_trust_structural(waive, err)?,
+            },
         };
 
         if self.enforce_bip54 {
@@ -1293,14 +1525,13 @@ impl ActiveMempool {
         let sigop_cost = block_fit_sigop_cost(tx, &prevouts, self.graph.block_reserved_sigops())?;
 
         let fee_sat = checked_fee_sat(tx, input_value)?;
-        let weight = tx.weight().to_wu();
         let admit_fee = (i128::from(fee_sat).saturating_add(i128::from(fee_delta))).max(0) as u64;
 
         let floor = self.mempool_min_fee_sat_kvb();
         let min_relay = min_relay.unwrap_or(floor);
-        // Standardness on raw weight; the fee floor on sigop-adjusted vsize.
+        // The fee rules on raw weight; the fee floor on sigop-adjusted vsize.
         if let PolicyResult::NonStandard(s) =
-            policy::check_libre_admission_at(tx, fee_sat, fee_delta, weight, 0)
+            policy::check_libre_fees_at(tx, fee_sat, fee_delta, weight, 0)
         {
             return Err(AcceptError::Policy(s));
         }
@@ -1316,7 +1547,7 @@ impl ActiveMempool {
             .as_ref()
             .map(|err| vec![err.mempool_reject_reason()]);
 
-        Ok(PreparedAdmit {
+        let prep = PreparedAdmit {
             txid,
             wtxid,
             fee_sat,
@@ -1330,8 +1561,16 @@ impl ActiveMempool {
             restoring: false,
             trust_warn,
             keep_mark: false,
-            sibling_eviction: SiblingEviction::Off,
-        })
+            sibling_eviction,
+            tested,
+        };
+        // Core checks the cluster limits in PreChecks and runs
+        // `ReplacementChecks` right after it, both before scripts. A
+        // replacement that underpays, or a tx that would overfill its
+        // cluster, costs no script verification. The commit runs the same
+        // plan again under the write lock.
+        self.plan_after_script(tx, &prep)?;
+        Ok(prep)
     }
 
     fn collect_admit_inputs(
@@ -1340,6 +1579,7 @@ impl ActiveMempool {
         txid: Txid,
         utxos: &impl UtxoProvider,
         report_orphans: bool,
+        tested: &TestedMembers,
     ) -> Result<AdmitInputs, AcceptError> {
         let t_utxo = Instant::now();
         let mut prevouts: Vec<TxOut> = Vec::with_capacity(tx.input.len());
@@ -1348,6 +1588,12 @@ impl ActiveMempool {
         let mut input_value = 0u64;
         for inp in &tx.input {
             let op = inp.previous_output;
+            if let Some(txout) = tested.output(&op)? {
+                input_value = input_value.saturating_add(txout.value.to_sat());
+                prevouts.push(txout);
+                chain_coins.push(None);
+                continue;
+            }
             let mempool_parent = self.note_conflict_and_parent(txid, op, None)?;
             let (txout, chain_coin) = if let Some(creator) = mempool_parent {
                 let parent_tx = self
@@ -1361,6 +1607,9 @@ impl ActiveMempool {
             } else {
                 match utxos.chain_prevout(&op) {
                     ChainPrevout::Unspent(coin) => (coin.txout.clone(), Some(coin)),
+                    ChainPrevout::KnownUnavailable if chain_holds_tx(txid, utxos) => {
+                        return Err(AcceptError::Policy("txn-already-known"));
+                    }
                     ChainPrevout::KnownUnavailable => {
                         return Err(AcceptError::MissingPrevout(op));
                     }
@@ -1399,10 +1648,6 @@ impl ActiveMempool {
             return AcceptError::MissingPrevout(op);
         }
         if report_orphans {
-            match policy::check_libre_shape(tx, tx.weight().to_wu()) {
-                policy::PolicyResult::Standard => {}
-                policy::PolicyResult::NonStandard(s) => return AcceptError::Policy(s),
-            }
             return AcceptError::Orphaned {
                 txid,
                 missing: missing_parents,
@@ -1516,6 +1761,20 @@ impl ActiveMempool {
         if self.store.body_compaction_due()? {
             let _ = self.maybe_compact()?;
         }
+        let committed = self.insert_after_script(&body, prep, trim);
+        if let Ok(r) = &committed {
+            self.inherit_tentative(r.txid, tx);
+        }
+        committed
+    }
+
+    fn insert_after_script(
+        &mut self,
+        body: &Arc<Transaction>,
+        prep: PreparedAdmit,
+        trim: bool,
+    ) -> Result<AcceptResult, AcceptError> {
+        let tx: &Transaction = body;
         let began = self.sequence.next();
         // The sequence the candidate's insert took, once it is in the graph.
         let mut admitted = None;
@@ -1614,7 +1873,7 @@ impl ActiveMempool {
         self.graph.insert(entry, tx);
         let seq = self.sequence.advance();
         admitted = Some(seq);
-        self.bodies.insert(txid, body);
+        self.bodies.insert(txid, Arc::clone(body));
         self.vin_aux.insert(txid, aux);
 
         // Core `TrimToSize` does not spare the new tx: when it is the worst
@@ -1771,6 +2030,18 @@ impl ActiveMempool {
         Ok(())
     }
 
+    fn parent_body<'a>(
+        &'a self,
+        id: &Txid,
+        tested: &'a TestedMembers,
+    ) -> Result<&'a Transaction, AcceptError> {
+        self.bodies
+            .get(id)
+            .map(|b| b.as_ref())
+            .or_else(|| tested.body(id))
+            .ok_or_else(|| AcceptError::Durable("parent body missing".into()))
+    }
+
     /// BIP 431 TRUC, as Core `SingleTRUCChecks`. `Ok(Some(sibling))` is a
     /// second child whose only violation is the one-child limit, and whose
     /// sibling can be evicted: the parent's only descendant, with no other
@@ -1783,14 +2054,12 @@ impl ActiveMempool {
         tx: &Transaction,
         vsize: u64,
         scan: &ConflictScan,
+        tested: &TestedMembers,
     ) -> Result<Option<Txid>, AcceptError> {
         const VIOLATION: AcceptError = AcceptError::Policy("TRUC-violation");
         let is_truc = tx.version.0 == policy::TRUC_VERSION;
-        for id in &scan.parent_txids {
-            let body = self
-                .bodies
-                .get(id)
-                .ok_or_else(|| AcceptError::Durable("parent body missing".into()))?;
+        for id in scan.parent_txids.iter().chain(&scan.tested_parents) {
+            let body = self.parent_body(id, tested)?;
             if (body.version.0 == policy::TRUC_VERSION) != is_truc {
                 return Err(VIOLATION);
             }
@@ -1798,17 +2067,29 @@ impl ActiveMempool {
         if !is_truc {
             return Ok(None);
         }
-        if vsize > policy::TRUC_MAX_VSIZE || scan.parent_txids.len() > 1 {
+        if vsize > policy::TRUC_MAX_VSIZE || scan.parent_txids.len() + scan.tested_parents.len() > 1
+        {
             return Err(VIOLATION);
         }
-        let Some(parent) = scan.parent_txids.first() else {
+        let Some(parent) = scan.parent_txids.first().or(scan.tested_parents.first()) else {
             return Ok(None);
         };
+        // A dry run evicts no tested member, so a tested sibling is one too many.
+        if vsize > policy::TRUC_CHILD_MAX_VSIZE || tested.has_child(parent) {
+            return Err(VIOLATION);
+        }
+        if scan.tested_parents.contains(parent) {
+            return if tested.spends_unconfirmed(parent, &self.graph) {
+                Err(VIOLATION)
+            } else {
+                Ok(None)
+            };
+        }
         let entry = self
             .graph
             .get(parent)
             .ok_or_else(|| AcceptError::Durable("parent entry missing".into()))?;
-        if !entry.parents.is_empty() || vsize > policy::TRUC_CHILD_MAX_VSIZE {
+        if !entry.parents.is_empty() {
             return Err(VIOLATION);
         }
         let child_replaced = entry
@@ -1842,12 +2123,10 @@ impl ActiveMempool {
         &self,
         tx: &Transaction,
         scan: &ConflictScan,
+        tested: &TestedMembers,
     ) -> Result<(), AcceptError> {
-        for id in &scan.parent_txids {
-            let body = self
-                .bodies
-                .get(id)
-                .ok_or_else(|| AcceptError::Durable("parent body missing".into()))?;
+        for id in scan.parent_txids.iter().chain(&scan.tested_parents) {
+            let body = self.parent_body(id, tested)?;
             let unspent = policy::dust_vouts(body).any(|vout| {
                 let dust = OutPoint { txid: *id, vout };
                 !tx.input.iter().any(|i| i.previous_output == dust)
@@ -1874,14 +2153,20 @@ impl ActiveMempool {
             return Err(AcceptError::Policy("txn-same-nonwitness-data-in-mempool"));
         }
 
-        let scan = self.scan_conflicts_and_parents(txid, tx, &prep.chain_coins)?;
+        let tested = TestedMembers::of(&prep.tested);
+        let scan = self.scan_conflicts_and_parents(txid, tx, &prep.chain_coins, tested)?;
+        // A package dry run may not replace. Prepare asks before the coins;
+        // this asks again after scripts, when a conflict may have arrived.
+        if prep.tested.is_some() && !scan.direct_conflicts.is_empty() {
+            return Err(AcceptError::Policy("bip125-replacement-disallowed"));
+        }
 
         let fee_sat = prep.fee_sat;
         let weight =
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
         let admit_fee =
             (i128::from(fee_sat).saturating_add(i128::from(prep.fee_delta))).max(0) as u64;
-        let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan)? {
+        let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {
                     SiblingEviction::Off => false,
@@ -1898,7 +2183,7 @@ impl ActiveMempool {
             Some(_) => return Err(AcceptError::Policy("TRUC-violation")),
             None => None,
         };
-        self.check_ephemeral_spends(tx, &scan)?;
+        self.check_ephemeral_spends(tx, &scan, tested)?;
 
         // The sibling joins the replaced set and pays for it like any
         // conflict (Core adds it to `m_conflicts`).
@@ -1906,6 +2191,18 @@ impl ActiveMempool {
         direct_conflicts.extend(sibling);
         let conflict_set = if !direct_conflicts.is_empty() {
             let direct: Vec<Txid> = direct_conflicts.iter().copied().collect();
+            // Core rule 5 (`GetEntriesForConflicts`): at most 100 distinct
+            // conflicting clusters, before the conflict set is walked.
+            if self
+                .graph
+                .clusters_exceed(&direct, MAX_REPLACEMENT_CANDIDATES)
+            {
+                return Err(AcceptError::Policy(if sibling.is_some() {
+                    "too many potential replacements (including sibling eviction)"
+                } else {
+                    "too many potential replacements"
+                }));
+            }
             let set = self.graph.conflict_set(&direct);
             let (old_fee, old_weight) = self.graph.set_fee_weight(&set);
             let (direct_fee, direct_weight) = self
@@ -1938,18 +2235,23 @@ impl ActiveMempool {
         };
         let parent_txids = scan.parent_txids;
         // Cluster limits count raw weight (Libre): at 20 B/sigop an adjusted
-        // cap would reject any tx above ~20,200 sigop cost.
-        let (n_members, base_w) = self
-            .graph
-            .connected_weight_except(&parent_txids, &conflict_set);
-        let combined_w = base_w.saturating_add(prep.weight);
-        if n_members + 1 > self.graph.cluster_count_limit()
-            || combined_w.saturating_add(3) / 4 > self.graph.cluster_vsize_limit()
-        {
-            return Err(AcceptError::ClusterTooLarge {
-                count: n_members + 1,
-                weight: combined_w,
-            });
+        // cap would reject any tx above ~20,200 sigop cost. A package dry run
+        // (tested members present) leaves the cap to the check after its
+        // walk, which counts every member that passed its checks before
+        // scripts and asks before scripts and `maxfeerate`, as Core does.
+        if prep.tested.is_none() {
+            let (n_members, base_w) = self
+                .graph
+                .connected_weight_except(&parent_txids, &conflict_set);
+            let combined_w = base_w.saturating_add(prep.weight);
+            if n_members + 1 > self.graph.cluster_count_limit()
+                || combined_w.saturating_add(3) / 4 > self.graph.cluster_vsize_limit()
+            {
+                return Err(AcceptError::ClusterTooLarge {
+                    count: n_members + 1,
+                    weight: combined_w,
+                });
+            }
         }
         // Parents of the direct conflicts only, not their ancestor closure.
         // After the cap, so an over-size cluster is `too-large-cluster`.
@@ -2123,18 +2425,27 @@ impl ActiveMempool {
                 return Err(AcceptError::Duplicate(id));
             }
         }
-        // `seen` still holds this tx and every tx after it. An input that
-        // names one of those txids spends a parent that is not earlier in
-        // the package, including a tx that spends its own txid.
-        for tx in txs {
-            for inp in &tx.input {
-                if seen.contains(&inp.previous_output.txid) {
-                    return Err(AcceptError::PackageNotTopo);
-                }
-            }
-            seen.remove(&tx.compute_txid());
+        if !Self::package_is_sorted(txs) {
+            return Err(AcceptError::PackageNotTopo);
         }
         Ok(())
+    }
+
+    /// Core `IsTopoSortedPackage`: no member spends itself or a member
+    /// listed after it.
+    pub fn package_is_sorted(txs: &[Transaction]) -> bool {
+        let mut later: BTreeSet<_> = txs.iter().map(|tx| tx.compute_txid()).collect();
+        for tx in txs {
+            if tx
+                .input
+                .iter()
+                .any(|inp| later.contains(&inp.previous_output.txid))
+            {
+                return false;
+            }
+            later.remove(&tx.compute_txid());
+        }
+        true
     }
 
     /// Core `IsChildWithParentsTree`: the last tx spends every other package
@@ -2452,6 +2763,8 @@ impl ActiveMempool {
                 report_orphans: false,
                 min_relay: Some(0),
                 waive,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )?;
         prep.keep_mark = waive;
@@ -2541,9 +2854,12 @@ impl ActiveMempool {
     }
 
     /// Durable remove one live tx (confirm / RBF / eviction).
+    ///
+    /// An `Err` from the death mark comes back after the graph entry is
+    /// gone. The death stays queued, and the next persist publishes it.
     pub fn remove_txid(&mut self, txid: &Txid, removal: Removal) -> Result<(), AcceptError> {
         self.unlink_txid(txid, removal)?;
-        let _ = self.store.sync_deaths();
+        self.store.sync_deaths()?;
         Ok(())
     }
 

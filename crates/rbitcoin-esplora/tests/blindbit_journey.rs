@@ -33,7 +33,7 @@ async fn blindbit_v1_routes_serve_the_thin_tweak_index() {
             version: 2,
             locktime: 0,
             input_count: 1,
-            output_count: 2,
+            output_count: 3,
         },
         inputs: vec![InputRecord {
             prev_txid: cb0_txid,
@@ -48,6 +48,9 @@ async fn blindbit_v1_routes_serve_the_thin_tweak_index() {
         outputs: vec![
             OutputRecord::unspent(600, p2tr(&key_small)),
             OutputRecord::unspent(200_000, p2tr(&key_big)),
+            // OP_TRUE, not P2TR: /utxos/1 stays two rows. 49 BTC so
+            // forward-tx can exceed the 0.10 BTC/kvB cap.
+            OutputRecord::unspent(49_0000_0000, vec![0x51]),
         ],
     };
     let fk1 = q.connect_block(Height(1), &h1, &[cb1, elig]).unwrap();
@@ -248,9 +251,38 @@ async fn blindbit_v1_routes_serve_the_thin_tweak_index() {
     let low_body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&low) }).to_string();
     let (st, resp) = http_post(addr, "/blindbit/v1/forward-tx", low_body.as_bytes()).await;
     assert_eq!(st, 400, "{resp}");
-    assert!(serde_json::from_str::<Value>(&resp).unwrap()["error"].is_string(), "{resp}");
+    let err: Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        err["error"],
+        json!(r#"sendrawtransaction RPC error: {"code":-26,"message":"insufficient fee"}"#),
+        "{resp}"
+    );
     assert!(!hub.contains(&low.compute_txid()));
     assert!(hub.contains(&fwd.compute_txid()));
+    let mut bad_version = fwd.clone();
+    bad_version.version = bitcoin::transaction::Version::non_standard(4);
+    let body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&bad_version) }).to_string();
+    let (st, resp) = http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await;
+    assert_eq!(st, 400, "{resp}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&resp).unwrap()["error"],
+        json!(r#"sendrawtransaction RPC error: {"code":-26,"message":"version"}"#),
+        "{resp}"
+    );
+    let mut over_max = fwd.clone();
+    over_max.input[0].previous_output = bitcoin::OutPoint {
+        txid: bitcoin::Txid::from_byte_array(elig_txid),
+        vout: 2,
+    };
+    over_max.output[0].value = bitcoin::Amount::from_sat(1);
+    let body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&over_max) }).to_string();
+    let (st, resp) = http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await;
+    assert_eq!(st, 400, "{resp}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&resp).unwrap()["error"],
+        json!(r#"sendrawtransaction RPC error: {"code":-25,"message":"Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)"}"#),
+        "{resp}"
+    );
     for bad in [&b"not json"[..], br#"{"data":"zz"}"#, br#"{"data":"00"}"#] {
         let (st, resp) = http_post(addr, "/blindbit/v1/forward-tx", bad).await;
         assert_eq!(st, 400, "{resp}");
@@ -447,17 +479,21 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
     cfg.blindbit_max_inflight = MAX;
     // One listener slot beyond what BlindBit can hold.
     cfg.limits.max_connections = MAX + 1;
-    let handle = run_esplora(cfg, Arc::new(q), None)
+    // Held requests wait on the one store permit the test holds, inside
+    // their handler, so they keep their BlindBit permit and listener slot.
+    // A stalled body would not: it is read before the request is admitted.
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
     let addr = handle.local_addr;
 
-    // A forward-tx whose body never arrives holds its slot in the extractor.
     let mut held = Vec::new();
     for _ in 0..MAX {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = "POST /blindbit/v1/forward-tx HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-                   Content-Type: application/json\r\nContent-Length: 64\r\n\r\n";
+        let req = "GET /blindbit/v1/tweaks/0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         stream.write_all(req.as_bytes()).await.unwrap();
         held.push(stream);
     }
@@ -470,7 +506,7 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
         let left = deadline.saturating_duration_since(Instant::now());
         assert!(
             !left.is_zero(),
-            "forward-tx did not take a BlindBit permit (held={} waiting={} arrived={} holding={})",
+            "a held ask did not take a BlindBit permit (held={} waiting={} arrived={} holding={})",
             handle.blindbit.held(),
             handle.blindbit.waiting(),
             handle.admit.arrived(),
@@ -478,7 +514,7 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
         );
         if tokio::time::timeout(left, notified).await.is_err() {
             panic!(
-                "forward-tx did not take a BlindBit permit (held={} waiting={} arrived={} holding={})",
+                "a held ask did not take a BlindBit permit (held={} waiting={} arrived={} holding={})",
                 handle.blindbit.held(),
                 handle.blindbit.waiting(),
                 handle.admit.arrived(),
@@ -516,20 +552,13 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
         }
     }
     assert_eq!(queued.len(), 3, "a full BlindBit limit makes the next asks wait");
-    // The listener's last slot is free only if the queued asks hold none.
-    let (st, _) = tokio::time::timeout(
-        Duration::from_millis(1000),
-        http_get(addr, "/blocks/tip/height"),
-    )
-    .await
-    .expect("asks queued on BlindBit hold no listener slot");
-    assert_eq!(st, 200);
-    // A stalled POST /tx takes that last slot. The held BlindBit bodies hold
-    // the rest, so a GET waits: the two routers share one limit. The POST has
-    // to be holding before the GET starts, or the GET is served on the free
-    // slot and the queue counter never moves.
+    // The listener's last slot is free only if the queued asks hold none:
+    // a GET /blocks takes it, then waits on the store. The held BlindBit
+    // asks hold the rest, so the next GET waits: the two routers share one
+    // limit. It has to be holding before that GET starts, or the GET is
+    // served on the free slot and the queue counter never moves.
     let mut spare = TcpStream::connect(addr).await.unwrap();
-    let req = "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 64\r\n\r\n";
+    let req = "GET /blocks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     let arrived = handle.admit.arrived();
     spare.write_all(req.as_bytes()).await.unwrap();
     let slots = MAX + 1;
@@ -542,7 +571,7 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             panic!(
-                "stalled POST did not take the last listener slot (arrived={} holding={} waiting={})",
+                "asks queued on BlindBit hold a listener slot (arrived={} holding={} waiting={})",
                 handle.admit.arrived(),
                 handle.admit.holding(),
                 handle.admit.waiting()
@@ -572,24 +601,62 @@ async fn blindbit_v1_routes_share_one_inflight_limit() {
         }
         let _ = tokio::time::timeout(left, notified).await;
     }
-    drop(spare);
+    // Releasing the store lets the held requests finish; the freed slots
+    // serve the waiting GET and the first queued ask.
+    drop(store);
     let (st, _) = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
-        .expect("the freed slot serves the waiting GET")
+        .expect("a freed slot serves the waiting GET")
         .unwrap();
     assert_eq!(st, 200);
-    drop(held.pop());
     let (st, body) = tokio::time::timeout(Duration::from_secs(10), queued.remove(0))
         .await
         .expect("a freed slot serves the first waiting ask")
         .unwrap();
     assert_eq!(st, 200, "{body}");
+    drop(spare);
     drop(held);
     handle.shutdown().await;
 }
 
+/// A `forward-tx` whose body has not arrived holds no BlindBit permit: the
+/// body is read before that permit is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_forward_tx_body_holds_no_blindbit_permit() {
+    let (_dir, q) = temp_query("blindbit-stalled-body");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let fk0 = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    q.put_sp_tweaks_block(Height(0), fk0, &[None]).unwrap();
+    let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    cfg.blindbit_max_inflight = 1;
+    let handle = run_esplora(cfg, Arc::new(q), None)
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(
+            b"POST /blindbit/v1/forward-tx HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/json\r\nContent-Length: 64\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (st, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        http_get(addr, "/blindbit/v1/tweak-index/0"),
+    )
+    .await
+    .expect("a stalled upload does not hold the only BlindBit permit");
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(handle.blindbit.held(), 0);
+    drop(stalled);
+    handle.shutdown().await;
+}
+
 /// A client that leaves while queued on BlindBit is no longer waiting.
-/// The permit stays with the forward-tx that holds it.
+/// The permit stays with the ask that holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_blindbit_waiter_clears_waiting() {
     let (_dir, q) = temp_query("blindbit-drop-waiter");
@@ -600,16 +667,18 @@ async fn dropped_blindbit_waiter_clears_waiting() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.blindbit_max_inflight = 1;
     cfg.limits.max_connections = 2;
-    let handle = run_esplora(cfg, Arc::new(q), None)
+    // The held ask waits on the one store permit the test holds, inside its
+    // handler, so it keeps its BlindBit permit.
+    q.set_api_read_budget(1);
+    let q = Arc::new(q);
+    let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
     let addr = handle.local_addr;
 
     let mut held = TcpStream::connect(addr).await.unwrap();
-    held.write_all(
-        b"POST /blindbit/v1/forward-tx HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-          Content-Type: application/json\r\nContent-Length: 64\r\n\r\n",
-    )
+    held.write_all(b"GET /blindbit/v1/tweaks/0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     .await
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -619,9 +688,9 @@ async fn dropped_blindbit_waiter_clears_waiting() {
             break;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "forward-tx did not take a BlindBit permit");
+        assert!(!left.is_zero(), "the held ask did not take a BlindBit permit");
         if tokio::time::timeout(left, notified).await.is_err() {
-            panic!("forward-tx did not take a BlindBit permit");
+            panic!("the held ask did not take a BlindBit permit");
         }
     }
     let before = handle.blindbit.waiting();
@@ -674,7 +743,12 @@ async fn dropped_blindbit_waiter_clears_waiting() {
 
 /// A forward-tx keeps its permit until the admit returns, not until the
 /// request ends: one that times out mid-admit still fills the limit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// Both 408s are the 1 s request timeout, which the config cannot lower. The
+/// clock pauses once the admit holds the permit, so tokio advances to each
+/// timeout instead of waiting it out. `pause` needs the current-thread
+/// runtime; the admit and the lock holder are OS threads.
+#[tokio::test]
 async fn blindbit_forward_tx_holds_its_permit_through_the_admit() {
     use bitcoin::hashes::Hash;
 
@@ -726,12 +800,23 @@ async fn blindbit_forward_tx_holds_its_permit_through_the_admit() {
         }],
     };
     let body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&tx) }).to_string();
-    let (st, _) = http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await;
+    let post =
+        tokio::spawn(async move { http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await });
+    // Pause only once the handler has taken the permit, so the timeout
+    // cannot fire before the admit starts.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.blindbit.held() == 0 {
+        assert!(Instant::now() < deadline, "forward-tx never took the permit");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::pause();
+    let (st, _) = post.await.unwrap();
     assert_eq!(st, 408, "the admit is stalled on the pool lock");
 
     // The admit is still running, so the one permit is still taken.
     let (st, _) = http_get(addr, "/blindbit/v1/tweak-index/0").await;
     assert_eq!(st, 408, "a timed-out forward-tx still holds its permit");
+    tokio::time::resume();
 
     release_tx.send(()).unwrap();
     locker.join().unwrap();

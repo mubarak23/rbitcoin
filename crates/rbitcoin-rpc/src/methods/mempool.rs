@@ -1,8 +1,12 @@
 use super::*;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
-use rbitcoin_net::{MempoolHub, QueryUtxoProvider, Removal, UtxoProvider};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
+use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
+use rbitcoin_net::{
+    package_has_conflicts, submit_tx_version_nonstandard, MempoolHub, TestAcceptRow,
+    TestAcceptVerdict,
+};
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
 use serde_json::{json, Value};
@@ -281,7 +285,8 @@ const RAW_TX_NOT_FOUND: &str =
     "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.";
 const RAW_TX_NOT_IN_BLOCK: &str =
     "No such transaction found in the provided block. Use gettransaction for wallet transactions.";
-const RAW_TX_PRUNED: &str = "Transaction not available (pruned data)";
+const RAW_TX_PRUNED: &str = "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.";
+const RAW_TX_BLOCK_UNAVAILABLE: &str = "Block not available";
 
 fn raw_tx_verbosity(params: &RpcParams) -> Result<u32, Value> {
     match params
@@ -437,7 +442,7 @@ pub(crate) fn raw_tx_prevouts(
             "scriptPubKey": script_pubkey_json(&ScriptBuf::from_bytes(out.script), net),
         }));
     }
-    let fee = tx_output_sum_sat(tx)
+    let fee = rbitcoin_net::tx_output_sum_sat(tx)
         .and_then(|out_sum| in_sum.checked_sub(out_sum))
         .and_then(|fee| i64::try_from(fee).ok())
         .ok_or_else(undo_unreadable)?;
@@ -553,13 +558,18 @@ fn getrawtransaction_in_block(
     hash: [u8; 32],
 ) -> Result<Value, Value> {
     let block = raw_tx_block(ctx, hash)?;
+    if let Some(height) = block.height {
+        ctx.query
+            .require_seqsigwit_at(Height(height))
+            .map_err(|e| map_query(e, ERR_MISC, RAW_TX_BLOCK_UNAVAILABLE))?;
+    }
     let Some(fk) = fk_in_block(ctx, &block.fks, &want)? else {
         return Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_NOT_IN_BLOCK));
     };
     let tx = ctx
         .query
         .reconstruct_tx(fk)
-        .map_err(|e| map_query(e, RAW_TX_PRUNED))?;
+        .map_err(|e| map_query(e, ERR_MISC, RAW_TX_BLOCK_UNAVAILABLE))?;
     if verbosity == 0 {
         return Ok(json!(serialize_hex(&tx)));
     }
@@ -615,7 +625,7 @@ pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<R
     let tx = ctx
         .query
         .reconstruct_tx(fk)
-        .map_err(|e| map_query(e, RAW_TX_PRUNED))?;
+        .map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?;
     Ok(Some(RawTxHit::Chain { tx, fk }))
 }
 
@@ -715,9 +725,6 @@ fn confirmed_tx_header(
     Ok(Some((header, height, tip.0)))
 }
 
-/// Default RPC-submit cap: Core 0.10 BTC/kvB, in sat/kvB. `0` is unlimited.
-#[doc(hidden)]
-pub const DEFAULT_MAX_RAW_TX_FEE_SAT_KVB: u64 = 10_000_000;
 /// Core `ParseFeeRate`: a `maxfeerate` of 1 BTC/kvB or more is refused.
 #[doc(hidden)]
 pub const MAX_ALLOWED_FEERATE_SAT_KVB: u64 = 100_000_000;
@@ -852,140 +859,12 @@ pub fn opt_maxfeerate_sat_kvb(params: &RpcParams, index: usize) -> Result<u64, V
     }
 }
 
-#[doc(hidden)]
-pub use rbitcoin_consensus::policy::{fee_exceeds_max, feerate_exceeds_max};
-
-#[doc(hidden)]
-pub fn prevout_txout(ctx: &RpcContext, op: &OutPoint) -> Option<TxOut> {
-    if let Some(mp) = ctx.mempool.as_ref() {
-        if let Some(parent) = mp.get_tx(&op.txid) {
-            let out = parent.output.get(op.vout as usize)?;
-            // Admission still loads this output. Pricing it turns a 1 sat
-            // spend into the fee cap and hides the script reject.
-            if rbitcoin_consensus::policy::is_unspendable(out.script_pubkey.as_bytes()) {
-                return None;
-            }
-            return Some(out.clone());
-        }
-    }
-    QueryUtxoProvider::new(&ctx.query).get_txout(op)
-}
-
-#[derive(Debug)]
-pub enum TxFeeLook {
-    Fee(u64),
-    MissingPrevout,
-    Overflow,
-}
-
-#[doc(hidden)]
-pub fn fold_tx_fee_sat(
-    in_vals: impl IntoIterator<Item = Option<u64>>,
-    out_sum: Option<u64>,
-) -> TxFeeLook {
-    let mut in_sum = 0u64;
-    for v in in_vals {
-        let Some(v) = v else {
-            return TxFeeLook::MissingPrevout;
-        };
-        in_sum = match in_sum.checked_add(v) {
-            Some(s) => s,
-            None => return TxFeeLook::Overflow,
-        };
-    }
-    let Some(out_sum) = out_sum else {
-        return TxFeeLook::Overflow;
-    };
-    match in_sum.checked_sub(out_sum) {
-        Some(fee) => TxFeeLook::Fee(fee),
-        None => TxFeeLook::Overflow,
-    }
-}
-
-#[doc(hidden)]
-pub fn tx_output_sum_sat(tx: &Transaction) -> Option<u64> {
-    tx.output
-        .iter()
-        .try_fold(0u64, |a, o| a.checked_add(o.value.to_sat()))
-}
-
-pub fn tx_fee_sat_from_prevouts(ctx: &RpcContext, tx: &Transaction) -> TxFeeLook {
-    fold_tx_fee_sat(
-        tx.input
-            .iter()
-            .map(|inp| prevout_txout(ctx, &inp.previous_output).map(|o| o.value.to_sat())),
-        tx_output_sum_sat(tx),
-    )
-}
-
 const PACKAGE_TOPOLOGY_DISALLOWED: &str =
     "package topology disallowed. not child-with-parents or parents depend on each other.";
 
 #[doc(hidden)]
 pub fn submitpackage_topology_disallowed(txs: &[Transaction], dialect: bool) -> bool {
     dialect && txs.len() > 1 && !MempoolHub::package_is_child_with_parents_tree(txs)
-}
-
-/// RPC submit admits versions 1, 2, and 3 (BIP 431 TRUC). P2P admits any
-/// `nVersion`.
-#[doc(hidden)]
-pub fn rpc_tx_version_nonstandard(tx: &Transaction) -> bool {
-    !(1..=3).contains(&tx.version.0)
-}
-
-#[doc(hidden)]
-pub fn rpc_tx_fee_exceeds_max(ctx: &RpcContext, tx: &Transaction, max_sat_kvb: u64) -> bool {
-    match tx_fee_sat_from_prevouts(ctx, tx) {
-        TxFeeLook::Fee(fee) => fee_exceeds_max(fee, tx.weight().to_wu(), max_sat_kvb),
-        TxFeeLook::Overflow => max_sat_kvb != 0,
-        TxFeeLook::MissingPrevout => false,
-    }
-}
-
-#[doc(hidden)]
-pub fn prevout_txout_in_package(
-    ctx: &RpcContext,
-    op: &OutPoint,
-    package: &[Transaction],
-) -> Option<TxOut> {
-    for tx in package {
-        if tx.compute_txid() == op.txid {
-            return tx.output.get(op.vout as usize).cloned();
-        }
-    }
-    prevout_txout(ctx, op)
-}
-
-/// Core `submitpackage`: the member's modified fee over its sigop-adjusted
-/// vsize is above `max_sat_kvb`.
-#[doc(hidden)]
-pub fn package_tx_fee_exceeds_max(
-    ctx: &RpcContext,
-    mp: &MempoolHub,
-    tx: &Transaction,
-    package: &[Transaction],
-    max_sat_kvb: u64,
-) -> bool {
-    let Some(prevouts) = tx
-        .input
-        .iter()
-        .map(|inp| prevout_txout_in_package(ctx, &inp.previous_output, package))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    match fold_tx_fee_sat(
-        prevouts.iter().map(|o| Some(o.value.to_sat())),
-        tx_output_sum_sat(tx),
-    ) {
-        TxFeeLook::Fee(fee) => feerate_exceeds_max(
-            fee.saturating_add_signed(mp.fee_delta(&tx.compute_txid())),
-            mp.sigops_adjusted_weight(tx, &prevouts),
-            max_sat_kvb,
-        ),
-        TxFeeLook::Overflow => max_sat_kvb != 0,
-        TxFeeLook::MissingPrevout => false,
-    }
 }
 
 /// RPC-submit `maxburnamount` (BTC). Omitted → 0.
@@ -1045,20 +924,19 @@ pub async fn sendrawtransaction_async(
         reject_outputs_already_in_utxo_set(&ctx_coins, &tx_coins)
     })
     .await?;
-    if rpc_tx_version_nonstandard(&tx) {
-        return Err(rpc_error(ERR_VERIFY_REJECTED, "version"));
+    if submit_tx_version_nonstandard(&tx) {
+        let reject = rbitcoin_net::BroadcastReject::version();
+        return Err(rpc_error(reject.code, reject.message));
     }
-    let ctx_fee = Arc::clone(ctx);
+    let mp_fee = Arc::clone(&mp);
     let tx_fee = tx.clone();
     if rbitcoin_net::off_pool_budgeted(move || {
-        rpc_tx_fee_exceeds_max(&ctx_fee, &tx_fee, max_feerate)
+        rbitcoin_net::tx_fee_exceeds_max(&mp_fee, &tx_fee, max_feerate)
     })
     .await
     {
-        return Err(rpc_error(
-            ERR_VERIFY_ERROR,
-            "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
-        ));
+        let reject = rbitcoin_net::BroadcastReject::max_fee();
+        return Err(rpc_error(reject.code, reject.message));
     }
     let ctx_done = Arc::clone(ctx);
     let tx_done = tx;
@@ -1066,11 +944,9 @@ pub async fn sendrawtransaction_async(
     // The note and the blocksonly rebroadcast sit on the admit task. Dropping
     // this request must not skip them after the tx is already published.
     rbitcoin_net::spawn_with_store_budget(async move {
-        let accepted = rbitcoin_net::LocalBroadcast::of(
-            mp_done
-                .accept_tx_from_work(tx_done.clone(), rbitcoin_net::TxOrigin::Local)
-                .await,
-        );
+        let accepted = mp_done
+            .broadcast_local_async(tx_done.clone(), Some(max_feerate))
+            .await;
         // After publish, before the note. A dropped request stays here only
         // when a test armed the latch. The note still runs on this task.
         park_before_unbroadcast_note(&mp_done).await;
@@ -1145,15 +1021,8 @@ fn sendraw_after_accept(
             Ok(json!(hash_hex_display(&tid.to_byte_array())))
         }
         Err(e) => {
-            let reason = accept_reject_reason(&e);
-            // Core maps MISSING_INPUTS to RPC_TRANSACTION_ERROR (-25) and
-            // `bad-txns-inputs-missingorspent`. testmempoolaccept keeps
-            // the reason string `missing-inputs`.
-            if reason == "missing-inputs" {
-                Err(rpc_error(ERR_VERIFY_ERROR, MISSING_OR_SPENT))
-            } else {
-                Err(rpc_error(ERR_VERIFY_REJECTED, reason))
-            }
+            let reject = rbitcoin_net::BroadcastReject::of(&e);
+            Err(rpc_error(reject.code, reject.message))
         }
     }
 }
@@ -1161,116 +1030,83 @@ fn sendraw_after_accept(
 /// Core `BroadcastTransaction` returns `-27` when one of the tx's own outputs
 /// is still a coin. Burn is already handled. Version and max fee are later.
 fn reject_outputs_already_in_utxo_set(ctx: &RpcContext, tx: &Transaction) -> Result<(), Value> {
-    if outputs_already_in_utxo_set(ctx, tx)? {
-        return Err(rpc_error(
-            ERR_VERIFY_ALREADY_IN_UTXO_SET,
-            "Transaction outputs already in utxo set",
-        ));
+    let confirmed = ctx
+        .query
+        .outputs_already_in_utxo_set(tx)
+        .map_err(|e| rpc_error(ERR_MISC, format!("query failed: {e}")))?;
+    if confirmed {
+        let reject = rbitcoin_net::BroadcastReject::already_in_utxo_set();
+        return Err(rpc_error(reject.code, reject.message));
     }
     Ok(())
 }
 
-/// True when a spendable output of `tx` is an unspent confirmed coin.
-fn outputs_already_in_utxo_set(ctx: &RpcContext, tx: &Transaction) -> Result<bool, Value> {
-    let txid = tx.compute_txid().to_byte_array();
-    // ConnectBlock never adds the genesis coinbase. No spender does not
-    // make that output a coin.
-    if txid == genesis_coinbase_txid(ctx) {
-        return Ok(false);
+fn testmempoolaccept_args(params: &RpcParams) -> Result<(&[Value], u64), Value> {
+    params.reject_unknown(&["rawtxs", "maxfeerate"])?;
+    let arr = params
+        .get_array(0, "rawtxs")
+        .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "rawtxs array required"))?;
+    let max = MempoolHub::max_package_count();
+    if arr.is_empty() || arr.len() > max {
+        return Err(rpc_error(
+            ERR_INVALID_PARAMETER,
+            format!("Array must contain between 1 and {max} transactions."),
+        ));
     }
-    let Some(fk) = confirmed_tip_fk(ctx, &txid)? else {
-        return Ok(false);
-    };
-    let vouts: Vec<u32> = tx
-        .output
-        .iter()
-        .enumerate()
-        .filter(|(_, out)| {
-            !rbitcoin_consensus::policy::is_unspendable(out.script_pubkey.as_bytes())
+    let max_feerate = opt_maxfeerate_sat_kvb(params, 1)?;
+    Ok((arr, max_feerate))
+}
+
+fn decode_rawtxs(arr: &[Value]) -> Result<Vec<Transaction>, Value> {
+    arr.iter()
+        .map(|v| {
+            let hex = v
+                .as_str()
+                .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "rawtx hex required"))?;
+            decode_package_tx_hex(hex)
         })
-        .map(|(i, _)| i as u32)
-        .collect();
-    if vouts.is_empty() {
-        return Ok(false);
-    }
-    let unspent = ctx
-        .query
-        .unspent_create_vouts(fk, &vouts)
-        .map_err(|e| rpc_error(ERR_MISC, format!("query failed: {e}")))?;
-    Ok(!unspent.is_empty())
+        .collect()
 }
 
-/// Core `TransactionError::MISSING_INPUTS` text on `sendrawtransaction`.
-const MISSING_OR_SPENT: &str = "bad-txns-inputs-missingorspent";
-
-pub fn accept_reject_reason(e: &impl std::fmt::Display) -> String {
-    let owned = e.to_string();
-    let s = owned.strip_prefix("policy: ").unwrap_or(owned.as_str());
-    if s == "coinbase immature" {
-        return "bad-txns-premature-spend-of-coinbase".into();
-    }
-    if s == "coinbase" {
-        return "bad-txns-is-coinbase".into();
-    }
-    if s.starts_with("missing prevout") || s.starts_with("orphaned ") {
-        return "missing-inputs".into();
-    }
-    if s.starts_with("duplicate ") {
-        return "txn-already-in-mempool".into();
-    }
-    if s == "inputs-duplicate" {
-        return "bad-txns-inputs-duplicate".into();
-    }
-    if s == "not final" {
-        return "non-final".into();
-    }
-    if s == "negative fee" {
-        return "bad-txns-in-belowout".into();
-    }
-    if s == "non-BIP68-final" {
-        return "non-BIP68-final".into();
-    }
-    if s == "rbf insufficient fee" {
-        return "insufficient fee".into();
-    }
-    if s == "rbf insufficient fee (including sibling eviction)" {
-        return "insufficient fee (including sibling eviction)".into();
-    }
-    if s == "min relay fee" {
-        return "min relay fee not met".into();
-    }
-    if s == "mempool min fee" {
-        return "mempool min fee not met".into();
-    }
-    if let Some(rest) = s.strip_prefix("script: ") {
-        let rest = rest
-            .strip_prefix("script verification failed: ")
-            .unwrap_or(rest);
-        let paren = rbitcoin_consensus::script_flag_paren(rest);
-        return format!("mempool-script-verify-flag-failed ({paren})");
-    }
-    s.to_string()
+fn test_accept_json(rows: Vec<TestAcceptRow>) -> Value {
+    json!(rows.iter().map(test_accept_row_json).collect::<Vec<_>>())
 }
 
-/// Core `reject-details` for mempool rejects.
-pub fn accept_reject_details(e: &impl std::fmt::Display, tx: &Transaction) -> Option<String> {
-    let reason = accept_reject_reason(e);
-    if reason == "txn-already-in-mempool" || reason == "txn-same-nonwitness-data-in-mempool" {
-        return Some(reason);
+fn test_accept_row_json(row: &TestAcceptRow) -> Value {
+    let txid = row.txid.to_string();
+    let wtxid = row.wtxid.to_string();
+    match &row.verdict {
+        TestAcceptVerdict::Allowed {
+            fee_sat,
+            weight,
+            vsize_bip141,
+        } => json!({
+            "txid": txid,
+            "wtxid": wtxid,
+            "allowed": true,
+            "vsize": rbitcoin_consensus::policy::vbytes_ceil(*weight),
+            "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(*weight),
+            "vsize_bip141": vsize_bip141,
+            "fees": accept_fees_json(*fee_sat, *weight, &wtxid),
+        }),
+        TestAcceptVerdict::Rejected { reason, details } => {
+            let mut out = json!({
+                "txid": txid,
+                "wtxid": wtxid,
+                "allowed": false,
+                "reject-reason": reason,
+            });
+            if let Some(details) = details {
+                out["reject-details"] = json!(details);
+            }
+            out
+        }
+        TestAcceptVerdict::PackageError(msg) => json!({
+            "txid": txid,
+            "wtxid": wtxid,
+            "package-error": msg,
+        }),
     }
-    if !reason.starts_with("mempool-script-verify-flag-failed") {
-        return None;
-    }
-    let vin = 0usize;
-    let inp = tx.input.get(vin)?;
-    let prev = inp.previous_output;
-    Some(format!(
-        "{reason}, input {vin} of {} (wtxid {}), spending {}:{}",
-        tx.compute_txid(),
-        tx.compute_wtxid(),
-        prev.txid,
-        prev.vout
-    ))
 }
 
 /// HTTP `testmempoolaccept`. Script verify is awaited on the request task.
@@ -1278,266 +1114,15 @@ pub async fn testmempoolaccept_async(
     ctx: &Arc<RpcContext>,
     params: &RpcParams,
 ) -> Result<Value, Value> {
-    params.reject_unknown(&["rawtxs", "maxfeerate"])?;
-    let max_feerate = opt_maxfeerate_sat_kvb(params, 1)?;
-    let arr = params
-        .get_array(0, "rawtxs")
-        .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "rawtxs array required"))?;
+    let (arr, max_feerate) = testmempoolaccept_args(params)?;
     let mp = ctx
         .mempool
         .clone()
         .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    let mut decoded = Vec::new();
-    for v in arr {
-        let hex = v
-            .as_str()
-            .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "rawtx hex required"))?;
-        decoded.push(decode_package_tx_hex(hex)?);
-    }
-    let mp_c = Arc::clone(&mp);
-    let decoded_c = decoded.clone();
-    if let Some(rows) =
-        rbitcoin_net::off_pool(move || testmempoolaccept_package_precheck(&mp_c, &decoded_c)).await
-    {
-        return Ok(rows);
-    }
-    if decoded.len() >= 2 {
-        return Ok(testmempoolaccept_package_rows_async(&mp, decoded, max_feerate).await);
-    }
-    testmempoolaccept_single_rows_async(ctx, &mp, decoded, max_feerate).await
-}
-
-#[doc(hidden)]
-pub fn testmempoolaccept_package_precheck(
-    mp: &MempoolHub,
-    decoded: &[Transaction],
-) -> Option<Value> {
-    let mut ids = std::collections::HashSet::new();
-    if decoded.iter().any(|tx| !ids.insert(tx.compute_txid())) {
-        return Some(package_error_rows(decoded, "package-contains-duplicates"));
-    }
-    if decoded.len() < 2 {
-        return None;
-    }
-    if package_has_conflicts(decoded) {
-        return Some(package_error_rows(decoded, "conflict-in-package"));
-    }
-    if let Err(rbitcoin_net::AcceptError::PackageNotTopo) = MempoolHub::check_package_shape(decoded)
-    {
-        return Some(package_error_rows(decoded, "package-not-sorted"));
-    }
-    if mp.package_would_exceed_cluster(decoded) {
-        return Some(package_error_rows(decoded, "too-large-cluster"));
-    }
-    None
-}
-
-fn tma_ids(tx: &Transaction) -> (String, String) {
-    (
-        hash_hex_display(&tx.compute_txid().to_byte_array()),
-        hash_hex_display(&tx.compute_wtxid().to_byte_array()),
-    )
-}
-
-fn tma_reject(txid: &str, wtxid: &str, reason: &str) -> Value {
-    json!({
-        "txid": txid,
-        "wtxid": wtxid,
-        "allowed": false,
-        "reject-reason": reason,
-    })
-}
-
-fn tma_bip125(txid: &str, wtxid: &str) -> Value {
-    json!({
-        "txid": txid,
-        "wtxid": wtxid,
-        "allowed": false,
-        "reject-reason": "bip125-replacement-disallowed",
-        "reject-details": "bip125-replacement-disallowed",
-    })
-}
-
-/// One `testmempoolaccept` allowed or `max-fee-exceeded` row.
-fn tma_from_accept(
-    tx: &Transaction,
-    txid: &str,
-    wtxid: &str,
-    fee_sat: u64,
-    weight: u64,
-    max_feerate: u64,
-) -> Value {
-    if fee_exceeds_max(fee_sat, weight, max_feerate) {
-        return tma_reject(txid, wtxid, "max-fee-exceeded");
-    }
-    json!({
-        "txid": txid,
-        "wtxid": wtxid,
-        "allowed": true,
-        "vsize": rbitcoin_consensus::policy::vbytes_ceil(weight),
-        "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(weight),
-        "vsize_bip141": tx.vsize(),
-        "fees": accept_fees_json(fee_sat, weight, wtxid),
-    })
-}
-
-fn tma_from_err(tx: &Transaction, txid: &str, wtxid: &str, e: &impl std::fmt::Display) -> Value {
-    let mut row = tma_reject(txid, wtxid, &accept_reject_reason(e));
-    if let Some(details) = accept_reject_details(e, tx) {
-        row["reject-details"] = json!(details);
-    }
-    row
-}
-
-async fn testmempoolaccept_package_rows_async(
-    mp: &Arc<MempoolHub>,
-    decoded: Vec<Transaction>,
-    max_feerate: u64,
-) -> Value {
-    // Inserts are real until `remove_for_block`. A dropped `testmempoolaccept`
-    // must not leave them in the pool.
-    let mp = Arc::clone(mp);
-    rbitcoin_net::spawn_with_store_budget(async move {
-        testmempoolaccept_package_rows_work(&mp, decoded, max_feerate).await
-    })
-    .await
-    .expect("testmempoolaccept package")
-}
-
-async fn testmempoolaccept_package_rows_work(
-    mp: &Arc<MempoolHub>,
-    decoded: Vec<Transaction>,
-    max_feerate: u64,
-) -> Value {
-    let mut added = Vec::new();
-    let mut out = Vec::new();
-    for tx in decoded {
-        let (txid, wtxid) = tma_ids(&tx);
-        if rpc_tx_version_nonstandard(&tx) {
-            out.push(tma_reject(&txid, &wtxid, "version"));
-            continue;
-        }
-        let mp_s = Arc::clone(mp);
-        let tx_s = tx.clone();
-        let spending = rbitcoin_net::off_pool(move || {
-            tx_s.input
-                .iter()
-                .any(|i| mp_s.spending_txid(&i.previous_output).is_some())
-        })
-        .await;
-        if spending {
-            out.push(tma_bip125(&txid, &wtxid));
-            continue;
-        }
-        match mp.accept_test_package_member_async(tx.clone()).await {
-            Ok(r) => {
-                added.push(r.txid);
-                out.push(tma_from_accept(
-                    &tx,
-                    &txid,
-                    &wtxid,
-                    r.fee_sat,
-                    r.weight,
-                    max_feerate,
-                ));
-            }
-            Err(e) => out.push(tma_from_err(&tx, &txid, &wtxid, &e)),
-        }
-    }
-    if !added.is_empty() {
-        mp.remove_for_block_async(added, Removal::Undo).await;
-    }
-    json!(out)
-}
-
-async fn testmempoolaccept_single_rows_async(
-    ctx: &Arc<RpcContext>,
-    mp: &Arc<MempoolHub>,
-    decoded: Vec<Transaction>,
-    max_feerate: u64,
-) -> Result<Value, Value> {
-    let mut out = Vec::new();
-    for tx in decoded {
-        let (txid, wtxid) = tma_ids(&tx);
-        let ctx_c = Arc::clone(ctx);
-        let tx_c = tx.clone();
-        let known =
-            rbitcoin_net::off_pool_budgeted(move || tx_confirmed_on_active_chain(&ctx_c, &tx_c))
-                .await?;
-        if known {
-            out.push(tma_reject(&txid, &wtxid, "txn-already-known"));
-            continue;
-        }
-        if rpc_tx_version_nonstandard(&tx) {
-            out.push(tma_reject(&txid, &wtxid, "version"));
-            continue;
-        }
-        match mp.test_accept_async(tx.clone()).await {
-            Ok(r) => out.push(tma_from_accept(
-                &tx,
-                &txid,
-                &wtxid,
-                r.fee_sat,
-                r.weight,
-                max_feerate,
-            )),
-            Err(e) => out.push(tma_from_err(&tx, &txid, &wtxid, &e)),
-        }
-    }
-    Ok(json!(out))
-}
-
-#[doc(hidden)]
-pub fn package_has_conflicts(txs: &[Transaction]) -> bool {
-    let mut spent = std::collections::HashSet::new();
-    for tx in txs {
-        for inp in &tx.input {
-            if !spent.insert(inp.previous_output) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[doc(hidden)]
-pub fn package_error_rows(txs: &[Transaction], msg: &str) -> Value {
-    json!(txs
-        .iter()
-        .map(|tx| {
-            json!({
-                "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
-                "wtxid": hash_hex_display(&tx.compute_wtxid().to_byte_array()),
-                "package-error": msg,
-            })
-        })
-        .collect::<Vec<_>>())
-}
-
-#[doc(hidden)]
-pub fn tx_confirmed_on_active_chain(ctx: &RpcContext, tx: &Transaction) -> Result<bool, Value> {
-    Ok(confirmed_tip_fk(ctx, &tx.compute_txid().to_byte_array())?.is_some())
-}
-
-/// Confirmed-strong create on the active chain, if this txid has one.
-fn confirmed_tip_fk(ctx: &RpcContext, txid: &[u8; 32]) -> Result<Option<Fk>, Value> {
-    let Some(fk) = ctx
-        .query
-        .tx_fk_by_txid_tip(txid)
-        .map_err(|e| rpc_error(ERR_MISC, format!("query failed: {e}")))?
-    else {
-        return Ok(None);
-    };
-    if ctx
-        .query
-        .store()
-        .is_confirmed_strong(fk)
-        .map_err(|e| rpc_error(ERR_MISC, format!("query failed: {e}")))?
-    {
-        Ok(Some(fk))
-    } else {
-        Ok(None)
-    }
+    let decoded = decode_rawtxs(arr)?;
+    Ok(test_accept_json(
+        mp.test_accept_rows_async(decoded, max_feerate).await,
+    ))
 }
 
 /// Core `ParseConfirmTarget`: an `int` (else `JSON integer out of range`) in `1..=1008`.
@@ -2034,7 +1619,7 @@ pub async fn submitpackage_async(
     {
         return Ok(done);
     }
-    Ok(submitpackage_admit_async(ctx, &mp, txs, max_feerate).await)
+    Ok(submitpackage_admit_async(&mp, txs, max_feerate).await)
 }
 
 /// Core `submitpackage` decode: each member's `maxburnamount` as it decodes,
@@ -2110,17 +1695,13 @@ struct PackagePlan {
 
 /// HTTP `submitpackage` admit. Scripts are awaited on the request task.
 pub async fn submitpackage_admit_async(
-    ctx: &Arc<RpcContext>,
     mp: &Arc<MempoolHub>,
     txs: Vec<Transaction>,
     max_feerate: u64,
 ) -> Value {
-    let ctx_p = Arc::clone(ctx);
     let mp_p = Arc::clone(mp);
     let txs_p = txs;
-    let plan =
-        rbitcoin_net::off_pool(move || submitpackage_plan(&ctx_p, &mp_p, &txs_p, max_feerate))
-            .await;
+    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p, max_feerate)).await;
     let mp_a = Arc::clone(mp);
     // `note_unbroadcast` is inside `submitpackage_apply`. That call shares
     // the admit task so a dropped request still records each published member.
@@ -2136,12 +1717,7 @@ pub async fn submitpackage_admit_async(
     .expect("submitpackage")
 }
 
-fn submitpackage_plan(
-    ctx: &RpcContext,
-    mp: &MempoolHub,
-    txs: &[Transaction],
-    max_feerate: u64,
-) -> PackagePlan {
+fn submitpackage_plan(mp: &MempoolHub, txs: &[Transaction], max_feerate: u64) -> PackagePlan {
     let mut tx_results = serde_json::Map::new();
     let replaced = Vec::new();
     let mut to_admit = Vec::new();
@@ -2150,7 +1726,7 @@ fn submitpackage_plan(
     for tx in txs {
         let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
         let txid_s = hash_hex_display(&tx.compute_txid().to_byte_array());
-        if rpc_tx_version_nonstandard(tx) {
+        if submit_tx_version_nonstandard(tx) {
             any_fail = true;
             tx_results.insert(
                 wtxid,
@@ -2174,6 +1750,10 @@ fn submitpackage_plan(
     // Core tries each member alone in package order, so a member that
     // spends a refused one (directly or through another) is missing inputs,
     // not over the cap.
+    // Core runs `CheckTransaction` before the cap, and finds the inputs
+    // before it, so a member that fails either is evaluated and reports its
+    // own error. It is refused too, so its child is missing inputs and not
+    // priced from its outputs.
     let mut eval_txs = Vec::new();
     let mut over_max = Vec::new();
     let mut refused = std::collections::HashSet::new();
@@ -2182,12 +1762,21 @@ fn submitpackage_plan(
             .input
             .iter()
             .any(|i| refused.contains(&i.previous_output.txid));
-        if spends_refused {
-            refused.insert(tx.compute_txid());
-        } else if package_tx_fee_exceeds_max(ctx, mp, &tx, txs, max_feerate) {
-            refused.insert(tx.compute_txid());
-            over_max.push(tx);
-            continue;
+        let over = if spends_refused || rbitcoin_net::check_transaction(&tx, false).is_err() {
+            None
+        } else {
+            rbitcoin_net::package_tx_fee_exceeds_max(mp, &tx, txs, max_feerate)
+        };
+        match over {
+            Some(false) => {}
+            Some(true) => {
+                refused.insert(tx.compute_txid());
+                over_max.push(tx);
+                continue;
+            }
+            None => {
+                refused.insert(tx.compute_txid());
+            }
         }
         eval_txs.push(tx);
     }
@@ -2312,11 +1901,7 @@ fn submitpackage_apply(
 
 #[doc(hidden)]
 pub fn submitpackage_member_error(e: &impl std::fmt::Display) -> String {
-    let mapped = accept_reject_reason(e);
-    if mapped == "missing-inputs" {
-        return MISSING_OR_SPENT.into();
-    }
-    mapped
+    rbitcoin_net::BroadcastReject::of(e).message
 }
 
 pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

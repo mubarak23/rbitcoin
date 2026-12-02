@@ -323,6 +323,8 @@ impl VarTable {
         }
         let end = start.saturating_add(body_blob.len() as u64);
         self.body.ensure_capacity(end)?;
+        #[cfg(feature = "write-probe")]
+        let _landing = self.body.probe_bulk_write(start, body_blob);
         let wrote = {
             use crate::bulk_io::{self, WriteOp};
             let mut ops = [WriteOp {
@@ -370,12 +372,17 @@ pub fn write_prepared_bodies_one_wave(
     if jobs.is_empty() {
         return Ok(());
     }
+    // Held until the waves, and any fallback, return.
+    #[cfg(feature = "write-probe")]
+    let mut _landings = Vec::with_capacity(jobs.len());
     for (table, prep) in jobs {
         if prep.body_blob.is_empty() {
             continue;
         }
         let end = prep.start.saturating_add(prep.body_blob.len() as u64);
         table.ensure_body_end(end)?;
+        #[cfg(feature = "write-probe")]
+        _landings.push(table.body.probe_bulk_write(prep.start, &prep.body_blob));
     }
     use crate::bulk_io::{self, WriteOp};
     let mut ops: Vec<WriteOp<'_>> = Vec::with_capacity(jobs.len());
@@ -726,31 +733,9 @@ impl VarTable {
         self.body.sync_data_only()
     }
 
-    /// `POSIX_FADV_RANDOM` until drop, then `POSIX_FADV_NORMAL`.
-    pub fn advise_random_for_sweep(&self) -> BodyAccessGuard<'_> {
-        #[cfg(target_os = "linux")]
-        self.body.advise_access(libc::POSIX_FADV_RANDOM);
-        BodyAccessGuard { body: &self.body }
-    }
-
     /// HWM + MS_ASYNC (no fdatasync) — host-friendly process exit.
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.body.flush_async()?;
         Ok(())
-    }
-}
-
-pub struct BodyAccessGuard<'a> {
-    pub body: &'a crate::file::TableFile,
-}
-
-impl Drop for BodyAccessGuard<'_> {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.body.advise_access(libc::POSIX_FADV_NORMAL);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = self.body;
-        }
     }
 }

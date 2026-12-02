@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforce production LCOV ≥ 91% floor. CRAP --fail-above 30 after that.
+# Enforce production LCOV ≥ 92% floor. CRAP --fail-above 30 after that.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,7 +38,7 @@ fi
 # Test files / rbitcoin-test / rbitcoin-bench / testutil are not in the ratio.
 # The journey tests still run, so production lines they hit still count.
 # Do not match the substring "test" (regtest_pad.rs stays).
-IGNORE='(/\.cargo/|/rustc-|/nix/store/|library/std/|/src/main\.rs$|/tests/|_tests\.rs$|/tests\.rs$|/testutil\.rs$|/tests_verify\.rs$|/crates/rbitcoin-test/|/crates/rbitcoin-bench/)'
+IGNORE='(/\.cargo/|/rustc-|/nix/store/|library/std/|/src/main\.rs$|/tests/|_tests\.rs$|/tests\.rs$|/testutil\.rs$|/tests_verify\.rs$|/crates/rbitcoin-test/|/crates/rbitcoin-bench/|/write_probe\.rs$)'
 
 if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/null 2>&1; then
   ./scripts/coverage.test.sh
@@ -61,15 +61,29 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/n
   # Wall-clock cap: a hung instrumented test (P2P/confirm join) otherwise sits
   # until the runner's 6h default. Override: LLVM_COV_TEST_TIMEOUT=20m.
   LLVM_COV_TEST_TIMEOUT="${LLVM_COV_TEST_TIMEOUT:-12m}"
+  # The HTML tree is for a local reader. CI uploads only badge.json and
+  # crap.json, so it sets COVERAGE_HTML=0 and skips that report (about 6 s).
+  # The text and LCOV reports below run either way.
+  if [[ "${COVERAGE_HTML:-1}" == "1" ]]; then
+    REPORT_ARGS=(--html --output-dir "$ROOT/coverage")
+  else
+    REPORT_ARGS=(--no-report)
+  fi
   LLVM_COV_TEST=(
     cargo llvm-cov test --workspace --exclude rbitcoin-bench
     --ignore-filename-regex "$IGNORE"
     "${EXTRA[@]}"
-    --html --output-dir "$ROOT/coverage"
+    "${REPORT_ARGS[@]}"
   )
+  if [[ -n "${COVERAGE_TEST_FEATURES:-}" ]]; then
+    LLVM_COV_TEST+=(--features "${COVERAGE_TEST_FEATURES}")
+  fi
   echo "coverage: llvm-cov test wall ${LLVM_COV_TEST_TIMEOUT}"
   set +e
-  if command -v timeout >/dev/null 2>&1; then
+  if [[ "${COVERAGE_SKIP_TESTS:-0}" == "1" ]]; then
+    echo "coverage: using the lcov the suite already wrote"
+    llvm_cov_st=0
+  elif command -v timeout >/dev/null 2>&1; then
     timeout --kill-after=30s "${LLVM_COV_TEST_TIMEOUT}" "${LLVM_COV_TEST[@]}"
     llvm_cov_st=$?
   else
@@ -85,14 +99,16 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/n
     exit "$llvm_cov_st"
   fi
 
-  REPORT="$(cargo llvm-cov report --ignore-filename-regex "$IGNORE" 2>/dev/null || true)"
-  echo "$REPORT"
+  if [[ "${COVERAGE_SKIP_TESTS:-0}" != "1" ]]; then
+    REPORT="$(cargo llvm-cov report --ignore-filename-regex "$IGNORE" 2>/dev/null || true)"
+    echo "$REPORT"
 
-  cargo llvm-cov report \
-    --ignore-filename-regex "$IGNORE" \
-    --lcov --output-path "$ROOT/coverage/lcov.info" || true
+    cargo llvm-cov report \
+      --ignore-filename-regex "$IGNORE" \
+      --lcov --output-path "$ROOT/coverage/lcov.info" || true
+  fi
 
-  # Line gate: LCOV ≥ 91% floor (llvm-cov LH jitters; no never-falls ratchet).
+  # Line gate: LCOV ≥ 92% floor (llvm-cov LH jitters; no never-falls ratchet).
   LCOV_STATS="$(python3 - <<'PY'
 from pathlib import Path
 p = Path("coverage/lcov.info")
@@ -117,8 +133,8 @@ PY
   LCOV_PCT="$(python3 -c "print(f'{100.0*$LCOV_HIT/$LCOV_TOT:.2f}')")"
   MISS=$((LCOV_TOT > LCOV_HIT ? LCOV_TOT - LCOV_HIT : 0))
   echo "LCOV lines: ${LCOV_HIT}/${LCOV_TOT} (${LCOV_PCT}%) miss=${MISS} (production files)"
-  echo "Line coverage gate: ${LCOV_PCT}% now; pass iff unrounded LH*100 >= LF*91"
-  echo "Gate math: 91% floor (llvm-cov LH jitters; no never-falls ratchet)"
+  echo "Line coverage gate: ${LCOV_PCT}% now; pass iff unrounded LH*100 >= LF*92"
+  echo "Gate math: 92% floor (llvm-cov LH jitters; no never-falls ratchet)"
 
   # Optional HTML diagnostic (not the pass condition).
   HTML_PRESENT=0

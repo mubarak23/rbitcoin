@@ -276,12 +276,14 @@ pub fn getblockheader(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
     {
         return active_block_header(ctx, height, verbose);
     }
-    if let Some(loc) = off_chain_header(ctx, &hash)? {
-        return off_chain_header_value(ctx, &loc, verbose);
-    }
+    // A held side block also has a header row (`hold_body` writes it), but
+    // only the body knows `nTx`, so the body answers first.
     let typed = BlockHash::from_byte_array(hash);
     if let Some(block) = ctx.chain.as_ref().and_then(|c| c.held_body(&typed)) {
         return held_header_value(ctx, &block, verbose);
+    }
+    if let Some(loc) = off_chain_header(ctx, &hash)? {
+        return off_chain_header_value(ctx, &loc, verbose);
     }
     Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))
 }
@@ -1064,7 +1066,7 @@ fn getblock_body(
     verbosity: u32,
 ) -> Result<Value, Value> {
     let misc = |e: rbitcoin_query::QueryError| rpc_error(ERR_MISC, e.to_string());
-    let pruned = |e| map_query(e, "Block not available (pruned data)");
+    let pruned = |e| map_query(e, ERR_MISC, "Block not available (pruned data)");
     ctx.query.require_seqsigwit_at(at.height).map_err(pruned)?;
     let prev = prev_hash_of(ctx, &rec)?;
     let fks = ctx
@@ -1368,6 +1370,9 @@ pub fn gettxout(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
 /// Core's name for the BIP158 basic filter index (`-blockfilterindex`).
 const BASIC_FILTER_INDEX: &str = "basic block filter index";
 
+/// Our name for the `--sh-index` scripthash history index. Core has none.
+const SCRIPTHASH_INDEX: &str = "scripthashindex";
+
 pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["index_name"])?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
@@ -1389,19 +1394,28 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
     } else {
         None
     };
+    let scripthash = ctx.query.sh_index_enabled().then(|| {
+        let served = ctx
+            .query
+            .sh_read_enter()
+            .and_then(|guard| ctx.query.sh_served_through(&guard));
+        json!({
+            "synced": served.is_some_and(|(_, at_tip)| at_tip),
+            "best_block_height": served.map_or(0, |(height, _)| height),
+        })
+    });
+    let mut all = json!({ "txindex": txindex });
+    if let Some(f) = filters {
+        all[BASIC_FILTER_INDEX] = f;
+    }
+    if let Some(s) = scripthash {
+        all[SCRIPTHASH_INDEX] = s;
+    }
     match params.get(0, "index_name") {
-        None | Some(Value::Null) => {
-            let mut all = json!({ "txindex": txindex });
-            if let Some(f) = filters {
-                all[BASIC_FILTER_INDEX] = f;
-            }
-            Ok(all)
-        }
-        Some(Value::String(s)) if s == "txindex" => Ok(json!({ "txindex": txindex })),
-        Some(Value::String(s)) if s == BASIC_FILTER_INDEX => {
-            Ok(filters.map_or_else(|| json!({}), |f| json!({ BASIC_FILTER_INDEX: f })))
-        }
-        Some(Value::String(_)) => Ok(json!({})),
+        None | Some(Value::Null) => Ok(all),
+        Some(Value::String(name)) => Ok(all
+            .get(name)
+            .map_or_else(|| json!({}), |entry| json!({ name: entry }))),
         Some(_) => Err(rpc_error(ERR_INVALID_PARAMS, "index_name must be a string")),
     }
 }

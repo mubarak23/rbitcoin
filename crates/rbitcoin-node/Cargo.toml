@@ -20,6 +20,9 @@ test = false
 
 [features]
 mutants = []
+# Skip file flushes in `suite` (`cargo test --workspace --features
+# skip-flushes`, TESTING.md).
+skip-flushes = []
 
 [dependencies]
 rbitcoin-primitives = { workspace = true }
@@ -42,7 +45,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower-http = { workspace = true }
 tokio = { workspace = true }
-mimalloc = { workspace = true }
+mimalloc-safe = { workspace = true }
 getrandom = "0.4"
 base64 = "0.23"
 

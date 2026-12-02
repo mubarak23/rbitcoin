@@ -461,7 +461,11 @@ fn spend_slot_peeks_reuse_the_merged_bounce() {
     let (dir, t, _spenders) = temp_table();
     let (_fk, off, _len) = put_n_outs(&t, 2000, 0x5b);
     let t = reopen_as_older_schema(&dir, t);
-    let live = [off, off + 8 * 1024];
+    let mut a = off;
+    if (a % 4096) + 16 > 4096 {
+        a += 16;
+    }
+    let live = [a, a + 8];
     let orig = [0usize, 1];
     let plan = plan_spend_slot_peeks(&live);
     assert_eq!(plan.len(), 1, "one merged group");

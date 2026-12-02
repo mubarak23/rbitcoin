@@ -14,7 +14,9 @@ loopback-only bind is convenient with a local proxy, but it is **not** the
 security model by itself.
 
 **`--sh-index` is required for scripthash/address history.** Without it those
-methods return `scripthash index disabled`; the listener still binds.
+methods return `scripthash index disabled`; the listener still binds. RPC
+`getindexinfo` lists the index as `scripthashindex` and says how far history
+reads reach ([`docs/rpc.md`](../rpc.md)).
 
 `server.version[0]` is `rbitcoin-electrs <ver> electrumx` so Cake Wallet
 `getNodeIsElectrs()` probes silent-payment tweaks, and Sparrow and
@@ -75,9 +77,10 @@ Confirmed `/txs` uses join `tx_fk` (no second `tx.head`). `getblock` verbosity 1
 lists `txid.body`. Esplora `/utxo` applies the same mempool overlay as Electrum
 `listunspent`. `listunspent` loads `txid.body` only for unspent creates.
 `sh_join` with a history `to_height` skips Class A expand for creates at or
-past that exclusive bound. Electrum subscribe tip restatus intersects the SH
-posting list with the new block's tx fks and prevout `create_fk`s; a miss
-does not expand packed `txout`. Full status still runs on a hit. Each Electrum
+past that exclusive bound. Electrum subscribe tip restatus looks each
+subscribed hash up in the block's script hashes (the outputs it creates and
+spends, kept for the last 8 blocks and shared by every connection); a miss
+loads no posting list. Full status still runs on a hit. Each Electrum
 TCP connection keeps one last-scripthash join (outs + spentness) until tip
 height changes, so Casa `get_balance` → `get_history` → `listunspent` on the
 same socket pays Class A once. Not a process-global cache. Esplora REST keys
@@ -89,7 +92,7 @@ the same POST with `after_txid` reuse. Idle **30s**; **256** clients (evict
 idle-longest). Not an 8-script LRU and not a >5s process whale cache. Extra
 operator RAM is the kernel page cache of Class A `txout` / SH heads. Public
 explorer second-hit of a whale GET is nginx/CDN (`/api/address/` is cacheable).
-`--max-sh-creates N` (`N>0` → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited. A short paged history request is still served; a full newest-first page or a `from_height` window reads every create and takes the cap.
+`--max-sh-creates N` (`N>0` and more than N creates → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited. A height-ascending page that closes before reading every create, or a newest-first page of a script with no more creates than the page limit, is still served. Any other newest-first page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
 
 Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa
 --passes 1 --warmup 1`). Do not treat agent-VM times as product numbers.
@@ -105,15 +108,16 @@ timeout (`TimeoutLayer`, status 408). `admit_connection` holds the wait.
 | Limit | Default | Role |
 |-------|---------|------|
 | Max connections | 256 | Concurrent Electrum TCP clients. Esplora accepts up to 8× `--esplora-max-inflight` sockets; a further socket is closed. A socket that sends no headers is closed at the idle timeout |
-| Max Esplora in flight | 256 (`--esplora-max-inflight`) | Esplora requests in flight across the listener, every route together. Further requests wait for a slot, within the request timeout (408) |
+| Max Esplora in flight | 256 (`--esplora-max-inflight`) | Esplora requests in flight across the listener, every route together. Further requests wait for a slot, within the request timeout (408). A request body is read before the request takes a slot, under its own permit (as many as slots) and a 30 s deadline (408), so a slow upload holds no slot |
+| Min Esplora drain rate | 16 KiB/s (`--esplora-min-drain-rate`) | A response write may stall for the request timeout; its total stalled time must stay under that plus bytes-written/rate. A reader that accepts a trickle is disconnected |
 | Max request line | 1 MiB | One JSON-RPC line including `\n` |
-| Idle timeout | 120 s | No complete request → disconnect |
-| Max scripthash subs / conn | 10000 (`--electrum-max-subs`) | Notify fan-out cap. A wallet subscribes every address up to its gap limit; each sub is ~170 B (≈0.45 GB worst case at 256 connections) plus one posting check per block against that block's shared touch set; a reorg restatuses every sub |
+| Idle timeout | Electrum 600 s (`--electrum-idle-timeout`), Esplora 120 s | No complete request → disconnect. Pushes to an Electrum connection do not count. An Electrum write that stalls for 120 s also disconnects |
+| Max scripthash subs / conn | 10000 (`--electrum-max-subs`) | Notify fan-out cap. A wallet subscribes every address up to its gap limit; each sub is ~170 B (≈0.45 GB worst case at 256 connections) plus one set lookup per block in that block's shared script hashes; a reorg restatuses every sub |
 | Max silent-payment addresses / conn | 16 (`--electrum-max-sp-subs`) | Each address scans every new block with its own key, and its subscribe scans history from its start. At most 32 history scans run in the process; a subscribe past that is refused. They share three process-wide permits, 256 heights at a time. |
 | Max broadcast hex | ~8 MiB | `transaction.broadcast` hex length |
-| Max batch items | 345 | Requests in one JSON-RPC batch line; more is one `-32600`. The reply is written one slot at a time, so a slow reader holds back the server, not RAM |
+| Max batch items | 345 | Requests in one JSON-RPC batch line; more is one `-32600`. The reply is written one slot at a time. A connection holds at most 1 MiB of finished, unwritten replies, or one reply (`BATCH_HELD_BYTES`): a read that finishes past that drops its reply and runs again at its slot, so a slow reader costs its own reads again, not RAM |
 | Batch reads at once | half the blocking pool, at least 1 (2 at 4 threads) | Read-only batch items in flight per connection (tasks and unwritten replies). Node-wide disk slots are `--store-read-budget`, not half the pool. One batch no longer keeps half the pool by occupying it. The tasks wait asynchronously when the budget is taken |
-| Heavy SH joins at once | 1 (`--heavy-sh-creates`, default 10000) | Node-wide: an unpaged Electrum/Esplora join above N creates waits for any other such join, from any connection or batch. Lighter joins stay parallel. **0** turns it off |
+| Heavy SH joins at once | 1 (`--heavy-sh-creates`, default 10000) | Node-wide: an unpaged Electrum/Esplora join above N creates waits for any other such join, from any connection or batch. Lighter joins stay parallel. **0** turns it off. Esplora outspends replies over 10,000 entries take the same turn regardless of N |
 
 Edge rate-limits, auth, and TLS cipher policy stay on the proxy. See
 [`SECURITY.md`](../../SECURITY.md).
@@ -187,6 +191,7 @@ limits always on; terminate TLS at a reverse proxy.
 
 **`--sh-index` is required for `/address` and `/scripthash` history.** Without
 it those routes are 503 `scripthash index disabled`; the listener still binds.
+RPC `getindexinfo` reports it as `scripthashindex`.
 
 **Still out:** explorer search/`address-prefix`, Liquid, in-binary
 mempool.space `/api/v1/` catalogue. Opt-in `GET /block-template` is GBT
@@ -206,7 +211,7 @@ surface: [`COMPAT.md`](../../COMPAT.md).
 ```
 
 Conf: `sh_index=1` and `esplora_listen=127.0.0.1:3000`. Default is **disabled**.
-For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs a cap above its create count, or **0**. A short page still stops at the page; a full newest-first page takes the cap. The unix `/internal/*` totals and history routes stay available above the cap to the trusted local process.
+For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs a cap above its create count, or **0**. A newest-first page of a script with more creates than the page limit takes the cap, at any cursor. The unix `/internal/*` totals and history routes stay available above the cap to the trusted local process.
 An explorer on the unix socket can read one script's totals above the cap with
 `GET /internal/address/:address` or `/internal/scripthash/:hash`, and its
 whole confirmed history with the same paths plus `/history`, without
@@ -323,6 +328,7 @@ is no plaintext mode.
 | `--sv2-tp-idle-timeout SECS` (`sv2_tp_idle_timeout`) | 0 | Drops a session that sends no frame for SECS after its first `CoinbaseOutputConstraints`; 0 to 86400, `0` never. Only a frame the client sends moves it; template pushes do not. SRI pools and JDCs send nothing between shares, so leave it off for them |
 | `--sv2-tp-fee-delta SATS` (`sv2_tp_fee_delta`) | 1000 | Fee gain over a client's last template that pushes a new one on the same tip; `0` pushes any rebuild after a mempool change that did not lower the fees |
 | `--sv2-tp-template-interval SECS` (`sv2_tp_template_interval`) | 5 | Check period: each session checks for that gain every SECS, and a fee push never comes sooner than this after the client's last template. A gain can wait up to one more period than on sv2-tp, which rechecks every second after its interval; `1` matches that. 1 to 86400 |
+| `--sv2-tp-netgroup-sessions N` (`sv2_tp_netgroup_sessions`) | 4 | Sessions one netgroup (IPv4 `/16`, IPv6 `/32`) may hold, 1 to 8. `8` turns the share off, for miners behind one NAT, one LAN, or one tunnel endpoint on loopback. |
 
 `--sv2-tp-listen` needs one of the authority flags. At startup the node logs
 `sv2 TP on ADDR (authority pubkey KEY)`. KEY is in the SRI `key-utils`
@@ -339,14 +345,27 @@ target spacings needs the minimum-difficulty bits. Those bits are inside
 the header hash, so the session drops the solution before `accept_block`
 (`submit_solution_past_the_min_diff_gap_is_dropped`). Mainnet and signet
 bits depend only on the previous hash.
-At most 8 sessions run at once. A connection that has not finished the
+At most 8 sessions run at once, and by default at most 4 from one netgroup (IPv4
+`/16`, IPv6 `/32`, also under `--asmap`; `127.0.0.1` and `::1` are two
+netgroups). Over either cap the new connection is closed before the
+handshake, logged at most once a second. By default a fifth client from
+one `/16`, such as miners behind one NAT or one tunnel endpoint, is
+refused the same way an attacker's would be; `--sv2-tp-netgroup-sessions`
+changes the 4, and `8` turns the share off. Accepted sessions use TCP
+keepalive (first probe after 30 s idle, then every 10 s, 3 probes) and, on
+Linux, a 60 s TCP user timeout for unacknowledged data, so a client that
+vanishes without closing its connection frees its slot and share about a
+minute after its last packet. A connection that has not finished the
 Noise handshake and `SetupConnection` and sent its first
 `CoinbaseOutputConstraints` within 10 s is closed; after that a client may
 stay silent indefinitely unless `--sv2-tp-idle-timeout` is set. A client that stops reading is closed
 once a write to it makes no progress for 30 s.
 A changed `CoinbaseOutputConstraints` within 1 s of the last template waits
 out the rest of that second; a client that keeps replacing a queued budget
-(more than 8 times before it is built) is closed.
+(more than 8 times before it is built) is closed. A request for the same
+template's transaction data after the second reply gets
+`RequestTransactionData.Error` with code `stale-template-id`, which every
+SRI JDC release accepts; the session stays open.
 Each session keeps every template on the current tip, up to 64, so a miner
 still on an older job after fee pushes can submit its solution; templates
 on a replaced tip retire after `--sv2-tp-stale-grace`. The templates share
@@ -382,14 +401,14 @@ services.rbitcoin.sv2.tp = {
   port = 8442;                         # default; address = "127.0.0.1"
   authoritySecretFile = "/run/keys/sv2-authority"; # readable by the service user
   # certValidity = 3600; staleGrace = 10; openFirewall = false;
-  # feeDelta = 1000; templateInterval = 5;
+  # feeDelta = 1000; templateInterval = 5; netgroupSessions = 4;
 };
 ```
 
 ## Core-class JSON-RPC
 
 Optional HTTP JSON-RPC subset (default **off**). TCP and the unix socket
-share a 256-connection cap; the deadlines are in [`docs/rpc.md`](../../docs/rpc.md).
+each have a 256-connection cap; the deadlines are in [`docs/rpc.md`](../../docs/rpc.md).
 `--rpc` binds
 `{datadir}/rpc.sock` (mode **0600**, filesystem auth, no HTTP header).
 `--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a

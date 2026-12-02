@@ -21,7 +21,7 @@ members = [
 default-members = ["crates/rbitcoin-node"]
 
 [workspace.package]
-version = "0.9.99"
+version = "0.10.99"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rbitcoin-org/rbitcoin"
@@ -57,16 +57,23 @@ tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.7", features = ["limit", "timeout"] }
 # rust-bitcoin stack
 # No `bitcoinconsensus` feature — we verify scripts in pure Rust (see rbitcoin-consensus::script).
-bitcoin = { version = "0.32.102", default-features = true }
+# No `secp-recovery`: the node never recovers a public key from a signature.
+# `default` is `std` plus that feature, so name `std` on its own.
+bitcoin = { version = "0.32.102", default-features = false, features = ["std"] }
 bitcoin_hashes = "0.14.101"
 # BIP324 v2 encrypted P2P transport (tokio async ProtocolReader/Writer).
 bip324 = { version = "0.11", default-features = true, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "rt", "signal", "fs"] }
+# SV2: TCP keepalive on accepted template-provider sockets.
+socket2 = { version = "0.6", features = ["all"] }
 # Lock-free Arc publish for immutable pin outs/layout halves
 arc-swap = "1"
 # Process-wide heap for product binaries (musl static + glibc). Replaces the
 # platform default (musl/glibc malloc) via #[global_allocator] in each bin.
-mimalloc = "0.1"
+# `v3` is mimalloc 3. libmimalloc-sys2 builds v2 unless that feature is set.
+# Secure mode stays off: mimalloc 0.1.52's default features were empty, and
+# its build selected v3 whenever `v2` was not requested.
+mimalloc-safe = { version = "0.1.71", default-features = false, features = ["v3"] }
 # Stratum v2 wire crates, pinned exactly. They move as one set: `codec_sv2`,
 # `common_messages_sv2`, and `template_distribution_sv2` each name the
 # `binary_sv2` major they build on. Messages decode with

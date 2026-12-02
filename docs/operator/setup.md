@@ -89,6 +89,9 @@ RPC, Electrum, and Esplora listeners are disabled by default. Their module
 options bind to loopback unless changed. Enabling Electrum or Esplora also
 enables the required scripthash index. `p2p.openFirewall`,
 `electrum.openFirewall`, and `esplora.openFirewall` are separate opt-ins.
+`p2p.openFirewall` does not open a `v1` `netPermissionBind` port. Open that
+port on the interface with
+`networking.firewall.interfaces.<name>.allowedTCPPorts`.
 JSON-RPC has no firewall option; expose it only through an explicitly managed
 firewall or tunnel.
 
@@ -253,6 +256,18 @@ docker exec rbitcoin rbitcoin-cli getblockchaininfo
   `io_uring_*` syscalls restores it. Do not run `seccomp=unconfined`.
 - **Verify** the image binaries against the Release checksums:
   [`reproducible-builds.md`](../reproducible-builds.md).
+
+### Stop timeout
+
+A stop flushes the store and can take tens of seconds during catch-up
+([`mainnet.md`](mainnet.md)). The NixOS unit allows 5 minutes. A systemd unit
+you write yourself should set the same, because the default is 90 s and a
+kill on timeout is a `kill -9`:
+
+```ini
+[Service]
+TimeoutStopSec=5min
+```
 
 ### Low-priority service on a shared Linux host
 

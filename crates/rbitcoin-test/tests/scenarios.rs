@@ -22,9 +22,6 @@ use rbitcoin_test::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const MINED: rbitcoin_net::Removal =
-    rbitcoin_net::Removal::Committed(rbitcoin_net::RemovalReason::Block);
-
 /// This toolchain's `ExitCode` lacks `PartialEq`; compare via Debug.
 fn exit_success(c: ExitCode) -> bool {
     format!("{c:?}") == format!("{:?}", ExitCode::SUCCESS)
@@ -1309,9 +1306,9 @@ fn failed_ibd_tip_flush_stops_commits_until_restart() {
     confirm_wire_run(&q, &params, Milestone::NONE, &run[..2]).unwrap();
     q.flush_for_shutdown().unwrap();
 
-    // The tip seal is a new file in the store directory. `tear_guard/` already
-    // exists, so the directory stays writable until the append and the Class A
-    // sync have finished. The flush is paused after that sync and before the seal.
+    // The tip seal is a new file in the store directory. The append and the
+    // Class A sync create no file there, so the directory stays writable until
+    // they finish. The flush is paused after that sync and before the seal.
     let set_mode = |mode| {
         std::fs::set_permissions(td.store_path(), std::fs::Permissions::from_mode(mode)).unwrap()
     };
@@ -2382,28 +2379,30 @@ fn pin_scripthash_views_on_pad(
     assert_eq!(q.scripthash_listunspent_slot(&sh, slot).unwrap(), utxos);
     assert_eq!(q.scripthash_chain_stats_slot(&sh, slot).unwrap(), stats);
 
-    assert_eq!(
-        q.scripthash_tx_fks_at_height(&sh, Height(tip_h)).unwrap(),
-        q.block_tx_fks(Height(tip_h)).unwrap(),
+    let touched = |probe: &[u8; 32], h: u32| q.block_touch(Height(h)).unwrap().touches(probe);
+    assert!(
+        touched(&sh, tip_h),
         "tip coinbase creates and the spend spends the scripthash"
     );
     assert!(
-        !q.scripthash_touched_at_height(&sh, Height::GENESIS)
-            .unwrap(),
+        !touched(&sh, 0),
         "the genesis coinbase pays a pubkey, not OP_TRUE"
     );
-    assert!(q.scripthash_touched_at_height(&sh, Height(1)).unwrap());
-    assert!(!q
-        .scripthash_touched_at_height(&script_hash(&[0x52]), Height(tip_h))
-        .unwrap());
-    // The shared per-block touch set must agree with the per-hash probe at
-    // every height (creates, spends, and blocks that never touch it).
-    for h in 0..=tip_h {
-        let touch = q.block_touch(Height(h)).unwrap();
-        for probe in [sh, script_hash(&[0x52])] {
+    assert!(touched(&sh, 1));
+    assert!(!touched(&script_hash(&[0x52]), tip_h));
+    // The shared per-block touch set sees exactly the heights where the
+    // scripthash has history (creates, spends, and blocks that never touch it).
+    for probe in [sh, script_hash(&[0x52])] {
+        let history: std::collections::HashSet<i64> = q
+            .scripthash_history(&probe)
+            .unwrap()
+            .iter()
+            .map(|r| r.height)
+            .collect();
+        for h in 0..=tip_h {
             assert_eq!(
-                q.scripthash_touched_by(&probe, &touch).unwrap(),
-                q.scripthash_touched_at_height(&probe, Height(h)).unwrap(),
+                touched(&probe, h),
+                history.contains(&i64::from(h)),
                 "height {h}"
             );
         }
@@ -3127,7 +3126,7 @@ fn block_cache_and_mempool_hub_surface() {
     );
     hub.flush().unwrap();
     let _ = hub.compact();
-    assert_eq!(hub.remove_for_block(&[r.txid], MINED), 1);
+    assert_eq!(hub.remove_for_block(&[r.txid]), 1);
     assert_eq!(hub.live_count(), 0);
     assert!(hub.reorg_reaccept(std::slice::from_ref(&spend)) >= 1);
     let _ = hub.accept_package(std::slice::from_ref(&spend));
@@ -3178,6 +3177,7 @@ fn unified_wire_pipeline_multi_block_to_tip() {
     pin_block_size_weight_from_txstat(&q, &b1);
     confirm_wire_run(&q, &params, ms, &[(Height(1), b1.clone())]).unwrap();
     assert_eq!(q.tip_height(), Some(Height(1)));
+    pin_active_block_rebuild_stamps_txstat(&q, &b1);
     assert_eq!(
         q.tx_body_count(),
         n_before,
@@ -3255,6 +3255,51 @@ fn pin_block_size_weight_from_txstat(q: &Query, b1: &Block) {
     assert_eq!(q.sample_reset_reconstruct_archived(), 1);
     q.store().write_txstat_row(cb_fk, &row).unwrap();
     assert!(q.block_size_weight(Fk(99)).unwrap().is_none());
+}
+
+/// An active block with an unstamped row is rebuilt once: the rebuild
+/// stamps the rows, as `getblockstats` does, so the next read is the txstat
+/// sum again and repeated requests cannot each rebuild.
+fn pin_active_block_rebuild_stamps_txstat(q: &Query, b1: &Block) {
+    use rbitcoin_store::TxStatRow;
+
+    let hash = b1.block_hash().to_byte_array();
+    let (hfk, _) = q.get_header_by_hash(&hash).unwrap().unwrap();
+    let want = (b1.total_size() as u32, b1.weight().to_wu() as u32);
+    let cb_fk = q.header_tx_fks(hfk, Some(&hash)).unwrap().unwrap()[0];
+    let row = q.get_txstat(cb_fk).unwrap().unwrap();
+    let zero = TxStatRow {
+        fee_sat: 0,
+        base: 0,
+        wit_extra: 0,
+    };
+    q.store().write_txstat_row(cb_fk, &zero).unwrap();
+    let _ = q.sample_reset_reconstruct_archived();
+    assert_eq!(q.block_size_weight(hfk).unwrap(), Some(want));
+    assert_eq!(q.sample_reset_reconstruct_archived(), 1);
+    assert_eq!(q.get_txstat(cb_fk).unwrap(), Some(row));
+    assert_eq!(q.block_size_weight(hfk).unwrap(), Some(want));
+    assert_eq!(
+        q.sample_reset_reconstruct_archived(),
+        0,
+        "a stamped block is not rebuilt again"
+    );
+
+    // The summary route's rebuild stamps too.
+    q.store().write_txstat_row(cb_fk, &zero).unwrap();
+    assert!(q.block_tx_summary(&hash).unwrap().is_some());
+    assert_eq!(q.sample_reset_reconstruct_archived(), 1);
+    assert_eq!(
+        q.get_txstat(cb_fk).unwrap(),
+        Some(row),
+        "the summary stamps"
+    );
+
+    // A block that is not the one at the height is never stamped there.
+    let mut other = b1.clone();
+    other.header.nonce = other.header.nonce.wrapping_add(1);
+    let err = q.stamp_txstat_from_block(Height(1), &other).unwrap_err();
+    assert!(err.to_string().contains("not at height"), "{err}");
 }
 
 fn pin_confirm_refuses_without_advancing_tip(

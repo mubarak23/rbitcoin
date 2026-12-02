@@ -17,6 +17,7 @@ crates/rbitcoin-net/src/chain.rs	5
 crates/rbitcoin-net/src/netaddr.rs	47
 crates/rbitcoin-net/src/peer.rs	3
 crates/rbitcoin-net/src/peers.rs	5
+crates/rbitcoin-net/src/sha3_256.rs	26
 crates/rbitcoin-net/src/socks.rs	4
 crates/rbitcoin-net/src/versionbits_warn.rs	2
 crates/rbitcoin-primitives/src/compact.rs	5

@@ -294,6 +294,393 @@ fn put_create_batch(t: &ScriptHashTable, recs: impl AsRef<[ScriptHashRecord]>) -
 }
 
 #[test]
+fn ingest_syncs_the_body_before_the_alloc_header() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc1]);
+    let before = read_alloc_header(t.ovf_file()).unwrap().0.live_count;
+    rbitcoin_store::io_handle::arm_fail_sync(t.ovf_file().io_handle(), 1);
+    let err = t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap_err();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    drop(t);
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    let live = read_alloc_header(t.ovf_file()).unwrap().0.live_count;
+    assert_eq!(live, before, "alloc header moved before the body sync");
+    assert!(t.head_value(&sh).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ingest_syncs_the_alloc_header_before_the_head() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc2]);
+    rbitcoin_store::io_handle::arm_fail_sync_after(t.ovf_file().io_handle(), 1, 1);
+    let err = t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap_err();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    drop(t);
+    assert!(
+        sh_dirty_marked(&dir),
+        "a failed commit keeps scripthash.dirty for a rebuild"
+    );
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert!(
+        t.head_value(&sh).unwrap().is_none(),
+        "ingest head must wait for the alloc-header sync"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn slab_at(v: &ShHeadValue) -> u64 {
+    match v {
+        ShHeadValue::Slab { off, .. } => *off,
+        other => panic!("expected a slab, got {other:?}"),
+    }
+}
+
+fn create_fks(t: &ScriptHashTable, sh: &[u8; 32]) -> Vec<u64> {
+    t.entries(sh).unwrap().iter().map(|(fk, _)| fk.0).collect()
+}
+
+fn word_at(body: &TableFile, off: u64) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    body.read_at(off, &mut buf).unwrap();
+    buf
+}
+
+/// A class change frees the old slab only after the head that named it moved.
+#[test]
+fn ingest_keeps_a_replaced_slab_until_its_head_moves() {
+    for skip in 0..2 {
+        let dir = tmp();
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let sh = script_hash(&[0xc5]);
+        assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+        t.flush().unwrap();
+        let old = t.head_value(&sh).unwrap().unwrap();
+        let handle = t.ovf_file().io_handle();
+        rbitcoin_store::io_handle::arm_fail_sync_after(handle, skip, 1);
+        let err = t
+            .put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)])
+            .unwrap_err();
+        rbitcoin_store::io_handle::disarm_sync(handle);
+        assert!(matches!(err, StoreError::Io { .. }), "{err}");
+        drop(t);
+        let t = ScriptHashTable::open_tiny(&dir).unwrap();
+        assert_eq!(t.head_value(&sh).unwrap(), Some(old));
+        match t.entries(&sh) {
+            Ok(_) => assert_eq!(create_fks(&t, &sh), vec![1, 2], "sync {skip}"),
+            Err(e) => panic!("sync {skip}: the head names a slab the free list overwrote: {e}"),
+        }
+    }
+}
+
+/// The replaced slab is not linked into the free list until the ingest head
+/// that stops naming it is synced. That sync is `insert_many`'s own, inside
+/// the head upserts; the free step adds none for an ingest key.
+#[test]
+fn ingest_frees_a_replaced_slab_after_the_ingest_head_sync() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc6]);
+    assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+    t.flush().unwrap();
+    let off = slab_at(&t.head_value(&sh).unwrap().unwrap());
+    let before = word_at(t.ovf_file(), off);
+    let handle = t.ingest.lock().unwrap().as_ref().unwrap().file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let err = t
+        .put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)])
+        .unwrap_err();
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert_eq!(
+        word_at(t.ovf_file(), off),
+        before,
+        "old slab linked before its head moved"
+    );
+    let state = read_alloc_header(t.ovf_file()).unwrap().0;
+    assert!(!state.free_head.contains(&off), "header names the old slab");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The free-list link is synced before the header that names it.
+#[test]
+fn ingest_syncs_a_freed_link_before_the_header_names_it() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xca]);
+    assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+    t.flush().unwrap();
+    let off = slab_at(&t.head_value(&sh).unwrap().unwrap());
+    let handle = t.ovf_file().io_handle();
+    // Payload and header barriers pass; the third body sync follows the link.
+    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 2, 1);
+    let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    let state = read_alloc_header(t.ovf_file()).unwrap().0;
+    assert!(
+        !state.free_head.contains(&off),
+        "header names a link before its sync: {out:?}"
+    );
+    assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
+    assert_eq!(create_fks(&t, &sh), vec![1, 2, 3, 4]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The header written after a free is synced before the mark drops. The
+/// three body syncs before it are the payloads, the pre-free header, and
+/// the free-list link.
+#[cfg(debug_assertions)]
+#[test]
+fn a_freed_slab_syncs_its_alloc_header_before_the_mark_drops() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xcb]);
+    assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+    t.flush().unwrap();
+    assert!(!dir.join(SH_DIRTY_NAME).exists());
+    let handle = t.ovf_file().io_handle();
+    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 3, 1);
+    let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(
+        matches!(out, Err(StoreError::Io { .. })),
+        "the post-free header sync did not run: {out:?}"
+    );
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "the mark dropped before the freed slab's header synced"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Same on a packed main key: the main head is a bare pwrite, so the free
+/// waits for that file's sync.
+#[test]
+fn ingest_frees_a_main_slab_after_the_main_head_sync() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc9]);
+    let si = t.shard_index(&sh);
+    let mut session = t.pack_shard_session(si).unwrap();
+    push_chain(&mut session, sh, &[Fk(1), Fk(2)]);
+    seal_session(&t, si, session);
+    t.flush().unwrap();
+    let off = slab_at(&t.head_value(&sh).unwrap().unwrap());
+    let body = t.shard_body(si);
+    let before = word_at(body, off);
+    let handle = {
+        let g = t.sorted_main[si].read().unwrap();
+        rbitcoin_store::io_handle::IoHandle::from_file(&g.as_ref().unwrap().val_file)
+    };
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0), rec(sh, 5, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert_eq!(
+        word_at(body, off),
+        before,
+        "old slab linked before main synced: {out:?}"
+    );
+    assert!(matches!(out, Err(StoreError::Io { .. })), "{out:?}");
+    let state = read_alloc_header(body).unwrap().0;
+    assert!(!state.free_head.contains(&off), "header names the old slab");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-class update still syncs the main head before the mark drops.
+/// Two foreign keys and a third share one slab class, so nothing is freed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_same_class_append_syncs_the_main_head_before_the_mark_drops() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc8]);
+    let si = t.shard_index(&sh);
+    let mut session = t.pack_shard_session(si).unwrap();
+    push_chain(&mut session, sh, &[Fk(1), Fk(2)]);
+    seal_session(&t, si, session);
+    t.flush().unwrap();
+    assert!(!dir.join(SH_DIRTY_NAME).exists());
+    let handle = {
+        let g = t.sorted_main[si].read().unwrap();
+        rbitcoin_store::io_handle::IoHandle::from_file(&g.as_ref().unwrap().val_file)
+    };
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let out = t.put_create_batch_append(&[rec(sh, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(
+        matches!(out, Err(StoreError::Io { .. })),
+        "the main head sync did not run: {out:?}"
+    );
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "a same-class append dropped the mark before the main head synced"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A slab key on a sealed overflow file (L0, or L1 after compaction) is freed
+/// only after that head file is synced.
+#[test]
+fn ingest_frees_a_sealed_ovf_slab_after_the_sealed_head_sync() {
+    for l1 in [false, true] {
+        let dir = tmp();
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let sh = script_hash(&[0xdb]);
+        assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+        let fillers: Vec<_> = (0..204u32)
+            .map(|i| {
+                rec(
+                    script_hash(&[0xdc, (i & 0xff) as u8, (i >> 8) as u8]),
+                    5000 + u64::from(i),
+                    0,
+                )
+            })
+            .collect();
+        t.put_create_batch_append(&fillers).unwrap();
+        assert!(
+            t.ingest.lock().unwrap().is_none(),
+            "fillers did not seal ingest"
+        );
+        if l1 {
+            let more: Vec<_> = (0..205u32)
+                .map(|i| {
+                    rec(
+                        script_hash(&[0xe0, (i & 0xff) as u8, (i >> 8) as u8]),
+                        9000 + u64::from(i),
+                        0,
+                    )
+                })
+                .collect();
+            t.put_create_batch_append(&more).unwrap();
+            t.compact_sealed_ovf().unwrap();
+            assert!(t.ovf_l1.lock().unwrap().is_some(), "no L1 after compaction");
+        }
+        assert!(matches!(t.key_home(&sh).unwrap(), KeyHome::SealedOvf));
+        t.flush().unwrap();
+        let off = slab_at(&t.head_value(&sh).unwrap().unwrap());
+        let before = word_at(t.ovf_file(), off);
+        let handle = if l1 {
+            let g = t.ovf_l1.lock().unwrap();
+            rbitcoin_store::io_handle::IoHandle::from_file(&g.as_ref().unwrap().head.val_file)
+        } else {
+            rbitcoin_store::io_handle::IoHandle::from_file(&t.sealed_ovf.lock().unwrap()[0].file)
+        };
+        rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+        let out = t.put_create_batch_append(&[rec(sh, 3, 0), rec(sh, 4, 0)]);
+        rbitcoin_store::io_handle::disarm_sync(handle);
+        assert_eq!(
+            word_at(t.ovf_file(), off),
+            before,
+            "l1={l1}: old slab linked before its sealed head synced: {out:?}"
+        );
+        assert!(
+            matches!(out, Err(StoreError::Io { .. })),
+            "l1={l1}: {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A class change whose batch seals the ingest on its last insert still frees
+/// the old slab: the sealed file was synced when it was written.
+#[test]
+fn ingest_frees_a_replaced_slab_when_the_batch_seals_ingest() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let a = script_hash(&[0xdd]);
+    assert_eq!(put_create_batch(&t, [rec(a, 1, 0), rec(a, 2, 0)]), 2);
+    let old = slab_at(&t.head_value(&a).unwrap().unwrap());
+    let fillers: Vec<_> = (0..203u32)
+        .map(|i| {
+            rec(
+                script_hash(&[0xde, (i & 0xff) as u8, (i >> 8) as u8]),
+                5000 + u64::from(i),
+                0,
+            )
+        })
+        .collect();
+    t.put_create_batch_append(&fillers).unwrap();
+    assert!(t.ingest.lock().unwrap().is_some());
+    let b = (0..=255u8)
+        .map(|i| script_hash(&[0xdf, i]))
+        .find(|k| *k > a)
+        .unwrap();
+    let out = t.put_create_batch_append(&[rec(a, 3, 0), rec(a, 4, 0), rec(b, 9000, 0)]);
+    assert!(
+        t.ingest.lock().unwrap().is_none(),
+        "the batch did not seal ingest"
+    );
+    assert!(out.is_ok(), "{out:?}");
+    assert_eq!(create_fks(&t, &a), vec![1, 2, 3, 4]);
+    assert_eq!(create_fks(&t, &b), vec![9000]);
+    let free = read_alloc_header(t.ovf_file()).unwrap().0.free_head;
+    assert_eq!(free[0], old, "the replaced slab was not freed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A popped free slab is written only after a durable header stops naming it.
+#[test]
+fn ingest_never_leaves_a_free_head_on_a_written_slab() {
+    for skip in 0..3 {
+        let dir = tmp();
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let a = script_hash(&[0xc7]);
+        let b = script_hash(&[0xc8]);
+        assert_eq!(put_create_batch(&t, [rec(a, 1, 0), rec(a, 2, 0)]), 2);
+        let freed = slab_at(&t.head_value(&a).unwrap().unwrap());
+        assert_eq!(put_create_batch(&t, [rec(a, 3, 0), rec(a, 4, 0)]), 2);
+        t.flush().unwrap();
+        let free = read_alloc_header(t.ovf_file()).unwrap().0.free_head;
+        assert_eq!(free[0], freed, "class change did not free the old slab");
+        let link = word_at(t.ovf_file(), freed);
+        let handle = t.ovf_file().io_handle();
+        rbitcoin_store::io_handle::arm_fail_sync_after(handle, skip, 1);
+        let err = t
+            .put_create_batch_append(&[rec(b, 10, 0), rec(b, 11, 0)])
+            .unwrap_err();
+        rbitcoin_store::io_handle::disarm_sync(handle);
+        assert!(matches!(err, StoreError::Io { .. }), "{err}");
+        drop(t);
+        let t = ScriptHashTable::open_tiny(&dir).unwrap();
+        let free = read_alloc_header(t.ovf_file()).unwrap().0.free_head;
+        // Until the header barrier passed (the first two syncs), the reused
+        // slab still holds its link.
+        if free[0] == freed || skip < 2 {
+            assert_eq!(
+                word_at(t.ovf_file(), freed)[..8],
+                link[..8],
+                "sync {skip}: a payload landed on a free slab the durable header names"
+            );
+        }
+        assert!(t.head_value(&b).unwrap().is_none());
+        assert_eq!(create_fks(&t, &a), vec![1, 2, 3, 4]);
+    }
+}
+
+#[test]
+fn last_create_fk_on_rejects_a_slab_whose_used_lies() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0xc3]);
+    assert_eq!(put_create_batch(&t, [rec(sh, 1, 0), rec(sh, 2, 0)]), 2);
+    let val = t.head_value(&sh).unwrap().unwrap();
+    let ShHeadValue::Slab { off, used, .. } = val else {
+        panic!("two creates must be a slab, got {val:?}");
+    };
+    assert_eq!(used, 2);
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    body.write_at(off, &1u16.to_le_bytes()).unwrap();
+    let err = t.last_create_fk_on(body, &val).unwrap_err();
+    match err {
+        StoreError::Corrupt(msg) => assert!(msg.contains("used"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn open_refuses_pack8_paged_mode_10_on_ingest() {
     let dir = tmp();
     {
@@ -1457,6 +1844,32 @@ fn empty_ingest_shard_seal_does_not_walk_slots() {
         .expect("absent ingest is not scanned");
 }
 
+/// `open_sorted_main_shards` trusts any shard whose `.packed` mark exists.
+/// The seal must make the body bytes, length, and alloc header durable first:
+/// a failed body flush leaves no mark, so a crash cannot seal unsynced chains.
+#[cfg(debug_assertions)]
+#[test]
+fn pack_mark_waits_for_the_shard_body_flush() {
+    let dir = tmp();
+    let t = four_shard_table(&dir);
+    let mut session = t.pack_shard_session(0).unwrap();
+    for i in 0..8u8 {
+        let base = u64::from(i) * 10 + 1;
+        push_chain(&mut session, shard0_key(i), &[Fk(base), Fk(base + 1)]);
+    }
+    let pack = session.finish_pack().unwrap();
+    let base = sorted_main_shard_path(dir.path(), 0, t.head_shard_count());
+    rbitcoin_store::io_handle::arm_fail_flush(t.shard_body(0).io_handle(), 1);
+    assert!(
+        t.publish_packed_shard(0, pack).is_err(),
+        "the seal ignored a failed body flush"
+    );
+    assert!(
+        !shard_pack_mark_path(&base).exists(),
+        "the pack mark landed before the shard body was durable"
+    );
+}
+
 fn shard0_key(i: u8) -> [u8; 32] {
     let mut k = [0u8; 32];
     k[0] = i & 0x3f;
@@ -1600,8 +2013,9 @@ fn alloc_header_reads_the_counts() {
 
     let mut next = state;
     next.live_count = 4;
-    next.bump = state.bump + 8;
-    next.free_head[3] = 8192;
+    next.bump = 8192;
+    next.free_head[3] = 4096;
+    body.set_logical_len(next.bump).unwrap();
     write_alloc_header(&body, &next).unwrap();
     let (state, ver) = match read_alloc_header(&body) {
         Ok(v) => v,
@@ -1610,7 +2024,7 @@ fn alloc_header_reads_the_counts() {
     assert_eq!(ver, SH_ALLOC_VERSION);
     assert_eq!(state.live_count, 4);
     assert_eq!(state.bump, next.bump);
-    assert_eq!(state.free_head[3], 8192);
+    assert_eq!(state.free_head[3], 4096);
 }
 
 #[test]
@@ -2491,34 +2905,6 @@ fn extent_whole_page_drop_stays_readable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A failed undo clear must put the tail back. The next unlink then drops it.
-#[test]
-fn extent_undo_clear_failure_keeps_the_old_tail() {
-    let dir = tmp();
-    let n = (SH_PAGE_STREAM_MAX as u64).saturating_add(400);
-    let mut sh = [0u8; 32];
-    sh[0] = 0x3a;
-    let t = ScriptHashTable::create_tiny(&dir).unwrap();
-    let ents: Vec<_> = (1..=n).map(Fk).collect();
-    let mut session = t.pack_shard_session(0).unwrap();
-    push_chain(&mut session, sh, &ents);
-    seal_session(&t, 0, session);
-    t.fail_next_undo_clear();
-    let err = t.unlink_create(&sh, Fk(n), 0).unwrap_err();
-    assert!(
-        err.to_string().contains("scripthash undo clear failed"),
-        "{err}"
-    );
-    assert_eq!(t.entries(&sh).unwrap().len(), n as usize);
-    assert!(t.unlink_create(&sh, Fk(n), 0).unwrap());
-    assert_eq!(t.entries(&sh).unwrap().len(), (n - 1) as usize);
-    t.flush().unwrap();
-    drop(t);
-    let t = ScriptHashTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.entries(&sh).unwrap().len(), (n - 1) as usize);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// `extent_n` past the real chain is a hint. The ver=2 page is still the tail.
 #[test]
 fn append_accepts_inflated_extent_tail() {
@@ -2774,6 +3160,194 @@ fn unlink_batch_publishes_both_heads() {
     let t = ScriptHashTable::open_tiny(&dir).unwrap();
     assert_eq!(t.entries(&a).unwrap().len(), 2);
     assert_eq!(t.entries(&b).unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A batch that names one scripthash twice removes every fk it names.
+#[test]
+fn unlink_batch_merges_a_repeated_scripthash() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let a = script_hash(&[0x65]);
+    for i in 1..=3u64 {
+        put_create(&t, rec(a, i, i as u32));
+    }
+    t.unlink_creates_batch(&[(a, vec![Fk(1)]), (a, vec![Fk(2)])])
+        .unwrap();
+    let fks =
+        |t: &ScriptHashTable| -> Vec<Fk> { t.entries(&a).unwrap().iter().map(|e| e.0).collect() };
+    assert_eq!(fks(&t), vec![Fk(3)]);
+    t.flush().unwrap();
+    drop(t);
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(fks(&t), vec![Fk(3)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two frees on one body take one device barrier, then one alloc header.
+#[test]
+fn unlink_batch_syncs_one_body_once() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let a = script_hash(&[0x63]);
+    let b = script_hash(&[0x64]);
+    for i in 1..=3u64 {
+        put_create(&t, rec(a, i, i as u32));
+        put_create(&t, rec(b, i + 10, i as u32));
+    }
+    let handle = t.ovf_file().io_handle();
+    struct Disarm(rbitcoin_store::io_handle::IoHandle);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            rbitcoin_store::io_handle::disarm_pwrite(self.0);
+        }
+    }
+    let _disarm = Disarm(handle);
+    // Header-drop, payload, then one free-list barrier for both keys. A
+    // fourth sync is the per-key loop.
+    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 3, 1);
+    t.unlink_creates_batch(&[(a, vec![Fk(2)]), (b, vec![Fk(12)])])
+        .unwrap();
+    assert_eq!(t.entries(&a).unwrap().len(), 2);
+    assert_eq!(t.entries(&b).unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two ingest-head rewrites share one page image. The batch syncs the head
+/// once, as the body barrier, and leaves no sidecar. A second sync fails.
+#[test]
+fn unlink_batch_syncs_the_ingest_head_once() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let a = script_hash(&[0x65]);
+    let b = script_hash(&[0x66]);
+    for i in 1..=3u64 {
+        put_create(&t, rec(a, i, i as u32));
+        put_create(&t, rec(b, i + 10, i as u32));
+    }
+    let (handle, ahead) = {
+        let g = t.ingest.lock().unwrap();
+        let head = g.as_ref().unwrap();
+        let path = head.file.path.clone();
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".ahead");
+        let ahead = path.parent().unwrap().join(name);
+        (head.file.io_handle(), ahead)
+    };
+    struct Disarm(rbitcoin_store::io_handle::IoHandle);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            rbitcoin_store::io_handle::disarm_pwrite(self.0);
+        }
+    }
+    let _disarm = Disarm(handle);
+    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
+    t.unlink_creates_batch(&[(a, vec![Fk(2)]), (b, vec![Fk(12)])])
+        .unwrap();
+    assert_eq!(t.entries(&a).unwrap().len(), 2);
+    assert_eq!(t.entries(&b).unwrap().len(), 2);
+    assert!(!ahead.exists(), "ingest ahead sidecar still present");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Covered ingest rows share one head barrier. A second sync is the per-key clear.
+#[test]
+fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let a = script_hash(&[0x21]);
+    let b = script_hash(&[0x22]);
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, a, &[Fk(1)]);
+    push_chain(&mut session, b, &[Fk(2)]);
+    seal_session(&t, 0, session);
+    put_create(&t, rec(script_hash(&[0x23]), 3, 0));
+    {
+        let g = t.ingest.lock().unwrap();
+        let head = g.as_ref().unwrap();
+        head.insert(&a, &ShHeadValue::inline_one(Fk(11))).unwrap();
+        head.insert(&b, &ShHeadValue::inline_one(Fk(12))).unwrap();
+    }
+    let (handle, ahead) = {
+        let g = t.ingest.lock().unwrap();
+        let head = g.as_ref().unwrap();
+        let path = head.file.path.clone();
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".ahead");
+        (head.file.io_handle(), path.parent().unwrap().join(name))
+    };
+    struct Disarm(rbitcoin_store::io_handle::IoHandle);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            rbitcoin_store::io_handle::disarm_pwrite(self.0);
+        }
+    }
+    let _disarm = Disarm(handle);
+    rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
+    t.drop_ingest_covered_by_packed_main(0).unwrap();
+    assert!(t
+        .ingest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .get(&a)
+        .unwrap()
+        .is_none());
+    assert!(t
+        .ingest
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .get(&b)
+        .unwrap()
+        .is_none());
+    assert!(!ahead.exists(), "ingest ahead sidecar still present");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sealed-overflow unlink does not sync ingest, so it must leave an
+/// outstanding ingest `.ahead` image in place.
+#[test]
+fn sealed_unlink_keeps_an_outstanding_ingest_ahead() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh_main = script_hash(&[0x10]);
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, sh_main, &[Fk(1)]);
+    seal_session(&t, 0, session);
+    let sealed = script_hash(&[0xa6, 0x01]);
+    put_create(&t, rec(sealed, 1, 0));
+    put_create(&t, rec(sealed, 2, 0));
+    put_create(&t, rec(sealed, 3, 0));
+    for i in 0..210u32 {
+        let filler = script_hash(&[0xa6, (i & 0xff) as u8, (i >> 8) as u8, 0x06]);
+        if filler == sealed {
+            continue;
+        }
+        put_create(&t, rec(filler, 5000 + u64::from(i), 0));
+    }
+    assert!(matches!(t.key_home(&sealed).unwrap(), KeyHome::SealedOvf));
+    let live = script_hash(&[0xa7]);
+    put_create(&t, rec(live, 9, 0));
+    let ahead = {
+        let g = t.ingest.lock().unwrap();
+        let head = g.as_ref().unwrap();
+        head.stage_rewrites(&[(live, ShHeadValue::inline_one(Fk(9)))])
+            .unwrap();
+        let path = head.file.path.clone();
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".ahead");
+        path.parent().unwrap().join(name)
+    };
+    assert!(ahead.is_file(), "stage must leave an ingest ahead image");
+    t.unlink_creates_batch(&[(sealed, vec![Fk(2)])]).unwrap();
+    assert_eq!(t.entries(&sealed).unwrap().len(), 2);
+    assert!(
+        ahead.is_file(),
+        "sealed unlink removed the ingest ahead image"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4282,4 +4856,667 @@ fn collect_syncs_the_scanned_creates_first() {
         "posts collect named creates whose archive did not sync"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A finished append has synced the bodies and heads it wrote, so the dirty
+/// mark is already gone. Reopen serves that commit, and the same foreign
+/// keys append nothing.
+#[test]
+fn a_published_append_drops_the_dirty_mark() {
+    let dir = tmp();
+    let sh = script_hash(&[0x5e]);
+    let marker = dir.join(SH_DIRTY_NAME);
+    {
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        let (n, _) = t
+            .put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+            .unwrap();
+        assert_eq!(n, 2);
+        assert!(
+            !marker.exists(),
+            "a finished append still leaves scripthash.dirty"
+        );
+    }
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(create_fks(&t, &sh), vec![1, 2]);
+    let (n, _) = t
+        .put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+        .unwrap();
+    assert_eq!(n, 0, "replay of a published append wrote again");
+    assert!(!marker.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed publish holds the mark, so a flush once that call has returned
+/// still leaves `scripthash.dirty`. The hold runs before the publish guard
+/// drops. A flush on this same thread cannot land between those two lines,
+/// so this test does not pin that order.
+#[cfg(debug_assertions)]
+#[test]
+fn a_flush_after_a_failed_publish_leaves_the_mark() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
+        ingest_path(&dir),
+        ingest_oa_slots(HeadScale::Tiny),
+    )
+    .unwrap();
+    let handle = head.file.io_handle();
+    *t.ingest.lock().unwrap() = Some(head);
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let err = t
+        .put_create_batch_append(&[rec(script_hash(&[0x62]), 1, 0)])
+        .expect_err("the new ingest head was not synced");
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    t.flush().unwrap();
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "a flush after a failed publish unlinked the mark"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first keys into an empty ingest are one bulk fill. That fill has no
+/// `.ahead` image, so the commit has to sync the head file itself before it
+/// drops the mark. A failed sync leaves the mark.
+#[cfg(debug_assertions)]
+#[test]
+fn a_first_append_syncs_the_new_ingest_head_before_the_mark_drops() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let head = rbitcoin_store::scripthash_head::ScriptHashHead::create_with_slots(
+        ingest_path(&dir),
+        ingest_oa_slots(HeadScale::Tiny),
+    )
+    .unwrap();
+    let handle = head.file.io_handle();
+    *t.ingest.lock().unwrap() = Some(head);
+    rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
+    let err = t
+        .put_create_batch_append(&[rec(script_hash(&[0x61]), 1, 0)])
+        .expect_err("the new ingest head was not synced");
+    rbitcoin_store::io_handle::disarm_sync(handle);
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(
+        dir.join(SH_DIRTY_NAME).exists(),
+        "a failed ingest sync dropped the mark"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sorting and seeding read the old index. A failed read writes nothing, so
+/// it must not leave a mark that would rebuild a commit that never started.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_seed_does_not_mark_the_index() {
+    use rbitcoin_store::scripthash_head::SLOTS_PER_CHUNK;
+    use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
+    let dir = tmp();
+    let sh = script_hash(&[0x5f]);
+    let marker = dir.join(SH_DIRTY_NAME);
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let chunk = SLOTS_PER_CHUNK as usize * SH_HEAD_SLOT_SIZE;
+    rbitcoin_store::io_handle::arm_fail_pread_len(chunk, 1);
+    let err = t
+        .put_create_batch_append(&[rec(sh, 2, 0)])
+        .expect_err("the seed read was not failed");
+    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(
+        !marker.exists(),
+        "a failed seed marked an index it did not write"
+    );
+    assert_eq!(create_fks(&t, &sh), vec![1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Packing one more foreign key adds it to `live_count` before the slab
+/// is read again. A failed read leaves that count ahead of the body. The
+/// mark is held until a wipe: a later flush would publish the count and
+/// then look clean.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_stage_that_moved_the_allocator_holds_the_mark() {
+    let dir = tmp();
+    let sh = script_hash(&[0x63]);
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    t.put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let handle = t.ovf_file().io_handle();
+    // The durable max reads the slab once. The pack reads it again, after
+    // `live_count` has moved.
+    rbitcoin_store::io_handle::arm_fail_pread_after(handle, 1, 1);
+    let err = t.put_create_batch_append(&[rec(sh, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_pwrite(handle);
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(
+        marker.exists(),
+        "a stage that moved the allocator left no mark"
+    );
+    t.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(
+        marker.exists(),
+        "a later append and flush cleared a mark a failed stage left"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The mark goes only after the index directories are synced, so a seal's
+/// new name is durable before a crash can miss the mark.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn a_published_append_syncs_the_index_directories() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    rbitcoin_store::file::arm_fsync_dir_trace();
+    t.put_create_batch_append(&[rec(script_hash(&[0x60]), 1, 0)])
+        .unwrap();
+    let synced = rbitcoin_store::file::take_fsynced_dirs();
+    assert!(!dir.join(SH_DIRTY_NAME).exists());
+    for sub in ["scripthash.body", "scripthash.ovf"] {
+        let d = dir.join(sub);
+        assert!(d.is_dir(), "{sub}");
+        assert!(
+            synced.contains(&d),
+            "{sub} not synced before the mark dropped: {synced:?}"
+        );
+    }
+    let head = dir.join("scripthash.head");
+    if head.is_dir() {
+        assert!(
+            synced.contains(&head),
+            "scripthash.head not synced before the mark dropped: {synced:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unlink still leaves the mark until `flush`. A mark found at open stays
+/// until a wipe: a sync does not repair bytes a crash may have torn (#2074).
+#[test]
+fn an_unlink_keeps_the_dirty_mark_until_flush() {
+    let dir = tmp();
+    let sh = script_hash(&[0x5a]);
+    let marker = dir.join(SH_DIRTY_NAME);
+    {
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        assert!(!marker.exists(), "a new index is clean");
+        t.put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+            .unwrap();
+        assert!(!marker.exists(), "a finished append drops the mark");
+        t.unlink_creates_batch(&[(sh, vec![Fk(2)])]).unwrap();
+        assert!(marker.exists(), "an unlink marks the index dirty");
+        t.flush().unwrap();
+        assert!(!marker.exists(), "a full flush clears the mark");
+        t.flush_async().unwrap();
+        assert!(!marker.exists());
+    }
+    std::fs::write(&marker, [1u8]).unwrap();
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert!(marker.exists(), "the mark outlives an unclean stop");
+    assert!(sh_dirty_marked(&dir));
+    t.flush().unwrap();
+    t.flush_for_close().unwrap();
+    assert!(marker.exists(), "a mark found at open is held until a wipe");
+    t.clear_dirty_after_wipe().unwrap();
+    assert!(!marker.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unlink's alloc header is not synced. The next append must not remove
+/// the mark: it syncs only the bodies its own keys touch, and a full flush
+/// is what clears an unlink.
+#[test]
+fn an_append_after_an_unlink_keeps_the_dirty_mark() {
+    let dir = tmp();
+    let sh = script_hash(&[0x59]);
+    let marker = dir.join(SH_DIRTY_NAME);
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    t.put_create_batch_append(&[rec(sh, 1, 0), rec(sh, 2, 0)])
+        .unwrap();
+    assert!(!marker.exists(), "a finished append drops the mark");
+    t.unlink_creates_batch(&[(sh, vec![Fk(2)])]).unwrap();
+    assert!(marker.exists(), "an unlink marks the index dirty");
+    t.put_create_batch_append(&[rec(script_hash(&[0x58]), 1, 0)])
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "an append cleared the mark an earlier unlink still needs"
+    );
+    t.seal_ingest().unwrap();
+    assert!(
+        marker.exists(),
+        "a seal cleared the mark an earlier unlink still needs"
+    );
+    t.flush().unwrap();
+    assert!(!marker.exists(), "a full flush clears the unlink mark");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A published batch drops the mark. A later key in the same append that
+/// fails its read before the allocator moves must not hold that mark.
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_after_a_published_batch_does_not_hold_the_mark() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    let victim = script_hash(&[0xee]);
+    t.put_create_batch_append(&[rec(victim, 1, 0), rec(victim, 2, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let room = rbitcoin_store::scripthash_head::ScriptHashHead::seal_room(
+        ingest_oa_slots(HeadScale::Tiny),
+        1,
+    ) as usize;
+    let mut fillers = Vec::new();
+    let mut n = 0u32;
+    while fillers.len() < room {
+        let key = script_hash(&n.to_le_bytes());
+        if key < victim {
+            fillers.push(key);
+        }
+        n += 1;
+    }
+    let mut recs: Vec<_> = fillers.iter().map(|key| rec(*key, 1, 0)).collect();
+    recs.push(rec(victim, 3, 0));
+    // Thread-local: a per-fd arm is cleared by other tests while the first
+    // batch of this append is still committing.
+    let slab = rbitcoin_store::scripthash_layout::slab_bytes(0) as usize;
+    rbitcoin_store::io_handle::arm_fail_pread_len(slab, 1);
+    let err = t.put_create_batch_append(&recs);
+    rbitcoin_store::io_handle::disarm_fail_pread_len();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(
+        !marker.exists(),
+        "a read after a published batch held a clean index"
+    );
+    assert_eq!(create_fks(&t, &fillers[0]), vec![1]);
+    assert_eq!(create_fks(&t, &victim), vec![1, 2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The marker rename can land and its directory sync still fail. The
+/// allocator has already moved. The next append must not drop that file.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_marker_sync_holds_the_mark_for_the_next_append() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    t.put_create_batch_append(&[rec(script_hash(&[0x71]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+    let err = t.put_create_batch_append(&[rec(script_hash(&[0x72]), 1, 0)]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert!(marker.exists(), "the marker rename did not land");
+    t.put_create_batch_append(&[rec(script_hash(&[0x73]), 1, 0)])
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "the next append cleared a mark whose commit never started"
+    );
+    t.flush().unwrap();
+    assert!(
+        marker.exists(),
+        "a flush cleared a mark a failed commit left"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both tries to create the marker fail. The allocator moved in memory and
+/// nothing was published. A flush must persist the header from before that
+/// move.
+#[cfg(debug_assertions)]
+#[test]
+fn a_marker_that_cannot_be_written_restores_the_allocator() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    t.put_create_batch_append(&[rec(script_hash(&[0x81]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(2);
+    let err = t.put_create_batch_append(&[
+        rec(script_hash(&[0x82]), 1, 0),
+        rec(script_hash(&[0x82]), 2, 0),
+    ]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    t.flush().unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap_or_else(|e| {
+            panic!("a flush published an allocator whose commit never started: {e}")
+        })
+        .0;
+    assert_eq!(
+        after.live_count, before.live_count,
+        "a flush published an allocator whose commit never started"
+    );
+    assert_eq!(after.bump, before.bump);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flush that runs after the allocator moves and before the commit must
+/// wait. Storing those words with no mark makes the next open read a bump
+/// past the file and fail, and it does not rebuild. The index is unmarked
+/// at the pause, so `flush_for_close` takes `flush_async`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_flush_during_stage_waits_for_the_commit() {
+    let dir = tmp();
+    let t = std::sync::Arc::new(ScriptHashTable::create_tiny(&dir).unwrap());
+    let key = script_hash(&[0x92]);
+    t.put_create_batch_append(&[rec(script_hash(&[0x93]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    let append = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || {
+            rbitcoin_store::scripthash::arm_pause_before_staged_commit();
+            t.put_create_batch_append(&[rec(key, 2, 0)])
+        })
+    };
+    assert!(
+        rbitcoin_store::scripthash::wait_staged_commit(std::time::Duration::from_secs(5)),
+        "the append did not reach the stage pause"
+    );
+    let flush = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || t.flush())
+    };
+    let close = {
+        let t = std::sync::Arc::clone(&t);
+        std::thread::spawn(move || t.flush_for_close())
+    };
+    let early_flush = flush_finished(&flush, std::time::Duration::from_millis(400));
+    let early_close = flush_finished(&close, std::time::Duration::from_millis(400));
+    rbitcoin_store::scripthash::release_staged_commit();
+    let appended = append.join().unwrap();
+    let flushed = flush.join().unwrap();
+    let closed = close.join().unwrap();
+    assert!(
+        early_flush.is_none(),
+        "flush stored a staged allocator before the commit: {early_flush:?}"
+    );
+    assert!(
+        early_close.is_none(),
+        "flush_for_close stored a staged allocator before the commit: {early_close:?}"
+    );
+    appended.unwrap();
+    flushed.unwrap();
+    closed.unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    assert_eq!(after.live_count, before.live_count + 1);
+    assert_eq!(create_fks(&t, &key), vec![2]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(debug_assertions)]
+fn flush_finished(
+    handle: &std::thread::JoinHandle<Result<(), StoreError>>,
+    timeout: std::time::Duration,
+) -> Option<()> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if handle.is_finished() {
+            return Some(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    handle.is_finished().then_some(())
+}
+
+/// The commit published, then the marker unlink's directory sync failed and
+/// the marker could not be put back. The allocator must stay on the
+/// published words. Putting the old bump back lets a later append reuse a
+/// slab a head still names.
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_marker_unlink_keeps_the_published_allocator() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let key = script_hash(&[0x91]);
+    t.put_create_batch_append(&[rec(script_hash(&[0x90]), 1, 0)])
+        .unwrap();
+    t.flush().unwrap();
+    let before = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    // Marker create, two overflow directory syncs, the body directory, the
+    // overflow directory again, then the marker unlink. Fail that unlink
+    // and the recreate which follows it.
+    rbitcoin_store::io_handle::arm_fail_dir_sync_after(6, 2);
+    let err = t.put_create_batch_append(&[rec(key, 1, 0), rec(key, 2, 0)]);
+    rbitcoin_store::io_handle::disarm_thread_writes();
+    assert!(matches!(err, Err(StoreError::Io { .. })), "{err:?}");
+    assert_eq!(
+        create_fks(&t, &key),
+        vec![1, 2],
+        "the commit did not publish the new key"
+    );
+    let published = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap()
+        .0;
+    assert_eq!(published.live_count, before.live_count + 2);
+    t.flush().unwrap();
+    let after = rbitcoin_store::scripthash::read_alloc_header(t.ovf_file())
+        .unwrap_or_else(|e| panic!("a flush rewrote a published allocator: {e}"))
+        .0;
+    assert_eq!(
+        after.live_count, published.live_count,
+        "a failed marker unlink rolled the allocator back over a published commit"
+    );
+    assert_eq!(after.bump, published.bump);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A same-class update of one sealed file syncs that file. An older sealed
+/// file this commit did not write stays unsynced, and the mark still drops.
+#[cfg(debug_assertions)]
+#[test]
+fn a_sealed_append_does_not_sync_an_untouched_overflow_file() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_DIRTY_NAME);
+    let older = script_hash(&[0xa1]);
+    let newer = script_hash(&[0xb2]);
+    t.put_create_batch_append(&[rec(older, 1, 0), rec(older, 2, 0)])
+        .unwrap();
+    let first: Vec<_> = (0..204u32)
+        .map(|i| rec(script_hash(&[(i & 0xff) as u8, (i >> 8) as u8, 0x11]), 1, 0))
+        .collect();
+    t.put_create_batch_append(&first).unwrap();
+    assert!(
+        t.ingest.lock().unwrap().is_none(),
+        "first fill did not seal"
+    );
+    t.put_create_batch_append(&[rec(newer, 1, 0), rec(newer, 2, 0)])
+        .unwrap();
+    let second: Vec<_> = (0..204u32)
+        .map(|i| rec(script_hash(&[(i & 0xff) as u8, (i >> 8) as u8, 0x22]), 1, 0))
+        .collect();
+    t.put_create_batch_append(&second).unwrap();
+    assert_eq!(t.sealed_ovf.lock().unwrap().len(), 2);
+    t.flush().unwrap();
+    assert!(!marker.exists());
+    let untouched = {
+        let g = t.sealed_ovf.lock().unwrap();
+        rbitcoin_store::io_handle::IoHandle::from_file(&g[0].file)
+    };
+    rbitcoin_store::io_handle::arm_fail_sync(untouched, 1);
+    let out = t.put_create_batch_append(&[rec(newer, 3, 0)]);
+    rbitcoin_store::io_handle::disarm_sync(untouched);
+    assert!(
+        out.is_ok(),
+        "an untouched sealed file blocked the append: {out:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the mark stayed after a commit that did not write the armed file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that returns an error partway may have left half its bytes. Its
+/// mark is held until a wipe, even after a later write and flush succeed.
+#[test]
+fn a_failed_write_holds_the_dirty_mark() {
+    let dir = tmp();
+    let sh = script_hash(&[0x5b]);
+    let marker = dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME);
+    let n = 300u64;
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let many: Vec<_> = (1..=n).map(|i| rec(sh, i, 0)).collect();
+    t.put_create_batch_append(&many).unwrap();
+    t.unlink_creates_batch(&[(sh, (1..=n).map(Fk).collect())])
+        .unwrap();
+    t.flush().unwrap();
+    assert!(!marker.exists(), "nothing pending after a full flush");
+    ScriptHashTable::fail_next_deferred_free();
+    assert!(t.commit_deferred_empty_heads().is_err());
+    assert!(marker.exists(), "the failed commit marked first");
+    t.commit_deferred_empty_heads().unwrap();
+    t.flush().unwrap();
+    assert!(marker.exists(), "held after a failed write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A wipe drops `scripthash.dirty` only once the wipe itself is durable: the
+/// reset bodies are synced and so are the directories whose files the wipe
+/// removed (`.packed` marks, ovf heads).
+// Windows has no directory fsync, so nothing is recorded there.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn the_wipe_clear_syncs_the_index_directories_first() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    t.put_create_batch_append(&[rec(script_hash(&[0x5c]), 1, 0)])
+        .unwrap();
+    rbitcoin_store::file::arm_fsync_dir_trace();
+    t.clear_dirty_after_wipe().unwrap();
+    let synced = rbitcoin_store::file::take_fsynced_dirs();
+    for sub in ["scripthash.body", "scripthash.head", "scripthash.ovf"] {
+        let d = dir.join(sub);
+        if d.is_dir() {
+            assert!(synced.contains(&d), "{sub} not synced: {synced:?}");
+        }
+    }
+    assert!(!dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If removing `scripthash.dirty` succeeds but syncing the directory fails,
+/// the file is gone: the next write must create it again rather than trust
+/// a mark that is no longer on disk.
+#[cfg(unix)]
+#[test]
+fn a_removed_mark_whose_dir_sync_failed_is_written_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp();
+    let marker = dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME);
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x5d]);
+    t.put_create_batch_append(&[rec(sh, 1, 0)]).unwrap();
+    assert!(!marker.exists(), "the append already published");
+    t.unlink_creates_batch(&[(sh, vec![Fk(1)])]).unwrap();
+    assert!(marker.exists(), "the unlink leaves the mark");
+    // Write and search, no read: unlink works, opening the dir to sync fails.
+    let set = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    set(0o300).unwrap();
+    if std::fs::File::open(&dir).is_ok() {
+        // Root ignores the mode; nothing to test.
+        set(0o755).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let flushed = t.flush();
+    set(0o755).unwrap();
+    assert!(flushed.is_err(), "the directory sync failed");
+    assert!(!marker.exists(), "the unlink itself landed");
+    drop(t.begin_dirty_write().unwrap());
+    assert!(marker.exists(), "the next write marks again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A large ingest with no `.occ` opens with unknown occupancy and no room.
+/// When it holds no rows the seal has nothing to move. It retires the empty
+/// table instead of leaving the append loop to retry forever.
+#[test]
+fn append_retires_an_empty_ingest_with_unknown_occupancy() {
+    use rbitcoin_store::scripthash_head::{occ_sidecar_path, ScriptHashHead, OCC_SCAN_BYTE_CAP};
+    use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
+    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-empty-ingest").unwrap();
+    let slots = ((OCC_SCAN_BYTE_CAP / SH_HEAD_SLOT_SIZE as u64) + 1).next_power_of_two();
+    let ingest = ingest_path(&dir);
+    {
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        drop(t);
+        let h = ScriptHashHead::create_with_slots(&ingest, slots).unwrap();
+        h.flush().unwrap();
+    }
+    let _ = std::fs::remove_file(occ_sidecar_path(&ingest));
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    let key = [0xc1u8; 32];
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A detached thread, so a retry loop fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        let rec = ScriptHashRecord {
+            scripthash: key,
+            create_tx_fk: Fk(1),
+        };
+        let got = t.put_create_batch_append(&[rec]).map(|_| ());
+        let _ = tx.send((t, got));
+    });
+    let (t, got) = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the append never finished");
+    got.unwrap();
+    assert_eq!(
+        t.head_value(&key).unwrap(),
+        Some(rbitcoin_store::scripthash_layout::ShHeadValue::inline_one(
+            Fk(1)
+        ))
+    );
+}
+
+/// A new body names its alloc page only after that page is synced. A crash
+/// in between must not leave a length over a page with no SHAL magic, which
+/// open refuses.
+#[test]
+fn init_empty_body_syncs_the_alloc_page_before_its_length() {
+    let dir = tmp();
+    let path = dir.path().join("body");
+    let body = TableFile::create(&path, TableKind::ScriptHash).unwrap();
+    rbitcoin_store::io_handle::arm_fail_sync(body.io_handle(), 1);
+    assert!(
+        init_empty_body(&body).is_err(),
+        "init did not sync the page"
+    );
+    let raw = std::fs::read(&path).unwrap();
+    let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    assert_eq!(
+        len, FILE_HEADER_LEN as u64,
+        "the length came before the sync"
+    );
 }

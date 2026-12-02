@@ -86,6 +86,7 @@ fn script_ok_append_contiguous_and_gap() {
     fn batch_one(h: u32) -> ScriptOkBatch {
         let block = rbitcoin_consensus::genesis_block(&rbitcoin_consensus::ChainParams::regtest());
         ScriptOkBatch {
+            epoch: 0,
             prepared: vec![empty_prepared(h, h as u8)],
             wire_bytes: block.total_size(),
             wire_blocks: vec![Arc::new(block)],
@@ -122,8 +123,20 @@ fn script_ok_append_contiguous_and_gap() {
     assert!(a.append_contiguous(c).is_ok());
     assert_eq!(a.len(), 3);
 
+    let mut other_epoch = batch_one(13);
+    other_epoch.epoch = 1;
+    let err = a
+        .append_contiguous(other_epoch)
+        .expect_err("a different claim epoch does not merge");
+    assert_eq!(err.epoch, 1);
+    assert_eq!(a.len(), 3, "the prefix is unchanged");
+    let next = batch_one(13);
+    assert!(a.append_contiguous(next).is_ok());
+    assert_eq!(a.len(), 4);
+
     assert!(a
         .append_contiguous(ScriptOkBatch {
+            epoch: 0,
             prepared: vec![],
             wire_blocks: vec![],
             batch_parents: rbitcoin_query::BatchParents::new(),
@@ -134,9 +147,10 @@ fn script_ok_append_contiguous_and_gap() {
             holds: Vec::new(),
         })
         .is_ok());
-    assert_eq!(a.len(), 3);
+    assert_eq!(a.len(), 4);
 
     let mut empty = ScriptOkBatch {
+        epoch: 0,
         prepared: vec![],
         wire_blocks: vec![],
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -222,6 +236,7 @@ fn three_stage_write_filter_and_scripts_surface() {
 
     use rbitcoin_query::confirm_run::{confirm_scripts_phase, LoadedBatch, ScriptPreverified};
     let batch = LoadedBatch {
+        epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -239,6 +254,7 @@ fn three_stage_write_filter_and_scripts_surface() {
     assert_eq!(batch.parent_count(), 0);
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     let mut metered = LoadedBatch {
+        epoch: 0,
         prepared: Vec::new(),
         wire_bytes: genesis.total_size(),
         wire_blocks: vec![std::sync::Arc::new(genesis)],
@@ -271,6 +287,7 @@ fn three_stage_write_filter_and_scripts_surface() {
     );
     assert_eq!(metered.parent_count(), 1);
     let script_ok = rbitcoin_query::confirm_run::ScriptOkBatch {
+        epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
         batch_parents: metered.batch_parents,
@@ -323,6 +340,7 @@ fn confirm_archive_kind_refuses_mixed() {
 
 fn empty_loaded_batch() -> rbitcoin_query::confirm_run::LoadedBatch {
     rbitcoin_query::confirm_run::LoadedBatch {
+        epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -555,6 +573,7 @@ fn loaded_at(
     check_scripts: bool,
 ) -> rbitcoin_query::confirm_run::LoadedBatch {
     rbitcoin_query::confirm_run::LoadedBatch {
+        epoch: 0,
         prepared: vec![prepared_at(height, hash, jobs, check_scripts)],
         wire_blocks: Vec::new(),
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -761,6 +780,7 @@ fn expected_bits_extending_height0_and_no_retarget() {
     // ScriptOkBatch empty surfaces (mirror LoadedBatch).
     use rbitcoin_query::confirm_run::{confirm_scripts_phase, LoadedBatch, ScriptPreverified};
     let loaded = LoadedBatch {
+        epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -959,6 +979,7 @@ fn script_wave_skips_preverified_txids() {
         prev_mtp: 0,
     };
     let batch = LoadedBatch {
+        epoch: 0,
         prepared: vec![prepared],
         wire_blocks: vec![],
         batch_parents: rbitcoin_query::BatchParents::new(),
@@ -3404,6 +3425,7 @@ fn structural_run_clears_reused_scratch_between_batches() {
             &wire,
             &bp,
             &jobs,
+            &rbitcoin_query::confirm_run::write::Appended::default(),
             reuse,
         )
         .expect("reused scratch still connects")
@@ -3568,6 +3590,7 @@ fn structural_run_reads_spend_meta_once_per_write() {
         &wire,
         &bp,
         &jobs,
+        &rbitcoin_query::confirm_run::write::Appended::default(),
         &mut reuse,
     )
     .expect("two first spends of an unspent page");
@@ -3593,6 +3616,7 @@ fn structural_run_reads_spend_meta_once_per_write() {
         &again_wire,
         &bp,
         &again_jobs,
+        &rbitcoin_query::confirm_run::write::Appended::default(),
         &mut StructuralReuse::default(),
     )
     .expect_err("the second block spends an outpoint the first block took");

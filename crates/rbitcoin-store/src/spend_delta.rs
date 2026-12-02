@@ -140,8 +140,8 @@ pub const CHECKPOINT_FAILURES_STOP: u32 = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Record bytes a segment holds past its first block; a record that
-    /// would end past them rolls to a new segment. At most
-    /// [`SEGMENT_CAP_MAX`].
+    /// would end past them rolls to a new segment. At most `2 << OFF_BITS`,
+    /// the largest offset a record can name.
     pub segment_cap: u64,
     /// Below this many segments the threshold is [`Policy::sparse_permille`]
     /// alone.
@@ -165,6 +165,9 @@ pub struct Policy {
     /// The directory log folds into a new base once it is longer than this
     /// and than the base.
     pub log_fold_min: u64,
+    /// Open notes, plus a failed checkpoint's sealed ones, at which confirm
+    /// waits for a checkpoint. [`OPEN_EDGE_CAP`] outside tests.
+    pub open_edge_cap: u64,
 }
 
 impl Policy {
@@ -182,6 +185,7 @@ impl Policy {
         reclaim_rate: 2,
         fold_round_pages: 4096,
         log_fold_min: 4 << 20,
+        open_edge_cap: OPEN_EDGE_CAP,
     };
 
     /// The live share, in thousandths, under which a segment is reclaimed
@@ -299,19 +303,6 @@ pub struct CheckpointReport {
     pub total_ms: u64,
 }
 
-/// A checkpoint's detail line is INFO when it is this slow in total.
-pub const CHECKPOINT_SLOW_TOTAL_MS: u64 = 1_000;
-/// A checkpoint's detail line is INFO when its body and segment syncs
-/// together take this long.
-pub const CHECKPOINT_SLOW_SYNC_MS: u64 = 500;
-
-/// Whether the detailed checkpoint line belongs at INFO rather than DEBUG.
-#[doc(hidden)]
-pub fn checkpoint_detail_is_info(r: &CheckpointReport) -> bool {
-    r.total_ms >= CHECKPOINT_SLOW_TOTAL_MS
-        || r.body_sync_ms.saturating_add(r.seg_sync_ms) >= CHECKPOINT_SLOW_SYNC_MS
-}
-
 fn ms_since(t: Instant) -> u64 {
     t.elapsed().as_millis() as u64
 }
@@ -422,9 +413,6 @@ const LEN_BITS: u32 = 12;
 const BASE_BITS: u32 = 7;
 /// A filled count is kept in units of this many slots, rounded up.
 const BASE_UNIT: u16 = 8;
-/// Largest [`Policy::segment_cap`]: a record's offset past the first block
-/// is kept in halves, in `OFF_BITS`.
-pub const SEGMENT_CAP_MAX: u64 = 2 << OFF_BITS;
 
 type Slot = [u8; SLOT];
 
@@ -587,32 +575,34 @@ pub type SpendSyncWake = Arc<(Mutex<bool>, Condvar)>;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn fail_after_next_commit_rename(store: &Path) {
-    *FAIL_AFTER_RENAME.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(store.join(SPEND_DELTA_DIR));
+    FAIL_AFTER_RENAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(store.join(SPEND_DELTA_DIR));
 }
 
 #[cfg(debug_assertions)]
-static FAIL_AFTER_RENAME: Mutex<Option<PathBuf>> = Mutex::new(None);
+static FAIL_AFTER_RENAME: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// Make the next `fold` removal under `store` fail.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn fail_next_fold_removal(store: &Path) {
-    *FAIL_FOLD_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(store.join(SPEND_DELTA_DIR));
+    FAIL_FOLD_REMOVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(store.join(SPEND_DELTA_DIR));
 }
 
 #[cfg(debug_assertions)]
-static FAIL_FOLD_REMOVAL: Mutex<Option<PathBuf>> = Mutex::new(None);
+static FAIL_FOLD_REMOVAL: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 #[cfg(debug_assertions)]
 fn take_fail_after_rename(dir: &Path) -> bool {
-    let mut armed = FAIL_AFTER_RENAME.lock().unwrap_or_else(|e| e.into_inner());
-    if armed.as_deref() == Some(dir) {
-        *armed = None;
-        return true;
-    }
-    false
+    FAIL_AFTER_RENAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(dir)
 }
 
 /// True when the 8-byte slot lies inside the published body.
@@ -1728,11 +1718,11 @@ impl SpendPageLog {
     fn at_edge_cap(&self, g: &Inner) -> bool {
         let failed = self.pace.failures.load(Ordering::Acquire) > 0;
         let held = if failed { g.held_notes() } else { 0 };
-        (g.open.len() as u64).saturating_add(held) >= OPEN_EDGE_CAP
+        (g.open.len() as u64).saturating_add(held) >= self.policy.open_edge_cap
     }
 
     /// Wait while the open notes, and the sealed ones once a checkpoint
-    /// failed, are at [`OPEN_EDGE_CAP`] and a sync thread
+    /// failed, are at [`Policy::open_edge_cap`] and a sync thread
     /// is bound to drain them. Past [`CHECKPOINT_FAILURES_STOP`] failed
     /// checkpoints in a row this returns an error instead of waiting.
     pub fn wait_open_edge_room(&self) -> Result<(), StoreError> {
@@ -2669,11 +2659,7 @@ impl SpendPageLog {
             s.fold_records,
             s.written().saturating_mul(1000) / body_len.max(1)
         );
-        if checkpoint_detail_is_info(r) {
-            rbitcoin_log::info!("store: {detail}");
-        } else {
-            rbitcoin_log::debug!(Store, "{detail}");
-        }
+        rbitcoin_log::debug!(Store, "{detail}");
     }
 
     /// Reclaim eligible segments, sparsest first, while their live share is
@@ -3668,9 +3654,11 @@ fn replay_fold_file(dir: &Path, body: &mut dyn SpentBody) -> Result<(), StoreErr
 fn remove_fold_file(dir: &Path) -> Result<(), StoreError> {
     #[cfg(debug_assertions)]
     {
-        let mut armed = FAIL_FOLD_REMOVAL.lock().unwrap_or_else(|e| e.into_inner());
-        if armed.as_deref() == Some(dir) {
-            *armed = None;
+        if FAIL_FOLD_REMOVAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(dir)
+        {
             return Err(StoreError::io(
                 dir,
                 std::io::Error::other("injected fold removal failure"),

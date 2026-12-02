@@ -69,10 +69,73 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
     block
 }
 
+/// A captured line at DEBUG that contains `needle`.
+fn debug_logged(logs: &[(rbitcoin_log::Level, String)], needle: &str) -> bool {
+    logs.iter()
+        .any(|(level, msg)| *level == rbitcoin_log::Level::Debug && msg.contains(needle))
+}
+
 fn logs_have(needle: &str) -> bool {
     let logs = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
     logs.iter().any(|(_, msg)| msg.contains(needle))
+}
+
+/// Core `LogDebug(BCLog::NET, ...)`: a repeated `version` is a debug line
+/// and keeps the session.
+async fn redundant_version_is_a_debug_line(
+    hub: &rbitcoin_net::chain::ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    sess: &std::sync::Arc<rbitcoin_net::peers::LivePeer>,
+) {
+    rbitcoin_log::capture_logs(true);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
+    push(
+        hub,
+        out_tx,
+        follow,
+        Some(sess.as_ref()),
+        NetworkMessage::Version(hostile_ver(addr)),
+    )
+    .await;
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        debug_logged(&logs, "redundant version message"),
+        "redundant version is a debug line: {logs:?}"
+    );
+    assert_eq!(follow.ban_score, 0, "redundant version must not disconnect");
+}
+
+/// A received addrv2 is a debug line (Core `LogDebug(BCLog::NET,
+/// "received: ...")`). Logs stay captured for the caller.
+async fn received_addrv2_is_a_debug_line(
+    hub: &rbitcoin_net::chain::ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    sess: &std::sync::Arc<rbitcoin_net::peers::LivePeer>,
+) {
+    use bitcoin::p2p::address::AddrV2;
+    let one = vec![bitcoin::p2p::address::AddrV2Message {
+        time: 1_700_000_000,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv4(std::net::Ipv4Addr::new(123, 123, 123, 2)),
+        port: 8333,
+    }];
+    push(
+        hub,
+        out_tx,
+        follow,
+        Some(sess.as_ref()),
+        NetworkMessage::AddrV2(one),
+    )
+    .await;
+    let logs = rbitcoin_log::take_logs();
+    assert!(
+        debug_logged(&logs, "received: addrv2"),
+        "a received addrv2 is a debug line: {logs:?}"
+    );
 }
 
 /// wtxidrelay and sendaddrv2 before verack stick. Ping is logged. A second
@@ -84,11 +147,11 @@ async fn handshake_verack_and_addrv2(
     use bitcoin::p2p::address::AddrV2;
     assert_eq!(
         rbitcoin_net::peer::sendaddrv2_after_verack_log(0),
-        "p2p: sendaddrv2 received after verack, disconnecting peer=0"
+        "sendaddrv2 received after verack, disconnecting peer=0"
     );
     assert_eq!(
         rbitcoin_net::peer::addrv2_message_size_log(1010),
-        "p2p: addrv2 message size = 1010"
+        "addrv2 message size = 1010"
     );
 
     let sess = live_peer(peers, 18444, 1, true);
@@ -147,11 +210,17 @@ async fn handshake_verack_and_addrv2(
         NetworkMessage::Verack,
     )
     .await;
+    // Core `LogDebug(BCLog::NET, ...)`: a repeated handshake message is a
+    // debug line, not an INFO line a peer can flood.
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
     assert!(
-        logs_have("ignoring redundant verack message"),
-        "redundant verack is ignored"
+        debug_logged(&logs, "ignoring redundant verack message"),
+        "redundant verack is a debug line: {logs:?}"
     );
     assert_eq!(follow.ban_score, 0, "redundant verack must not disconnect");
+
+    redundant_version_is_a_debug_line(hub, &out_tx, &mut follow, &sess).await;
 
     rbitcoin_log::capture_logs(true);
     push(
@@ -180,7 +249,10 @@ async fn handshake_verack_and_addrv2(
         })
         .collect();
     follow.ban_score = 0;
+    // Core logs a received addrv2 and its size refusal at debug, and the
+    // oversized list is refused before it is measured.
     rbitcoin_log::capture_logs(true);
+    received_addrv2_is_a_debug_line(hub, &out_tx, &mut follow, &sess).await;
     push(
         hub,
         &out_tx,
@@ -193,9 +265,15 @@ async fn handshake_verack_and_addrv2(
         follow.ban_score >= BAN_SCORE_THRESHOLD,
         "oversized addrv2 must disconnect"
     );
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
     assert!(
-        logs_have("addrv2 message size = 1010"),
-        "oversized addrv2 logs the count"
+        debug_logged(&logs, "addrv2 message size = 1010"),
+        "oversized addrv2 logs the count at debug: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|(_, m)| m.contains("received: addrv2")),
+        "an oversized addrv2 is refused before it is measured: {logs:?}"
     );
 }
 
@@ -450,7 +528,7 @@ async fn unknown_parent_bodies(
     let mut follow = PeerFollowState::new();
     let block = orphan_body(BlockHash::from_byte_array([0xab; 32]), 0);
     let hash = block.block_hash();
-    follow.requested_blocks.insert(hash);
+    follow.requested_blocks.ask(hub, hash);
     push(
         hub,
         &out_tx,
@@ -923,6 +1001,90 @@ async fn tall_unknown_parent_skips_reconstruct(
     );
 }
 
+/// A bad-pow header in a `headers` message is scored too (Core
+/// `BLOCK_INVALID_HEADER`), not only dropped. A fresh header, so the
+/// cached-invalid check does not catch it first.
+async fn headers_with_bad_pow_disconnect(hub: &rbitcoin_net::chain::ChainHub) {
+    let gen = hub.tip_hash().unwrap();
+    let tip_time = hub.tip_header().unwrap().time;
+    let next_h = hub.tip_height().unwrap().saturating_add(1);
+    let mut bad_header = rbitcoin_consensus::mine_regtest_paying(
+        gen,
+        tip_time.saturating_add(7),
+        next_h,
+        op_true(),
+        vec![],
+    )
+    .header;
+    let target = bitcoin::Target::from_compact(bad_header.bits);
+    while bad_header.validate_pow(target).is_ok() {
+        bad_header.nonce = bad_header.nonce.wrapping_add(1);
+    }
+    assert!(!hub.is_block_invalid(&bad_header.block_hash()));
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    push(
+        hub,
+        &out_tx,
+        &mut follow,
+        None,
+        NetworkMessage::Headers(vec![bad_header]),
+    )
+    .await;
+    assert!(
+        follow.ban_score >= BAN_SCORE_THRESHOLD,
+        "a headers message with bad pow must disconnect"
+    );
+    assert!(!hub.knows_header(&bad_header.block_hash()));
+
+    // A stamp past the two-hour window is temporary: not the peer's fault.
+    let now = u32::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let future =
+        rbitcoin_consensus::mine_regtest_paying(gen, now + 3 * 3600 + 7, next_h, op_true(), vec![]);
+    let mut follow = PeerFollowState::new();
+    push(
+        hub,
+        &out_tx,
+        &mut follow,
+        None,
+        NetworkMessage::Headers(vec![future.header]),
+    )
+    .await;
+    assert_eq!(follow.ban_score, 0, "time-too-new headers must not disconnect");
+
+    // The same checks score a compact block's header (Core `invalid header
+    // via cmpctblock`). A fresh too-old stamp, so no cache catches it first.
+    let too_old = rbitcoin_consensus::mine_regtest_paying(gen, 2, next_h, op_true(), vec![]);
+    assert!(!hub.is_block_invalid(&too_old.block_hash()));
+    let cmpct = bitcoin::p2p::message_compact_blocks::CmpctBlock {
+        compact_block: bitcoin::bip152::HeaderAndShortIds {
+            header: too_old.header,
+            nonce: 0,
+            short_ids: vec![],
+            prefilled_txs: vec![bitcoin::bip152::PrefilledTransaction {
+                idx: 0,
+                tx: too_old.txdata[0].clone(),
+            }],
+        },
+    };
+    // Requested, so the low-work filter for unsolicited compact blocks does
+    // not drop it before the header is checked.
+    let mut follow = PeerFollowState::new();
+    follow.cmpct_version = 2;
+    assert!(follow.requested_blocks.claim(hub, too_old.block_hash()));
+    push(hub, &out_tx, &mut follow, None, NetworkMessage::CmpctBlock(cmpct)).await;
+    assert!(
+        follow.ban_score >= BAN_SCORE_THRESHOLD,
+        "a compact block with a too-old header must disconnect"
+    );
+}
+
 /// Bad proof-of-work and a stamp at or below the parent's median time past
 /// disconnect. A stamp past the two-hour window does not.
 async fn header_reject_punishes_except_time(hub: &rbitcoin_net::chain::ChainHub) {
@@ -950,7 +1112,7 @@ async fn header_reject_punishes_except_time(hub: &rbitcoin_net::chain::ChainHub)
     );
     let (out_tx, _rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(bad_pow.block_hash());
+    follow.requested_blocks.ask(hub, bad_pow.block_hash());
     push(hub, &out_tx, &mut follow, None, NetworkMessage::Block(bad_pow.clone())).await;
     assert!(
         follow.ban_score >= BAN_SCORE_THRESHOLD,
@@ -998,7 +1160,7 @@ async fn header_reject_punishes_except_time(hub: &rbitcoin_net::chain::ChainHub)
         "a stamp at or below the median time past is not temporary: {old_err}"
     );
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(too_old.block_hash());
+    follow.requested_blocks.ask(hub, too_old.block_hash());
     push(
         hub,
         &out_tx,
@@ -1043,8 +1205,7 @@ async fn header_reject_punishes_except_time(hub: &rbitcoin_net::chain::ChainHub)
         "a stamp past the two-hour window is temporary: {time_err}"
     );
     let mut follow = PeerFollowState::new();
-    assert!(hub.claim_block_ask(&future.block_hash()));
-    follow.requested_blocks.insert(future.block_hash());
+    assert!(follow.requested_blocks.claim(hub, future.block_hash()));
     push(
         hub,
         &out_tx,
@@ -1132,7 +1293,7 @@ async fn noban_and_manual_bad_block_is_not_punished(
 
     let plain = live_peer(peers, 18472, 21, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(bad_pow.block_hash());
+    follow.requested_blocks.ask(hub, bad_pow.block_hash());
     on_block(
         hub,
         &out_tx,
@@ -1154,7 +1315,7 @@ async fn noban_and_manual_bad_block_is_not_punished(
     peers.set_noban(true);
     let kept = live_peer(peers, 18473, 22, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(bad_pow.block_hash());
+    follow.requested_blocks.ask(hub, bad_pow.block_hash());
     on_block(hub, &out_tx, &mut follow, Some(kept.as_ref()), &bad_pow)
         .await
         .unwrap();
@@ -1174,7 +1335,7 @@ async fn noban_and_manual_bad_block_is_not_punished(
     // `--connect` and `addnode` peers are `manual`.
     let manual = live_peer_as(peers, 18477, 26, rbitcoin_net::peers::PeerConnType::Manual);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(bad_pow.block_hash());
+    follow.requested_blocks.ask(hub, bad_pow.block_hash());
     on_block(hub, &out_tx, &mut follow, Some(manual.as_ref()), &bad_pow)
         .await
         .unwrap();
@@ -1209,8 +1370,7 @@ async fn sixty_four_byte_body_is_mutated(
     let (out_tx, _rx) = peer_out_channel();
     let sender = live_peer(peers, 18474, 23, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(hub, hash);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), &inner)
         .await
@@ -1262,8 +1422,7 @@ async fn empty_body_null_merkle_bans_before_the_header(
     let (out_tx, _rx) = peer_out_channel();
     let sender = live_peer(peers, 18478, 27, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(hub, hash);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), &block)
         .await
@@ -1320,8 +1479,7 @@ async fn invalid_parent_child_is_fetched_after_reconsider(
 
     let sender = live_peer(peers, 18490, 40, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(hub, hash);
     on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), &child)
         .await
         .unwrap();
@@ -1333,8 +1491,7 @@ async fn invalid_parent_child_is_fetched_after_reconsider(
     run_on_tip_accept(|| hub.reconsider_block_inner(parent)).unwrap();
     assert_eq!(hub.tip_hash(), Some(parent));
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(hub, hash);
     on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), &child)
         .await
         .unwrap();
@@ -1342,8 +1499,9 @@ async fn invalid_parent_child_is_fetched_after_reconsider(
 }
 
 /// Core `RemoveBlockRequest` on a merkle-mismatch drop: the body is not the
-/// header's, so another peer must be free to serve the real one.
-async fn merkle_mismatch_forgets_the_ask(
+/// header's. Once the punished sender's session ends, the next peer that
+/// announces the header is asked for the real body.
+async fn merkle_mismatch_leaves_the_body_to_the_next_peer(
     hub: &rbitcoin_net::chain::ChainHub,
     peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
 ) {
@@ -1356,8 +1514,7 @@ async fn merkle_mismatch_forgets_the_ask(
     let (out_tx, _rx) = peer_out_channel();
     let sender = live_peer(peers, 18475, 24, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    assert!(follow.requested_blocks.claim(hub, hash));
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), &wrong)
         .await
@@ -1371,11 +1528,17 @@ async fn merkle_mismatch_forgets_the_ask(
         "Core punishes a mutated block"
     );
     assert!(!hub.is_block_invalid(&hash));
-    assert!(
-        !hub.already_have_or_asked_block(&hash),
-        "a mutated drop forgets the ask so another peer can serve the real body"
+    drop(follow);
+    let (next_tx, mut next_rx) = peer_out_channel();
+    let mut next = PeerFollowState::new();
+    on_headers(hub, &next_tx, &mut next, None, &[wrong.header])
+        .await
+        .unwrap();
+    assert_eq!(
+        asked_blocks(&mut next_rx),
+        vec![hash],
+        "the next peer to announce the header is asked for the body"
     );
-    assert!(!follow.requested_blocks.contains(&hash));
     assert_eq!(hub.tip_hash(), Some(tip));
 }
 
@@ -1458,8 +1621,7 @@ async fn manual_peer_is_asked_again_after_a_mutated_copy(
         );
         let mut follow = PeerFollowState::new();
         admit_pending_header(&mut follow.pending_headers, hash, block.header);
-        follow.requested_blocks.insert(hash);
-        hub.note_asked_block(hash);
+        follow.requested_blocks.ask(hub, hash);
         if n == 2 {
             rbitcoin_log::capture_logs(true);
         }
@@ -1479,7 +1641,7 @@ async fn manual_peer_is_asked_again_after_a_mutated_copy(
         assert!(follow.requested_blocks.contains(&hash), "copy {n}");
         assert_eq!(hub.tip_hash(), Some(tip));
         let mut requested = follow.requested_blocks;
-        take_requested_block(hub, &mut requested, &hash);
+        requested.remove(&hash);
     }
 }
 
@@ -1502,8 +1664,7 @@ async fn sixty_four_byte_kept_peer_and_dropped_session(
     );
     let mut follow = PeerFollowState::new();
     admit_pending_header(&mut follow.pending_headers, short_hash, short.header);
-    follow.requested_blocks.insert(short_hash);
-    hub.note_asked_block(short_hash);
+    follow.requested_blocks.ask(hub, short_hash);
     on_block(hub, &out_tx, &mut follow, Some(manual.as_ref()), &short)
         .await
         .unwrap();
@@ -1516,7 +1677,7 @@ async fn sixty_four_byte_kept_peer_and_dropped_session(
     );
     assert!(follow.requested_blocks.contains(&short_hash));
     let mut requested = follow.requested_blocks;
-    take_requested_block(hub, &mut requested, &short_hash);
+    requested.remove(&short_hash);
 
     let dropped_body = rbitcoin_net::chain::sixty_four_byte_body(tip, time.saturating_add(1));
     let dropped_hash = dropped_body.block_hash();
@@ -1528,8 +1689,7 @@ async fn sixty_four_byte_kept_peer_and_dropped_session(
         dropped_hash,
         dropped_body.header,
     );
-    follow.requested_blocks.insert(dropped_hash);
-    hub.note_asked_block(dropped_hash);
+    follow.requested_blocks.ask(hub, dropped_hash);
     on_block(
         hub,
         &out_tx,
@@ -1556,10 +1716,9 @@ async fn sixty_four_byte_kept_peer_and_dropped_session(
         "the hub ask is clear"
     );
     assert!(
-        hub.claim_block_ask(&dropped_hash),
+        hub.claim_block_ask(&dropped_hash).is_some(),
         "another peer can claim the hash"
     );
-    hub.forget_asked_block(&dropped_hash);
     assert!(!follow.requested_blocks.contains(&dropped_hash));
     assert_eq!(hub.tip_hash(), Some(tip));
 }
@@ -1591,8 +1750,7 @@ async fn signet_block_without_a_witness_commitment_is_invalid() {
     let manual = live_peer_as(&peers, 18496, 90, rbitcoin_net::peers::PeerConnType::Manual);
     let mut follow = PeerFollowState::new();
     admit_pending_header(&mut follow.pending_headers, witnessed_hash, witnessed.header);
-    follow.requested_blocks.insert(witnessed_hash);
-    hub.note_asked_block(witnessed_hash);
+    follow.requested_blocks.ask(&hub, witnessed_hash);
     on_block(
         &hub,
         &out_tx,
@@ -1613,7 +1771,7 @@ async fn signet_block_without_a_witness_commitment_is_invalid() {
         "the kept peer is asked for the real body"
     );
     let mut requested = follow.requested_blocks;
-    take_requested_block(&hub, &mut requested, &witnessed_hash);
+    requested.remove(&witnessed_hash);
 
     let bare = rbitcoin_consensus::mine_empty_regtest(tip, time.saturating_add(1), 1);
     let hash = bare.block_hash();
@@ -1623,8 +1781,7 @@ async fn signet_block_without_a_witness_commitment_is_invalid() {
     let manual = live_peer_as(&peers, 18497, 91, rbitcoin_net::peers::PeerConnType::Manual);
     let mut follow = PeerFollowState::new();
     admit_pending_header(&mut follow.pending_headers, hash, bare.header);
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(&hub, hash);
     on_block(&hub, &out_tx, &mut follow, Some(manual.as_ref()), &bare)
         .await
         .unwrap();
@@ -1686,8 +1843,7 @@ async fn duplicate_pair_disconnects(
     let (out_tx, _rx) = peer_out_channel();
     let sender = live_peer(peers, 18476, 25, true);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(hash);
-    hub.note_asked_block(hash);
+    follow.requested_blocks.ask(hub, hash);
     rbitcoin_log::capture_logs(true);
     on_block(
         hub,
@@ -1736,7 +1892,7 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     }
     let (out_tx, _rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(v3.block_hash());
+    follow.requested_blocks.ask(hub, v3.block_hash());
     rbitcoin_log::reset_repeated_info();
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &v3)
@@ -1759,7 +1915,7 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     .unwrap();
     let future = rbitcoin_consensus::mine_regtest_paying(prev, now + 3 * 3600, 111, op_true(), vec![]);
     let mut follow = PeerFollowState::new();
-    follow.requested_blocks.insert(future.block_hash());
+    follow.requested_blocks.ask(hub, future.block_hash());
     rbitcoin_log::reset_repeated_info();
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &future)
@@ -2012,6 +2168,15 @@ fn overlay_peer(
     net: rbitcoin_net::NetAddr,
     conn: rbitcoin_net::peers::PeerConnType,
 ) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
+    overlay_peer_at(peers, net, conn, None)
+}
+
+fn overlay_peer_at(
+    peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
+    net: rbitcoin_net::NetAddr,
+    conn: rbitcoin_net::peers::PeerConnType,
+    bind: Option<SocketAddr>,
+) -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
     let addr = match net {
         rbitcoin_net::NetAddr::Ip(sock) => sock,
         other => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), other.port()),
@@ -2028,7 +2193,7 @@ fn overlay_peer(
         relay: true,
     };
     let inbound = conn == rbitcoin_net::peers::PeerConnType::Inbound;
-    let peer = peers.register_net(addr, net, addr, &ver, inbound, conn);
+    let peer = peers.register_net(addr, net, bind.unwrap_or(addr), &ver, inbound, conn);
     peer.set_wants_addrv2();
     peer
 }
@@ -2050,6 +2215,68 @@ fn self_announce_nets(peer: &rbitcoin_net::peers::LivePeer) -> Vec<&'static str>
             ref other => panic!("unexpected self-announce {other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn implicit_tor_and_sam_announce_only_on_their_own_listeners() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::PeerConnType::Inbound;
+    use rbitcoin_net::NetAddr;
+
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_discover(true);
+    peers.set_clearnet_listen(true);
+    peers.set_listen_port(18444);
+    peers.set_external_endpoints(vec!["42.42.42.42:18444".parse().unwrap()]);
+    peers.set_p2p_onion(
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
+        18444,
+    );
+    peers.set_overlay_loopback_forward(true);
+    let tor = "127.0.0.1:18445".parse().unwrap();
+    let localhost = "127.0.0.1:18444".parse().unwrap();
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(tor),
+        onion_bind_is_implicit: true,
+        ..Default::default()
+    });
+    let loopback = "127.0.0.1:51000".parse().unwrap();
+    let sam = overlay_peer_at(&peers, loopback, Inbound, Some(localhost));
+    assert!(sam.take_local_addr_due(1_000).is_none());
+    assert!(self_announce_nets(&sam).is_empty());
+
+    peers.set_p2p_i2p(NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    });
+    assert_eq!(self_announce_nets(&sam), ["i2p"]);
+    for bind in ["127.0.0.1:18446", "127.0.0.2:18444"] {
+        let direct = overlay_peer_at(&peers, loopback, Inbound, Some(bind.parse().unwrap()));
+        assert!(self_announce_nets(&direct).is_empty(), "{bind}");
+    }
+
+    let wildcard = overlay_peer_at(
+        &peers,
+        NetAddr::from_socket("[::ffff:127.0.0.1]:51000".parse().unwrap()),
+        Inbound,
+        Some("[::]:18444".parse().unwrap()),
+    );
+    assert!(wildcard.take_local_addr_due(1_000).is_none());
+    assert_eq!(self_announce_nets(&wildcard), ["i2p"]);
+
+    assert_eq!(
+        self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(tor))),
+        ["onion"]
+    );
+
+    // Disjoint binds can share a port. SAM's IPv4 localhost target may
+    // resolve to the marked socket in that case, so neither identity is safe.
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some(localhost),
+        onion_bind_is_implicit: true,
+        ..Default::default()
+    });
+    assert!(self_announce_nets(&overlay_peer_at(&peers, loopback, Inbound, Some(localhost))).is_empty());
 }
 
 /// Onion, I2P and `--external-ip` all set. Each link announces only the
@@ -2079,6 +2306,7 @@ fn self_announce_stays_on_the_link_network() {
             peers.set_p2p_onion(onion.host_str(), onion.port());
         }
         if with_i2p {
+            peers.set_overlay_loopback_forward(true);
             peers.set_p2p_i2p(i2p);
         }
         peers
@@ -2086,6 +2314,17 @@ fn self_announce_stays_on_the_link_network() {
 
     let out = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
     let inbound = rbitcoin_net::peers::PeerConnType::Inbound;
+    let starting = hub_with(true, false);
+    starting.set_overlay_loopback_forward(true);
+    let starting_peer = overlay_peer(&starting, loopback_inbound, inbound);
+    assert!(
+        starting_peer.take_local_addr_due(1_000).is_none(),
+        "SAM ingress cannot announce a clearnet address while starting"
+    );
+    assert!(self_announce_nets(&starting_peer).is_empty());
+    starting.set_p2p_i2p(i2p);
+    assert_eq!(self_announce_nets(&starting_peer), ["i2p"]);
+
     let peers = hub_with(true, true);
     assert_eq!(
         self_announce_nets(&overlay_peer(&peers, clearnet_peer, out)),
@@ -2119,19 +2358,23 @@ fn self_announce_stays_on_the_link_network() {
         self_announce_nets(&overlay_peer(&peers, other_i2p, out)),
         ["i2p"]
     );
-    assert!(
-        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)).is_empty(),
-        "loopback inbound could be Tor or I2P, so it gets nothing"
+    assert_eq!(
+        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)),
+        ["i2p"]
     );
 
     let tor_only = hub_with(true, false);
+    tor_only.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
+        onion_bind: loopback_inbound.socket_addr(),
+        ..Default::default()
+    });
     let tor_inbound = overlay_peer(&tor_only, loopback_inbound, inbound);
     assert_eq!(
         self_announce_nets(&tor_inbound),
         ["onion"],
         "inbound on the onion listener gets the onion and not the clearnet IP"
     );
-    let v1_tor_inbound = live_peer(&tor_only, 51001, 41, true);
+    let v1_tor_inbound = live_peer(&tor_only, 51000, 41, true);
     assert!(
         v1_tor_inbound.take_self_announce_msg().is_none(),
         "v1 ADDR on the onion listener must not carry the clearnet IP"
@@ -2255,6 +2498,7 @@ fn external_onion_announcement_uses_the_configured_or_listen_port_on_tor() {
 
 #[test]
 fn external_onion_withholds_self_announcements_on_shared_loopback() {
+    use rbitcoin_net::net_permissions::{parse_whitelist, NetPermTable};
     use rbitcoin_net::peers::PeerConnType::Inbound;
 
     let peers = rbitcoin_net::PeerHub::new();
@@ -2271,6 +2515,18 @@ fn external_onion_withholds_self_announcements_on_shared_loopback() {
     assert!(inbound().take_local_addr_due(1_000).is_none());
     assert!(inbound().take_self_announce_msg().is_none());
 
+    peers.set_net_perms(NetPermTable {
+        onion_bind: Some("127.0.0.1:18446".parse().unwrap()),
+        onion_bind_is_implicit: true,
+        whitelist: vec![parse_whitelist("relay@127.0.0.1").unwrap()],
+        ..Default::default()
+    });
+    assert!(inbound().take_local_addr_due(1_000).is_none());
+    assert!(inbound().take_self_announce_msg().is_none());
+    let socket = loopback.socket_addr().unwrap();
+    assert!(peers.permission_strings(socket, true, socket).is_empty());
+
+    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(rbitcoin_net::NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,
@@ -2362,6 +2618,7 @@ fn marked_tor_listener_announces_the_public_onion() {
         dest: [0x11; 32],
         port: 0,
     };
+    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(i2p);
     assert_eq!(announce(tor_bind), public.parse().unwrap());
     assert_eq!(announce(normal_bind), i2p);
@@ -2430,6 +2687,7 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
     let external_onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
     let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_p2p_onion(onion.host_str(), onion.port());
+    peers.set_overlay_loopback_forward(true);
     peers.set_p2p_i2p(i2p);
     peers.set_tor_wallet_onion(tor_wallet.host_str(), tor_wallet.port());
     peers.set_listen_port(50002);
@@ -2456,9 +2714,10 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
         peers.is_own_address(tor_wallet),
         "a down wallet onion is still filtered from address replies"
     );
-    assert!(
-        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)).is_empty(),
-        "a loopback inbound still cannot tell Tor from I2P, so it gets neither"
+    assert_eq!(
+        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)),
+        ["i2p"],
+        "the I2P announcement continues while native Tor is down"
     );
 
     peers.set_external_endpoints(vec![external_onion.parse().unwrap()]);
@@ -2743,15 +3002,18 @@ fn getaddr_reply_omits_own_addresses() {
     let rbitcoin_net::NetAddr::Onion { pk: wallet_pk, .. } = wallet_onion else {
         unreachable!()
     };
-    peers.learn_addrv2(
-        rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
-        &[
+    let rows = [
         gossip(AddrV2::TorV3(pk), 8333),
         gossip(AddrV2::TorV3(wallet_pk), 8333),
         gossip(AddrV2::I2p([0x11; 32]), 0),
         gossip(AddrV2::Ipv4(Ipv4Addr::new(42, 42, 42, 42)), 8333),
         gossip(AddrV2::Ipv4(Ipv4Addr::new(93, 184, 216, 34)), 8333),
-    ]);
+    ];
+    peers.learn_addrv2(
+        rbitcoin_net::NetAddr::Ip(SocketAddr::from(([198, 51, 100, 7], 8333))),
+        &rows,
+        peers.now_secs(),
+    );
     let early_bind = SocketAddr::from(([127, 0, 0, 1], 8333));
     let cached = peers.addr_response_net(early_bind, true);
     assert_eq!(cached.len(), 1, "{cached:?}");
@@ -2813,10 +3075,11 @@ async fn peer_header_dos_and_self_announce() {
 
     tall_unknown_parent_skips_reconstruct(&hub, &peers).await;
     header_reject_punishes_except_time(&hub).await;
+    headers_with_bad_pow_disconnect(&hub).await;
     noban_and_manual_bad_block_is_not_punished(&hub, &peers).await;
     sixty_four_byte_body_is_mutated(&hub, &peers).await;
     empty_body_null_merkle_bans_before_the_header(&hub, &peers).await;
-    merkle_mismatch_forgets_the_ask(&hub, &peers).await;
+    merkle_mismatch_leaves_the_body_to_the_next_peer(&hub, &peers).await;
     manual_peer_is_asked_again_after_a_mutated_copy(&hub, &peers).await;
     sixty_four_byte_kept_peer_and_dropped_session(&hub, &peers).await;
     invalid_parent_child_is_fetched_after_reconsider(&hub, &peers).await;
@@ -4177,6 +4440,452 @@ async fn failure_walk_does_not_spend_the_work_walk_cache() {
         steps <= bound,
         "a stored fork that fits in the cap is scored once per walk: {steps} steps, bound {bound}"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Fill `follow`'s pending map to the cap with headers whose parents are
+/// unknown.
+fn fill_pending_orphans(follow: &mut PeerFollowState, like: &bitcoin::block::Header) {
+    let mut leaf = 0u32;
+    while follow.pending_headers.len() < MAX_PENDING_HEADERS {
+        let mut merkle = [0x6bu8; 32];
+        merkle[..4].copy_from_slice(&leaf.to_le_bytes());
+        let mut hdr = *like;
+        hdr.prev_blockhash = bitcoin::BlockHash::from_byte_array([0x77; 32]);
+        hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array(merkle);
+        hdr.time = like.time + 1;
+        rbitcoin_consensus::grind_regtest_pow(&mut hdr);
+        follow.pending_headers.insert(hdr.block_hash(), hdr);
+        leaf += 1;
+    }
+}
+
+/// Bytes of the entries of a full pending map. A copy of its table is
+/// about twice that.
+fn pending_map_bytes() -> usize {
+    std::mem::size_of::<(bitcoin::BlockHash, bitcoin::block::Header)>() * MAX_PENDING_HEADERS
+}
+
+/// Compact block whose header is `header`. The coinbase is only there so
+/// the short-id encoding has a transaction; the header bytes are `header`.
+fn cmpct_of_header(header: &bitcoin::block::Header) -> NetworkMessage {
+    use bitcoin::bip152::HeaderAndShortIds;
+    use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+
+    let mut block = orphan_body(header.prev_blockhash, header.nonce);
+    block.header = *header;
+    let hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap();
+    NetworkMessage::CmpctBlock(CmpctBlock { compact_block: hsi })
+}
+
+/// Send `msg` and return the largest allocation this thread asked for, and
+/// how many asks had the size of `table`, the pending map's own table: a
+/// copy of the map asks for exactly that. The header job runs on this
+/// thread for a hub with no shared handle.
+async fn asks_for(
+    hub: &rbitcoin_net::chain::ChainHub,
+    out_tx: &PeerOutTx,
+    follow: &mut PeerFollowState,
+    peer: &rbitcoin_net::peers::LivePeer,
+    table: usize,
+    msg: NetworkMessage,
+) -> (usize, usize) {
+    crate::alloc_count::watch(table);
+    let _ = crate::alloc_count::take_largest();
+    push(hub, out_tx, follow, Some(peer), msg).await;
+    (
+        crate::alloc_count::take_largest(),
+        crate::alloc_count::take_hits(),
+    )
+}
+
+/// A headers message does not copy the peer's pending map: against a full
+/// map of 8,000 headers, a one-header batch that does not connect asks for
+/// nothing the size of that map's table, above the work floor or under it.
+/// A compact block on our tip does not copy it either.
+#[tokio::test]
+async fn headers_message_does_not_copy_the_pending_map() {
+    use bitcoin::bip152::HeaderAndShortIds;
+    use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy");
+    // Not `into_arc`: with no shared handle the header job runs here.
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18624, 64, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let _ = crate::alloc_count::take_largest();
+    fill_pending_orphans(&mut follow, &tip);
+    let table = crate::alloc_count::take_largest();
+    let entries = pending_map_bytes();
+    for (case, floor) in [("above the floor", None), ("under the floor", Some([0x7f; 32]))] {
+        hub.set_minimum_chain_work(floor);
+        let mut stray = tip;
+        stray.prev_blockhash = bitcoin::BlockHash::from_byte_array([0x78; 32]);
+        stray.time = tip.time + 2;
+        stray.nonce = u32::from(floor.is_some());
+        rbitcoin_consensus::grind_regtest_pow(&mut stray);
+        let (largest, copies) = asks_for(
+            &hub,
+            &out_tx,
+            &mut follow,
+            &peer,
+            table,
+            NetworkMessage::Headers(vec![stray]),
+        )
+        .await;
+        assert_eq!(copies, 0, "{case}: a {table} B ask copied the map");
+        assert!(largest < entries / 8, "{case}: largest ask {largest} B against a {entries} B map");
+        assert_eq!(follow.pending_headers.len(), MAX_PENDING_HEADERS, "{case}");
+    }
+    // A compact block on our tip reaches the header job.
+    hub.set_minimum_chain_work(None);
+    follow.send_cmpct = true;
+    follow.cmpct_version = 2;
+    let mut block = orphan_body(tip.block_hash(), 0);
+    rbitcoin_consensus::grind_regtest_pow(&mut block.header);
+    let hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap();
+    let (_, copies) = asks_for(
+        &hub,
+        &out_tx,
+        &mut follow,
+        &peer,
+        table,
+        NetworkMessage::CmpctBlock(CmpctBlock { compact_block: hsi }),
+    )
+    .await;
+    assert_eq!(copies, 0, "compact block: a {table} B ask copied the map");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A chain of 8,000 parked headers is admitted by `headers` messages, not
+/// written straight into the map. One new header on its tip, and a resend
+/// of that tip, must cost the batch: a handful of path-work steps and no
+/// allocation on the scale of the parked map. That holds with no work
+/// floor, with a floor this chain meets, and with a floor it does not.
+#[tokio::test]
+async fn one_header_on_a_parked_chain_does_not_walk_it() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-one");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18626, 66, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let chain = regtest_header_chain(
+        BlockHash::from_byte_array([0x7a; 32]),
+        MAX_PENDING_HEADERS as u32,
+    );
+    for batch in chain.chunks(MAX_HEADERS_RESULTS) {
+        push(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            NetworkMessage::Headers(batch.to_vec()),
+        )
+        .await;
+    }
+    assert_eq!(follow.pending_headers.len(), MAX_PENDING_HEADERS);
+    assert!(peer.best_known().is_none(), "a parked chain is not best known");
+    let entries = pending_map_bytes();
+    let tip = *chain.last().unwrap();
+    let extension = regtest_headers_after(&tip, 1);
+    let floors = [
+        ("no floor", None),
+        ("floor met", Some([0u8; 32])),
+        ("floor not met", Some([0x7f; 32])),
+    ];
+    for (floor_name, floor) in floors {
+        hub.set_minimum_chain_work(floor);
+        for (kind, headers) in [
+            ("new header", extension.clone()),
+            ("parked tip", vec![tip]),
+        ] {
+            let _ = hub.take_path_work_steps();
+            let (largest, _) = asks_for(
+                &hub,
+                &out_tx,
+                &mut follow,
+                &peer,
+                entries,
+                NetworkMessage::Headers(headers),
+            )
+            .await;
+            let steps = hub.take_path_work_steps();
+            assert!(
+                steps <= 64,
+                "{floor_name} / {kind}: {steps} path-work steps"
+            );
+            assert!(
+                largest < entries / 8,
+                "{floor_name} / {kind}: largest ask {largest} B against a {entries} B map"
+            );
+            assert!(
+                peer.best_known().is_none(),
+                "{floor_name} / {kind}: a parked chain is not best known"
+            );
+        }
+    }
+    assert_eq!(follow.pending_headers.len(), MAX_PENDING_HEADERS);
+    // A compact block on that tip is the same bound. No work floor still
+    // walks the chain today (`keep_pending_connecting_paths`, then the
+    // body fetch). A floor this node does not meet walks it from
+    // `any_header_path_meets_minwork`, which `block` uses as well.
+    follow.send_cmpct = true;
+    follow.cmpct_version = 2;
+    for (floor_name, floor) in [("no floor", None), ("floor not met", Some([0x7f; 32]))] {
+        hub.set_minimum_chain_work(floor);
+        let _ = hub.take_path_work_steps();
+        let (largest, _) = asks_for(
+            &hub,
+            &out_tx,
+            &mut follow,
+            &peer,
+            entries,
+            cmpct_of_header(&tip),
+        )
+        .await;
+        let steps = hub.take_path_work_steps();
+        assert!(
+            steps <= 64,
+            "{floor_name} / compact block: {steps} path-work steps"
+        );
+        assert!(
+            largest < entries / 8,
+            "{floor_name} / compact block: largest ask {largest} B against a {entries} B map"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Park the child before the page that connects its parent, under a work
+/// floor so that page is not stored. The child's mark is rooted at that
+/// parent, and the parent arrives with its own parent already parked, so
+/// the known-parent drop does not see it. One more header on the child
+/// still reaches this node's tip and answers getheaders.
+#[tokio::test]
+async fn a_later_connecting_page_clears_parked_marks() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-join");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    hub.set_minimum_chain_work(Some([0x7f; 32]));
+    assert!(!hub.meets_minimum_chain_work());
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18627, 67, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let chain = regtest_headers_after(&tip, 3);
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![chain[2]]),
+    )
+    .await;
+    assert!(peer.best_known().is_none(), "the child does not connect yet");
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![chain[0], chain[1]]),
+    )
+    .await;
+    let extension = regtest_headers_after(&chain[2], 1);
+    peer.note_awaiting_headers();
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(extension),
+    )
+    .await;
+    assert!(
+        !peer.is_awaiting_headers(),
+        "a header on the parked child answers getheaders once its parent arrives"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two headers parked before their parent are marked at that parent. The
+/// parent, parked next, is marked at its own unknown parent. Once another
+/// peer stores that header, a header on the first two reaches it through
+/// both marks, connects, and is stored.
+#[tokio::test]
+async fn a_chain_parked_out_of_order_connects_once_its_root_is_known() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-root-chain");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18628, 68, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let chain = regtest_headers_after(&tip, 5);
+    for page in [vec![chain[2]], vec![chain[3]], vec![chain[1]]] {
+        push(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            NetworkMessage::Headers(page),
+        )
+        .await;
+    }
+    let other = live_peer(&peers, 18629, 69, true);
+    let (other_tx, _other_rx) = peer_out_channel();
+    push(
+        &hub,
+        &other_tx,
+        &mut PeerFollowState::new(),
+        Some(other.as_ref()),
+        NetworkMessage::Headers(vec![chain[0]]),
+    )
+    .await;
+    assert!(hub.knows_header(&chain[0].block_hash()));
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![chain[4]]),
+    )
+    .await;
+    assert!(
+        hub.knows_header(&chain[4].block_hash()),
+        "a header on the parked chain connects once its root is known"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Newest-first, each message is the parent of the headers already parked.
+/// Rewriting every descendant on that admit copies the parked set. The last
+/// header of an 8,000-header chain must stay inside the one-batch bound,
+/// and one more header on the leaf must still stop at the mark.
+#[tokio::test]
+async fn newest_first_park_does_not_copy_the_descendant_set() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parked-chain-newest");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18628, 68, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let chain = regtest_header_chain(
+        BlockHash::from_byte_array([0x7b; 32]),
+        MAX_PENDING_HEADERS as u32,
+    );
+    let entries = pending_map_bytes();
+    // Every parent is still unknown, so none of these admits connect.
+    // `chain[0]` is the oldest and is sent once, below, so its admit is the one measured.
+    for hdr in chain.iter().rev().take(chain.len() - 1) {
+        push(
+            &hub,
+            &out_tx,
+            &mut follow,
+            Some(peer.as_ref()),
+            NetworkMessage::Headers(vec![*hdr]),
+        )
+        .await;
+    }
+    assert_eq!(follow.pending_headers.len(), MAX_PENDING_HEADERS - 1);
+    let (largest, _) = asks_for(
+        &hub,
+        &out_tx,
+        &mut follow,
+        &peer,
+        entries,
+        NetworkMessage::Headers(vec![chain[0]]),
+    )
+    .await;
+    assert!(
+        largest < entries / 8,
+        "newest-first admit copied the descendant set: {largest} B against a {entries} B map"
+    );
+    assert_eq!(follow.pending_headers.len(), MAX_PENDING_HEADERS);
+    let tip = *chain.last().unwrap();
+    let extension = regtest_headers_after(&tip, 1);
+    let _ = hub.take_path_work_steps();
+    let (largest, _) = asks_for(
+        &hub,
+        &out_tx,
+        &mut follow,
+        &peer,
+        entries,
+        NetworkMessage::Headers(extension),
+    )
+    .await;
+    let steps = hub.take_path_work_steps();
+    assert!(
+        steps <= 64,
+        "newest-first leaf: {steps} path-work steps"
+    );
+    assert!(
+        largest < entries / 8,
+        "newest-first leaf: largest ask {largest} B against a {entries} B map"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A connecting batch at the cap stages its evictions in the map and puts
+/// them back when it still does not fit: 7,000 parked ancestors of its
+/// parent stay, 1,000 headers that fail proof of work go, and 2,000 more
+/// would still overflow. The map is as it was, and no step copied it. The
+/// eviction's path-work memo and the batch's path walk are map-sized here,
+/// so this pins copies by the map's exact table size.
+#[tokio::test]
+async fn refused_room_for_a_batch_restores_the_pending_map() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-no-copy-evict");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18625, 65, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let trunk = regtest_headers_after(&tip, 7_000);
+    let _ = crate::alloc_count::take_largest();
+    for hdr in &trunk {
+        follow.pending_headers.insert(hdr.block_hash(), *hdr);
+    }
+    let mut leaf = 0u32;
+    while follow.pending_headers.len() < MAX_PENDING_HEADERS {
+        let mut hdr = tip;
+        hdr.prev_blockhash = bitcoin::BlockHash::from_byte_array([0x79; 32]);
+        hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x5c; 32]);
+        hdr.nonce = leaf;
+        // Mainnet's target: these headers do not meet the work they claim.
+        hdr.bits = bitcoin::CompactTarget::from_consensus(0x1d00ffff);
+        follow.pending_headers.insert(hdr.block_hash(), hdr);
+        leaf += 1;
+    }
+    let table = crate::alloc_count::take_largest();
+    let before = follow.pending_headers.clone();
+    let batch = regtest_headers_after(trunk.last().unwrap(), 2_000);
+    let (_, copies) = asks_for(
+        &hub,
+        &out_tx,
+        &mut follow,
+        &peer,
+        table,
+        NetworkMessage::Headers(batch),
+    )
+    .await;
+    assert_eq!(copies, 0, "a {table} B ask copied the map");
+    assert!(follow.pending_headers == before, "the refused batch left the map as it was");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -256,52 +256,44 @@ fn merkle_mismatch_clears_body_and_shrinks() {
 }
 
 #[test]
-fn tip_window_missing_strong_shrinks() {
+fn open_restores_strong_bits_from_fence() {
     let dir = tmp();
-    let s = Store::create_tiny(&dir).unwrap();
-    let mut parent_hash = [0u8; 32];
-    let mut prev = Fk::NULL;
-    let mut tip_tx = Fk::NULL;
-    for h in 0u32..3 {
-        let tx_fk = put_coinbase(&s, h as u8 + 1);
-        let txid = s.txs.body_txid(tx_fk).unwrap();
-        let rec = hdr_merkle(prev, parent_hash, h as u8, txid);
-        parent_hash = rec.hash;
-        let hfk = s.put_header(&rec).unwrap();
-        s.header_txs
-            .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, tx_fk, 1)
-            .unwrap();
-        s.strong_tx
-            .set_strong(&rbitcoin_store::ClassCWrite::for_test(), tx_fk, hfk)
-            .unwrap();
-        s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), hfk)
-            .unwrap();
-        prev = hfk;
-        tip_tx = tx_fk;
+    let first_tx;
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        let write = rbitcoin_store::ClassCWrite::for_test();
+        let mut parent_hash = [0u8; 32];
+        let mut prev = Fk::NULL;
+        let mut txs = Vec::new();
+        for h in 0u32..8 {
+            let tx_fk = put_coinbase(&s, h as u8 + 1);
+            let txid = s.txs.body_txid(tx_fk).unwrap();
+            let rec = hdr_merkle(prev, parent_hash, h as u8, txid);
+            parent_hash = rec.hash;
+            let hfk = s.put_header(&rec).unwrap();
+            s.header_txs.put_range(&write, hfk, tx_fk, 1).unwrap();
+            s.strong_tx.set_strong(&write, tx_fk, hfk).unwrap();
+            s.confirmed.set(&write, Height(h), hfk).unwrap();
+            prev = hfk;
+            txs.push(tx_fk);
+        }
+        s.rebuild_height_fence().unwrap();
+        s.flush_class_c_tip().unwrap();
+        first_tx = txs[0];
+        s.strong_tx.set_unstrong(&write, first_tx).unwrap();
+        s.strong_tx.flush().unwrap();
+        assert!(!s.strong_tx.is_strong(first_tx).unwrap());
     }
-    s.rebuild_height_fence().unwrap();
-    s.flush_class_c_tip().unwrap();
-    s.headers.flush().unwrap();
-    s.txs.flush().unwrap();
-    s.header_txs.flush().unwrap();
-    assert_eq!(s.confirmed.tip_height(), Some(Height(2)));
-    s.strong_tx
-        .set_unstrong(&rbitcoin_store::ClassCWrite::for_test(), tip_tx)
-        .unwrap();
 
-    let r = s.revalidate_tip_window_n(6).unwrap();
-    assert_eq!(
-        r.first_bad_reason,
-        Some("strong bits missing in tip window")
+    let s = Store::open_tiny(&dir).unwrap();
+    s.repair_strong_not_on_fence().unwrap();
+    assert!(s.restore_strong_from_fence().unwrap() > 0);
+    s.strong_tx.flush().unwrap();
+    assert!(
+        s.strong_tx.is_strong(first_tx).unwrap(),
+        "restore must set a fence bit a torn strong flush cleared"
     );
-    assert!(r.tip_shrunk, "must shrink: {r:?}");
-    assert_eq!(s.confirmed.tip_height(), Some(Height(1)));
-    assert_eq!(
-        s.tx_height_get(tip_tx).unwrap(),
-        None,
-        "fence must drop the disconnected height"
-    );
+    assert!(s.is_confirmed_strong(first_tx).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,6 +343,170 @@ fn trailing_null_confirmed_slots_trimmed_in_one_open() {
         Some(Height(3)),
         "one open must drop the whole null suffix; report={r:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A torn previous-tip block under a later page that landed: the seal clamp
+/// leaves the zeroed run on top, and the tip must drop below it, not onto it.
+#[test]
+fn seal_clamp_exposes_null_run_and_tip_drops_below_it() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    for h in 0u32..20 {
+        let rec = hdr(prev, parent_hash, h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        prev = fk;
+        s.confirmed.set(&write, Height(h), fk).unwrap();
+        if h == 14 {
+            s.headers.flush().unwrap();
+            s.flush_class_c_tip().unwrap();
+        }
+    }
+    let seal = TipSeal::load(s.path()).unwrap().expect("seal at 14");
+    assert_eq!(seal.tip_height, 14);
+    for h in 5u32..=14 {
+        s.confirmed.set_raw_for_test(&write, Height(h), 0).unwrap();
+    }
+    s.headers.flush().unwrap();
+    s.confirmed.flush().unwrap();
+    seal.store(s.path()).unwrap();
+    rbitcoin_store::spend_durable::SpendDurable::new(12, 12)
+        .store(s.path())
+        .unwrap();
+    drop(s);
+
+    // Reopen: the hole check must measure from the sealed tip and let the
+    // null run above height 4 through to the clamp and trim.
+    let s = Store::open_tiny(&dir).unwrap();
+    let r = s.revalidate_tip_window_n(6).unwrap();
+    let tip = s.confirmed.tip_height().expect("a tip below the null run");
+    assert_eq!(tip, Height(4), "{r:?}");
+    assert!(
+        s.confirmed.get(tip).unwrap().is_some(),
+        "tip is a null slot"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clamp down to the sealed height must still compare the sealed hash: a
+/// different header there is a block the barrier never sealed.
+#[test]
+fn seal_clamp_to_a_different_block_at_the_sealed_height_drops_it() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    let mut parent_at_10 = ([0u8; 32], Fk::NULL);
+    for h in 0u32..=10 {
+        if h == 10 {
+            parent_at_10 = (parent_hash, prev);
+        }
+        let rec = hdr(prev, parent_hash, h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        prev = fk;
+        s.confirmed.set(&write, Height(h), fk).unwrap();
+    }
+    s.headers.flush().unwrap();
+    s.flush_class_c_tip().unwrap();
+    let seal = TipSeal::load(s.path()).unwrap().expect("seal at 10");
+    let other = hdr(parent_at_10.1, parent_at_10.0, 200);
+    let other_fk = s.put_header(&other).unwrap();
+    s.confirmed.set(&write, Height(10), other_fk).unwrap();
+    for h in 11u32..=13 {
+        s.confirmed.set_raw_for_test(&write, Height(h), 0).unwrap();
+    }
+    s.headers.flush().unwrap();
+    s.confirmed.flush().unwrap();
+    seal.store(s.path()).unwrap();
+
+    let r = s.revalidate_tip_window_n(6).unwrap();
+    assert_eq!(s.confirmed.tip_height(), Some(Height(9)), "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Heights `0..len` sealed at the tip, then `confirmed[hole]` nulled and
+/// flushed, with the spend marker three below the tip.
+fn sealed_chain_with_hole(dir: &std::path::Path, len: u32, holes: &[u32]) {
+    let s = Store::create_tiny(dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    for h in 0..len {
+        let rec = hdr(prev, parent_hash, h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        prev = fk;
+        s.confirmed.set(&write, Height(h), fk).unwrap();
+    }
+    s.headers.flush().unwrap();
+    s.flush_class_c_tip().unwrap();
+    for &hole in holes {
+        s.confirmed
+            .set_raw_for_test(&write, Height(hole), 0)
+            .unwrap();
+    }
+    s.confirmed.flush().unwrap();
+    rbitcoin_store::spend_durable::SpendDurable::new(len - 3, len - 3)
+        .store(s.path())
+        .unwrap();
+}
+
+/// An older binary rewrote the block that holds the sealed tip with no
+/// image. A hole there is that crash: open cuts the tip below it.
+#[test]
+fn null_slot_in_the_sealed_tip_block_cuts_the_tip_at_open() {
+    let dir = tmp();
+    sealed_chain_with_hole(&dir, 20, &[16]);
+    let s = Store::open_tiny(&dir).expect("a hole in the tip block is crash damage");
+    assert_eq!(s.confirmed.tip_height(), Some(Height(15)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The write-ahead image restores a torn `confirmed[]` page, so a null slot
+/// outside the block that holds the sealed tip is not crash damage. Open
+/// refuses it instead of building a fence without those heights and
+/// clearing their strong bits.
+#[test]
+fn null_confirmed_slot_below_the_tip_refuses_open() {
+    let dir = tmp();
+    // Height 519 is in the second 4 KiB block; height 3 is in page 0.
+    sealed_chain_with_hole(&dir, 520, &[3]);
+    match Store::open_tiny(&dir) {
+        Err(rbitcoin_store::StoreError::Corrupt(reason)) => {
+            assert!(reason.contains("confirmed"), "{reason}");
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("open accepted a null confirmed[] slot below the tip"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The block that holds the sealed tip bounds the cut, not the top non-null
+/// slot. With the sealed tip at 520, a torn block nulls 510..=520 and the
+/// top slot left is 509, in the block before. A null at 508 is outside the
+/// sealed tip's block, so open refuses it.
+#[test]
+fn null_below_the_sealed_tip_block_refuses_open_after_a_trailing_run() {
+    let dir = tmp();
+    let mut holes: Vec<u32> = (510..=520).collect();
+    holes.push(508);
+    sealed_chain_with_hole(&dir, 521, &holes);
+    match Store::open_tiny(&dir) {
+        Err(rbitcoin_store::StoreError::Corrupt(reason)) => {
+            assert!(reason.contains("confirmed"), "{reason}");
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(s) => panic!(
+            "open cut a hole outside the sealed tip block; tip {:?}",
+            s.confirmed.tip_height()
+        ),
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -704,8 +860,14 @@ fn failed_header_write_stops_class_a(
     s.checkpoint_spend_through(0).unwrap();
     s.set_prune_seqsigwit_mode(prune);
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers_at_fail = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = std::sync::Arc::clone(&fired);
+    let counted = std::sync::Arc::clone(&writers_at_fail);
     s.txs.on_class_a_failure(move || {
+        counted.store(
+            rbitcoin_store::testutil::class_a_writers_at_last_failure(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         seen.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
@@ -718,6 +880,10 @@ fn failed_header_write_stops_class_a(
     );
     drop(disarm);
     assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        writers_at_fail.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the failure hook ran after the writer count dropped, so a sync can clear the mark"
+    );
     assert!(
         s.flush_class_c_tip().is_err(),
         "the barrier ran after a failed write"
@@ -1109,6 +1275,75 @@ fn class_a_sync_failure_stops_the_class_c_commit() {
             on_disk_hwm(&dir.join("confirmed.body")),
             sealed,
             "{name}: confirmed[] reached disk ahead of Class A"
+        );
+        drop(s);
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(s.confirmed.tip_height(), Some(Height(0)), "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A failed step of the shutdown flush does not skip the steps after it. A
+/// dirty scripthash index costs a full rebuild at the next start, so it syncs
+/// and clears its mark first, even when the tip seal then fails. The seal is
+/// skipped over a failed header sync: a retried fsync can return 0 over
+/// dropped pages (#2138).
+#[test]
+fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
+    use rbitcoin_store::io_handle::{arm_fail_flush, arm_fail_sync, IoHandle};
+    type Arm = fn(IoHandle, u32);
+    let header_body: ClassAPick = |s| s.headers.body.io_handle();
+    for (name, pick, arm, seal) in [
+        ("headers.body", header_body, arm_fail_flush as Arm, true),
+        (
+            CLASS_A_FILES[0].0,
+            CLASS_A_FILES[0].1,
+            arm_fail_sync as Arm,
+            true,
+        ),
+        ("no seal", header_body, arm_fail_flush as Arm, false),
+    ] {
+        let dir = tmp();
+        let s = Store::create_tiny(&dir).unwrap();
+        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
+        s.flush_class_c_tip().unwrap();
+        let sealed = on_disk_hwm(&dir.join("confirmed.body"));
+        connect_coinbase(&s, &write, 1, genesis, parent);
+        drop(s.scripthash.begin_dirty_write().unwrap());
+        let marker = dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME);
+        assert!(marker.exists(), "{name}");
+        if seal {
+            if name == "headers.body" {
+                // A put leaves the body synced. Republish its length so the
+                // shutdown flush has a sync to fail, as after a failed put.
+                let body = &s.headers.body;
+                body.set_logical_len(body.logical_len()).unwrap();
+            }
+            arm(pick(&s), 1);
+        }
+        rbitcoin_log::capture_logs(true);
+        let flushed = s.flush_for_shutdown(seal);
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        assert_eq!(flushed.is_err(), seal, "{name}: only a failed step errs");
+        assert!(!marker.exists(), "{name}: the scripthash sync was skipped");
+        assert_eq!(
+            on_disk_hwm(&dir.join("confirmed.body")),
+            sealed,
+            "{name}: the tip was sealed past a failed prerequisite"
+        );
+        let step = |what: &str| {
+            lines
+                .iter()
+                .position(|(_, l)| l.contains("shutdown flush") && l.contains(what))
+                .unwrap_or_else(|| panic!("{name}: no `{what}` step in {lines:?}"))
+        };
+        assert!(step("scripthash") < step("tip seal"), "{name}: {lines:?}");
+        assert!(step("tip seal") < step("Class A writeback"), "{name}");
+        assert!(
+            step("Class A writeback") < step("tx.head snapshot"),
+            "{name}"
         );
         drop(s);
         let s = Store::open_tiny(&dir).unwrap();
@@ -1521,6 +1756,52 @@ fn every_torn_txstat_stamp_reads_unstamped_and_restamps() {
     }
     let _ = std::fs::remove_dir_all(&img);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stats stamp syncs `txstat` files the Class A barrier syncs. A failed
+/// sync there latches Class A as a barrier's does: a retried fsync can
+/// succeed after the kernel dropped the dirty pages, and the failed one may
+/// have taken an append's writeback error. A stamp the store refuses (a
+/// create past the count) is not a failed sync and does not latch.
+#[test]
+fn failed_txstat_stamp_sync_latches_class_a() {
+    let picks: [(&str, ClassAPick); 3] = [
+        ("txstat.body", |s| s.txs.txstat.body.io_handle()),
+        ("txstat.ovf", |s| s.txs.txstat.ovf.io_handle()),
+        ("txstat.blk", |s| s.txs.txstat.blk.io_handle()),
+    ];
+    for (name, pick) in picks {
+        let dir = tmp();
+        let s = Store::create_tiny(&dir).unwrap();
+        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
+        let (h1, _) = connect_coinbase(&s, &write, 1, genesis, parent);
+        assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(1)));
+        let fk = s.header_txs.get_list(h1).unwrap().unwrap()[0];
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&fired);
+        s.txs.on_class_a_failure(move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let wide = wide_txstat();
+        assert!(s.write_txstat_block(h1, fk.0 + 10, &[wide]).is_err());
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst), "{name}");
+        s.txs.sync_class_a_data().unwrap();
+
+        rbitcoin_store::io_handle::arm_fail_sync(pick(&s), 1);
+        assert!(
+            s.write_txstat_block(h1, fk.0, &[wide]).is_err(),
+            "{name}: the stamp did not sync it"
+        );
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "{name}");
+        assert!(
+            s.txs.sync_class_a_data().is_err(),
+            "{name}: a barrier synced over a failed stamp sync"
+        );
+        assert!(s.write_txstat_block(h1, fk.0, &[wide]).is_err(), "{name}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A create open keeps past the committed floor can carry a stamped cell

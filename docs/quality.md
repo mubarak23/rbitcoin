@@ -5,11 +5,12 @@ in [`CHANGELOG.md`](../CHANGELOG.md). Peer-node notes:
 [`peer-clients.md`](./peer-clients.md) (do not copy here).
 
 **Last reaudit:** 2026-10-08. Live schema: [`SCHEMA.md`](../SCHEMA.md)
-(`SCHEMA_VERSION = 30`). **Q-64**, **Q-71**, and **Q-72** are off this list:
+(`SCHEMA_VERSION` is 31). **Q-64**, **Q-71**, and **Q-72** are off this list:
 SV2 plans A–C are in tree, and the Talip and Livera indexes are fully
 dispositioned.
 Core functional inventory: [`core-functional.md`](./core-functional.md).
-Findings **001–023** fixed. Nightly fuzz **21** jobs. Nightly mutants,
+Findings index: [`external_findings/README.md`](./external_findings/README.md).
+Nightly fuzz **21** jobs. Nightly mutants,
 8 hour budget split between new code and the backlog, cursor on the
 `mutants-state` branch (not required; owner [`TESTING.md`](../TESTING.md)). Previous:
 2026-09-15.
@@ -68,7 +69,7 @@ at an explicit rank with **Q-73+**.
 | **—** | Large process-resident body, pin, or archive caches (FIFO, LRU, or sticky residency). Examples: process pin FIFO, CreateResidency, ContigPark, archive sticky | Pins are plan/batch only. IBD is body-queue → lookup → load |
 | **—** | `rbitcoin-bench` in default-members / musl / required CI | Optional host A/B. Not a packaging or coverage gate |
 | **—** | `cargo miri test --workspace` | io_uring, tokio, secp256k1-sys. Primitives only |
-| **—** | LCOV never-falls vs master | llvm-cov LH jitters tens of hits. Floor is 91% |
+| **—** | LCOV never-falls vs master | llvm-cov LH jitters tens of hits. Floor is 92% |
 | **—** | ast-grep as a second clippy | Structural RSS/task-leak *shapes* only |
 | **Q-54** | ast-grep named-cap rules | Caps live in [`ibd-memory.md`](./ibd-memory.md) and production evict. Pinning `const = 128` is a second clippy. **Q-51** already owns shapes. |
 

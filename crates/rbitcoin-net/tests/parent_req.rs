@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use rbitcoin_net::tx_relay::parent_req::*;
-use rbitcoin_net::tx_relay::{GETDATA_TX_INTERVAL_SECS, MAX_PARENTS_PER_PARK};
+use rbitcoin_net::tx_relay::{
+    GETDATA_TX_INTERVAL_SECS, MAX_PARENTS_PER_PARK, MAX_PEER_TX_REQUEST_IN_FLIGHT,
+    NONPREF_PEER_TX_DELAY_SECS, OVERLOADED_PEER_TX_DELAY_SECS, TXID_RELAY_DELAY_SECS,
+};
 
 #[test]
 fn txid_parent_already_have_does_not_follow_another_peers_wtxid() {
@@ -9,11 +12,11 @@ fn txid_parent_already_have_does_not_follow_another_peers_wtxid() {
     let hash = [0xcd; 32];
     t.schedule(hash, 2, true, 1_000);
     assert_eq!(
-        t.note_inv(1, hash, false, 1_000, true),
+        t.note_inv(InvSource::new(1, true), hash, 1_000, true),
         ParentNote::RequestNow
     );
     assert_eq!(
-        t.note_inv(3, hash, false, 1_000, true),
+        t.note_inv(InvSource::new(3, true), hash, 1_000, true),
         ParentNote::Deferred
     );
     let now = 1_000 + GETDATA_TX_INTERVAL_SECS;
@@ -37,13 +40,93 @@ fn txid_parent_already_have_does_not_follow_another_peers_wtxid() {
     assert!(follow[0].wtxid);
 }
 
+/// Core `NONPREF_PEER_TX_DELAY`: a non-preferred (inbound) announcer is not
+/// asked at once, so a preferred announcer that arrives within the delay
+/// gets the request. Alone, the inbound announcer is asked when the delay
+/// ends, and a second announcement from it does not skip the delay.
+#[test]
+fn non_preferred_announcer_waits_for_a_preferred_one() {
+    let mut t = ParentTracker::new();
+    let hash = [0x77; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, false), hash, 1_000, true),
+        ParentNote::Deferred
+    );
+    assert_eq!(
+        t.note_inv(InvSource::new(1, false), hash, 1_001, true),
+        ParentNote::Deferred
+    );
+    assert!(t.take_due(1, 1_001, |_, _| false).is_empty());
+    assert_eq!(
+        t.note_inv(InvSource::new(2, true), hash, 1_001, true),
+        ParentNote::RequestNow
+    );
+    assert!(
+        t.take_due(1, 1_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _| false)
+            .is_empty(),
+        "the preferred announcer holds the request"
+    );
+
+    let mut t = ParentTracker::new();
+    let alone = [0x78; 32];
+    assert_eq!(
+        t.note_inv(InvSource::new(1, false), alone, 2_000, true),
+        ParentNote::Deferred
+    );
+    assert!(t
+        .take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS - 1, |_, _| false)
+        .is_empty());
+    let due = t.take_due(1, 2_000 + NONPREF_PEER_TX_DELAY_SECS, |_, _| false);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].hash, alone);
+    assert!(due[0].wtxid);
+}
+
+/// Core `AddTxAnnouncement` adds its delays. A peer with a full request
+/// window and no relay permission that announces by txid while a
+/// wtxid-relay peer is connected waits for both, and for the
+/// non-preferred delay on top when it is not preferred.
+#[test]
+fn announcement_delays_add_up() {
+    for (preferred, wait) in [
+        (true, TXID_RELAY_DELAY_SECS + OVERLOADED_PEER_TX_DELAY_SECS),
+        (
+            false,
+            NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS + OVERLOADED_PEER_TX_DELAY_SECS,
+        ),
+    ] {
+        let mut t = ParentTracker::new();
+        let full = InvSource::new(1, true);
+        for i in 0..MAX_PEER_TX_REQUEST_IN_FLIGHT as u32 {
+            assert_eq!(
+                t.note_inv(full, shared_hash(i), 1_000, true),
+                ParentNote::RequestNow
+            );
+        }
+        let from = InvSource {
+            wtxid_peers: true,
+            ..InvSource::new(1, preferred)
+        };
+        let hash = [0x79; 32];
+        assert_eq!(t.note_inv(from, hash, 1_000, false), ParentNote::Deferred);
+        assert!(
+            t.take_due(1, 1_000 + wait - 1, |_, _| false).is_empty(),
+            "preferred={preferred}: asked before {wait}s"
+        );
+        let due = t.take_due(1, 1_000 + wait, |_, _| false);
+        assert_eq!(due.len(), 1, "preferred={preferred}: due at {wait}s");
+        assert_eq!(due[0].hash, hash);
+        assert!(!due[0].wtxid);
+    }
+}
+
 #[test]
 fn inflight_wtxid_of_the_same_hash_is_not_requested_again_as_txid() {
     let mut t = ParentTracker::new();
     let inflight = [0x11; 32];
     let missing = [0x22; 32];
     assert_eq!(
-        t.note_inv(1, inflight, true, 1_000, true),
+        t.note_inv(InvSource::new(1, true), inflight, 1_000, true),
         ParentNote::RequestNow
     );
     t.schedule(inflight, 2, false, 1_000);
@@ -71,7 +154,12 @@ fn rows_are_bounded_per_live_peer() {
             let mut h = [0u8; 32];
             h[0] = p as u8;
             h[1..5].copy_from_slice(&i.to_le_bytes());
-            t.note_inv(p, h, true, 1_000 + u64::from(i / 1_000), true);
+            t.note_inv(
+                InvSource::new(p, true),
+                h,
+                1_000 + u64::from(i / 1_000),
+                true,
+            );
         }
     }
     assert_eq!(t.announcements, peers as usize * MAX_PARENT_ANN_PER_PEER);
@@ -96,8 +184,12 @@ fn shared_hash(i: u32) -> [u8; 32] {
 fn tracker_with_shared_hashes(peers: u64, hashes: u32) -> ParentTracker {
     let mut t = ParentTracker::new();
     for p in 0..peers {
+        let from = InvSource {
+            relay_perm: true,
+            ..InvSource::new(p, true)
+        };
         for i in 0..hashes {
-            let note = t.note_inv(p, shared_hash(i), true, 1_000 + p.min(1), true);
+            let note = t.note_inv(from, shared_hash(i), 1_000 + p.min(1), true);
             let want = if p == 0 {
                 ParentNote::RequestNow
             } else {
@@ -226,7 +318,7 @@ fn indexes_match_rows_after_every_call() {
         let (peer, h) = (next(6), hash(next(8)));
         match next(10) {
             0..=2 => {
-                t.note_inv(peer, h, next(2) == 0, now, next(2) == 0);
+                t.note_inv(InvSource::new(peer, next(2) == 0), h, now, next(2) == 0);
             }
             3 => t.schedule(h, peer, next(2) == 0, now + next(5)),
             4 => t.note_not_found(peer, h),

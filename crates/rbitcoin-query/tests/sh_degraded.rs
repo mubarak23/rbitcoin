@@ -257,6 +257,56 @@ fn unique(v: &[[u8; 32]]) -> bool {
     w.len() == v.len()
 }
 
+/// A block that connects after the rebuild's Class A collect is left to the
+/// write-behind re-arm. It is in history from the moment the rebuild admits
+/// readers again (`"serving"`), not only after that re-arm.
+#[test]
+fn rebuild_admits_readers_with_the_degraded_gap_indexed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_dir, q, mut c, key) = heavy_chain("sh-degraded-gap");
+    tear_extent_head(&q, &key);
+    c.block(&q, 2, 3);
+    assert!(q.sh_degraded());
+    let (h, gap) = c.make(3, 4);
+    let seen: Rc<RefCell<Option<Vec<[u8; 32]>>>> = Rc::new(RefCell::new(None));
+    let seen_c = seen.clone();
+    let mut pending = Some((c, h, gap.clone()));
+    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |s, q| {
+        if s == "after_collect" {
+            if let Some((mut c, h, gap)) = pending.take() {
+                c.apply(q, &h, &gap);
+            }
+        }
+        if s == "serving" {
+            assert!(q.sh_history_available(), "readers admitted at serving");
+            *seen_c.borrow_mut() = Some(history_txids(q, &key));
+        }
+        Ok(())
+    })));
+    assert!(q.rebuild_sh_if_degraded(None).unwrap());
+    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    let first = seen.borrow_mut().take().expect("the serving stage ran");
+    for t in txids(&gap) {
+        assert!(
+            first.contains(&t),
+            "a degraded-window tx is missing at serving"
+        );
+    }
+    assert_eq!(first, history_txids(&q, &key), "serving history is final");
+    // The re-armed jobs then apply once.
+    q.release_queued_sh_writebehind();
+    q.apply_sh_pending().unwrap();
+    let applied = history_txids(&q, &key);
+    assert!(unique(&applied), "a re-armed job applied twice");
+    assert_eq!(applied, first, "history after the apply");
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        q.tip_height().map(|h| h.0),
+        "applied through the tip"
+    );
+}
+
 /// Gap 3: a block disconnected while degraded leaves its creates in the
 /// rebuilt index (Class A keeps the orphan tx). Readers must not see them, and
 /// reconnecting the same block must not double them.
@@ -832,6 +882,48 @@ fn readers_stay_out_until_the_strong_bits_are_cleared() {
     assert!(q.sh_read_enter().is_none(), "a failed batch stays refused");
 }
 
+/// The served height is answered only under a guard nothing outran. A
+/// disconnect or a degrade after the guard was taken, sampled mid-unlink, in
+/// the shrunk-tip window, or after the release, is refused.
+#[test]
+fn sh_served_through_refuses_a_guard_that_spanned_a_change() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (_dir, q) = tiny_query_labeled("sh-served-guard");
+    let mut c = Chain::new();
+    for nonce in 0..3 {
+        c.block(&q, 1, nonce);
+    }
+    let tip = q.tip_height().unwrap().0;
+    let before = Rc::new(q.sh_read_enter().expect("healthy index admits a reader"));
+    assert_eq!(q.sh_served_through(&before), Some((tip, true)));
+
+    type Seen = Rc<RefCell<Vec<(&'static str, Option<(u32, bool)>)>>>;
+    let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    let (s2, g2) = (seen.clone(), before.clone());
+    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
+        let stage = match stage {
+            "unlink_frozen" => "unlink_frozen",
+            "before_unstrong" => "before_unstrong",
+            _ => return Ok(()),
+        };
+        s2.borrow_mut().push((stage, q.sh_served_through(&g2)));
+        Ok(())
+    })));
+    q.disconnect_tip().unwrap();
+    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+    assert_eq!(
+        *seen.borrow(),
+        vec![("unlink_frozen", None), ("before_unstrong", None)]
+    );
+    assert_eq!(q.sh_served_through(&before), None, "after the release");
+
+    let after = q.sh_read_enter().expect("readers return");
+    assert_eq!(q.sh_served_through(&after), Some((tip - 1, true)));
+    q.mark_sh_degraded("test fault");
+    assert_eq!(q.sh_served_through(&after), None, "degraded since");
+}
+
 /// A freeze that ends without `release` (the disconnect bailed out between the
 /// unlink and the strong-bit clear) leaves the index degraded.
 #[test]
@@ -1048,4 +1140,113 @@ fn a_head_that_fails_open_needs_the_documented_manual_wipe() {
     q.enter_tip_index_mode();
     assert!(q.sh_history_available());
     assert!(q.scripthash_create_count(&key).unwrap() > 0);
+}
+
+/// A stop with scripthash writes not yet synced leaves `scripthash.dirty`.
+/// The next start is refused with advice; it does not rebuild by itself. A
+/// session's own clean shutdown syncs and clears its mark, but a mark found
+/// at open stays until an asked-for rebuild wipes the index (#2074).
+#[test]
+fn unsynced_sh_writes_refuse_the_next_start_until_a_rebuild() {
+    use rbitcoin_store::scripthash::{mark_sh_rebuild, sh_dirty_marked};
+    let (dir, q, _c, _key) = heavy_chain("sh-dirty-refuse");
+    q.store().scripthash.flush().unwrap();
+    assert!(!sh_dirty_marked(dir.path()));
+    assert_eq!(q.sh_dirty_refusal(true), None);
+
+    // A session's own write is cleared by its clean shutdown.
+    drop(q.store().scripthash.begin_dirty_write().unwrap());
+    q.flush_for_shutdown().unwrap();
+    assert!(!sh_dirty_marked(dir.path()));
+
+    // A write that is never synced, then an unclean stop.
+    drop(q.store().scripthash.begin_dirty_write().unwrap());
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    let refusal = q.sh_dirty_refusal(true).expect("refused");
+    assert!(refusal.contains("RBITCOIN_SH_FORCE_REBUILD=1"), "{refusal}");
+    assert!(refusal.contains("--sh-index"), "{refusal}");
+    assert_eq!(
+        q.sh_dirty_refusal(false),
+        None,
+        "no index, nothing to distrust"
+    );
+    // Running without the index and stopping cleanly does not clear it.
+    q.flush_for_shutdown().unwrap();
+    assert!(
+        sh_dirty_marked(dir.path()),
+        "a sync does not repair torn bytes"
+    );
+    drop(q);
+
+    // The env flag, the rebuild mark and the degraded mark each let the
+    // start through, and the wipe drops the mark.
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.sh_dirty_refusal(true).is_some());
+    q.set_sh_force_rebuild(true);
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    q.set_sh_force_rebuild(false);
+    mark_sh_rebuild(q.store().path()).unwrap();
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    assert!(q.startup_sh_rebuild(true).unwrap());
+    assert!(!sh_dirty_marked(dir.path()), "the wipe drops the mark");
+    drop(q);
+
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    drop(q.store().scripthash.begin_dirty_write().unwrap());
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.mark_sh_degraded("test");
+    assert_eq!(q.sh_dirty_refusal(true), None, "degraded wipes at open");
+}
+
+/// A disconnect unlinks the block's scripthash postings before its tip
+/// shrink is durable. When that shrink fails, the disk tip still holds the
+/// block and a synced index no longer does. A shutdown sync must not clear
+/// the mark over it: only a rebuild can (#2144 review).
+#[test]
+fn a_failed_tip_shrink_after_an_unlink_keeps_the_scripthash_mark() {
+    use rbitcoin_store::scripthash::sh_dirty_marked;
+    let (dir, q, _c, _key) = heavy_chain("sh-dirty-shrink-fail");
+    q.store().scripthash.flush().unwrap();
+    assert!(!sh_dirty_marked(dir.path()));
+    rbitcoin_store::io_handle::arm_fail_flush(q.store().confirmed.arr.file.io_handle(), 1);
+    assert!(q.disconnect_tip().is_err(), "the tip shrink sync failed");
+    // A write-behind flush between the unlink and the failure clears the mark.
+    let _ = q.store().scripthash.flush();
+    let _ = q.flush_for_shutdown();
+    assert!(
+        sh_dirty_marked(dir.path()),
+        "the index was marked clean behind the disk tip"
+    );
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(
+        q.sh_dirty_refusal(true).is_some() || q.sh_degraded_marker_present(),
+        "the next start trusts the index"
+    );
+}
+
+/// A tip the shutdown flush must not seal (here a missing keep-window file)
+/// still lets it sync a dirty scripthash index, so the next start is not
+/// refused (#2138).
+#[test]
+fn a_refused_tip_seal_still_syncs_the_scripthash_index_at_shutdown() {
+    use rbitcoin_store::scripthash::sh_dirty_marked;
+    let (dir, q, _c, _key) = heavy_chain("sh-dirty-keep-miss");
+    q.set_prune_seqsigwit(true).unwrap();
+    let tip = q.tip_height().unwrap().0;
+    std::fs::remove_file(q.seqsigwit_spill_file(tip).unwrap()).unwrap();
+    drop(q.store().scripthash.begin_dirty_write().unwrap());
+    assert!(
+        q.flush_for_shutdown().is_err(),
+        "a missing keep file refuses the seal"
+    );
+    assert!(
+        !sh_dirty_marked(dir.path()),
+        "the scripthash sync was skipped"
+    );
+    drop(q);
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert_eq!(q.sh_dirty_refusal(true), None);
 }

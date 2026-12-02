@@ -925,8 +925,8 @@ async fn pin_esplora_tx_status(
     let miss = "ff".repeat(32);
     let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}/hex")).await;
     assert_eq!(st, 404);
-    let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}/status")).await;
-    assert_eq!(st, 404);
+    let (st, body) = http_get(esplora_addr, &format!("/tx/{miss}/status")).await;
+    assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
     let (st, _) = http_get(esplora_addr, &format!("/tx/{miss}")).await;
     assert_eq!(st, 404);
 }
@@ -1463,6 +1463,44 @@ async fn pin_rest_deployment_and_filter(rpc_addr: SocketAddr, tip: &str) {
     assert_eq!(raw.first().copied(), Some(0), "filter bin type");
     let (st, body) = http_get(rpc_addr, &format!("/rest/blockfilter/unknown/{tip}.json")).await;
     assert_eq!(st, 400, "{body}");
+}
+
+/// Electrum `blockchain.transaction.broadcast` and Esplora `POST /tx` refuse
+/// `tx_hex` with the code and reason `sendrawtransaction` gives, in the
+/// shape electrs forwards Core's: the bare reason on Electrum, and
+/// `sendrawtransaction RPC error: {"code":..,"message":..}` on Esplora.
+async fn pin_broadcast_reject_matches_sendraw(
+    rpc_addr: SocketAddr,
+    electrum_addr: SocketAddr,
+    esplora_addr: SocketAddr,
+    tx_hex: &str,
+    code: i64,
+    reason: &str,
+) {
+    let mut el = TcpStream::connect(electrum_addr).await.unwrap();
+    let _ = electrum_rpc(&mut el, 1, "server.version", json!(["test", "1.4"])).await;
+    let got = electrum_rpc(
+        &mut el,
+        2,
+        "blockchain.transaction.broadcast",
+        json!([tx_hex]),
+    )
+    .await;
+    assert_eq!(got["error"]["code"], 2, "electrum: {got}");
+    assert_eq!(got["error"]["message"], reason, "electrum: {got}");
+    let (st, body) = http_post(esplora_addr, "/tx", tx_hex).await;
+    assert_eq!(
+        (st, body.as_str()),
+        (
+            400,
+            format!(r#"sendrawtransaction RPC error: {{"code":{code},"message":"{reason}"}}"#)
+                .as_str()
+        ),
+        "esplora"
+    );
+    let sent = jsonrpc(rpc_addr, "sendrawtransaction", json!([tx_hex])).await;
+    assert_eq!(sent["error"]["code"], code, "{sent}");
+    assert_eq!(sent["error"]["message"], reason, "{sent}");
 }
 
 async fn electrum_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
@@ -2040,6 +2078,46 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         tma["result"][0]["reject-reason"], "min relay fee not met",
         "{tma}"
     );
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&under_min),
+        -26,
+        "min relay fee not met",
+    )
+    .await;
+    let over_max = acs_spend(
+        rpc_cb,
+        50_0000_0000,
+        49_0000_0000,
+        ScriptBuf::from_bytes(vec![0x52]),
+    );
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&over_max),
+        -25,
+        "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+    )
+    .await;
+    let mut bad_version = acs_spend(
+        rpc_cb,
+        50_0000_0000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x52]),
+    );
+    bad_version.version = bitcoin::transaction::Version::non_standard(4);
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&bad_version),
+        -26,
+        "version",
+    )
+    .await;
     let at_min = acs_spend(
         exact_cb,
         50_0000_0000,
@@ -2096,6 +2174,15 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     for field in ["vsize", "vsize_bip141", "vsize_adjusted"] {
         assert!(tma["result"][0].get(field).is_none(), "{tma}");
     }
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &miss_hex,
+        -25,
+        "bad-txns-inputs-missingorspent",
+    )
+    .await;
 
     let spk = ScriptBuf::from_bytes(vec![0x52]);
     let spend = acs_spend(coinbase_txid, 50_0000_0000, 1_000, spk.clone());
@@ -2780,6 +2867,24 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&at_min),
+        -27,
+        "Transaction outputs already in utxo set",
+    )
+    .await;
+    pin_broadcast_reject_matches_sendraw(
+        rpc_addr,
+        electrum_addr,
+        esplora_addr,
+        &encode_tx(&under_min),
+        -25,
+        "bad-txns-inputs-missingorspent",
+    )
+    .await;
     let chain = jsonrpc(rpc_addr, "getblockchaininfo", json!([])).await;
     assert_eq!(chain["result"]["initialblockdownload"], false, "{chain}");
     assert_eq!(
@@ -3230,6 +3335,7 @@ async fn node_listen_and_exit() {
     cfg.milestone_height = 100;
     cfg.shindex = true;
     cfg.listen.electrum = Some(electrum_addr);
+    cfg.electrum_idle_timeout = Duration::from_secs(2);
     cfg.listen.esplora = Some(rbitcoin_esplora::EsploraListen::Tcp(esplora_addr));
     cfg.rpc.listen = Some(rpc_addr);
     cfg.listen.health = Some(health_addr);
@@ -3255,6 +3361,20 @@ async fn node_listen_and_exit() {
     assert_eq!(count["result"], 0, "{count}");
     let mined = jsonrpc(rpc_addr, "generate", json!([1])).await;
     assert!(mined["result"].is_array(), "{mined}");
+    // --electrum-idle-timeout reaches the listener: the subscribed
+    // connection sends nothing more and is closed; the header push for the
+    // new block does not keep it open.
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match el.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the quiet Electrum connection stayed open");
     let ready_deadline = Instant::now() + Duration::from_secs(20);
     let ready = loop {
         let got = http_get(health_addr, "/readyz").await;
@@ -3753,6 +3873,125 @@ async fn onion_listener_separates_source_ip_grants() {
     );
 }
 
+fn native_tor_port_mapping(line: &str, ordinary: SocketAddr) -> (&str, SocketAddr) {
+    let mapping = line.split_whitespace().last().unwrap();
+    let (public, target) = mapping.split_once(',').unwrap();
+    assert_eq!(
+        public,
+        format!("Port={}", Network::Regtest.default_p2p_port())
+    );
+    let target: SocketAddr = target.parse().unwrap();
+    assert_eq!(target.ip().to_string(), "127.0.0.1");
+    assert_ne!(target.port(), 0);
+    assert_ne!(target, ordinary, "Tor needs a dedicated listener");
+    (mapping, target)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tor_with_an_external_onion_keeps_ordinary_loopback_unprivileged() {
+    check_native_tor_listener_permissions(
+        Some("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion"),
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tor_keeps_ordinary_loopback_grants_off_its_listener() {
+    check_native_tor_listener_permissions(None, &["relay"]).await;
+}
+
+async fn check_native_tor_listener_permissions(
+    external_onion: Option<&str>,
+    ordinary_permissions: &[&str],
+) {
+    use rbitcoin_net::peer::V2PlainSession;
+
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let tor = FakeTor::start().await;
+    *tor.methods.lock().unwrap() = "HASHEDPASSWORD";
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.listen.listen_onion = true;
+    cfg.tor.control = Some(tor.addr);
+    cfg.tor.password = Some(TOR_PASSWORD.into());
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    if let Some(onion) = external_onion {
+        cfg.apply_kv("external_ip", onion).unwrap();
+    }
+    cfg.apply_kv("net_permission", "relay@127.0.0.1").unwrap();
+
+    let node = spawn_run_p2p(cfg);
+    wait_listeners(&[rpc]).await;
+    let ordinary = published_listener(&td.path(), "p2p").await;
+    let commands = starts_with_any(&tor.take_log(), "ADD_ONION ");
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    let (_, marked) = native_tor_port_mapping(&commands[0], ordinary);
+    let mut peers = Vec::new();
+    for addr in [ordinary, marked] {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        peers.push(
+            V2PlainSession::outbound_regtest(
+                stream,
+                "/native-tor-bind-test/",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let binds = [ordinary.to_string(), marked.to_string()];
+    let registered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+            let rows = info["result"].as_array().unwrap();
+            if binds.iter().all(|bind| {
+                rows.iter()
+                    .any(|row| row["inbound"] == true && row["addrbind"] == *bind)
+            }) {
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    stop_run_p2p(rpc, node).await;
+    drop(peers);
+
+    let info = registered.expect("both inbound peers registered");
+    let rows = info["result"].as_array().unwrap();
+    for (bind, permissions) in binds.iter().zip([ordinary_permissions, &[]]) {
+        let row = rows.iter().find(|row| row["addrbind"] == *bind).unwrap();
+        assert_eq!(row["permissions"], json!(permissions), "{info}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_tor_and_sam_keep_separate_targets_without_an_ordinary_bind() {
+    let td = TestDatadir::new().unwrap();
+    let tor = FakeTor::start().await;
+    *tor.methods.lock().unwrap() = "HASHEDPASSWORD";
+    let sam = FakeSam::start().await;
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.listen_onion = true;
+    cfg.tor.control = Some(tor.addr);
+    cfg.tor.password = Some(TOR_PASSWORD.into());
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = true;
+    start_and_exit(cfg).await.unwrap();
+
+    let primary = published_listener(&td.path(), "p2p").await;
+    let forwards = starts_with_any(&sam.take_log(), "STREAM FORWARD");
+    assert_eq!(forwards.len(), 1, "{forwards:?}");
+    assert!(forwards[0].contains(&format!("PORT={} ", primary.port())));
+    let onions = starts_with_any(&tor.take_log(), "ADD_ONION ");
+    assert_eq!(onions.len(), 1, "{onions:?}");
+    native_tor_port_mapping(&onions[0], primary);
+}
+
 /// An operator publishes P2P, Electrum, and Esplora as onion and I2P
 /// services through a local Tor control port and SAM bridge. A bad or short
 /// cookie, or a Tor that does not offer SAFECOOKIE, stops the start before
@@ -3992,12 +4231,12 @@ async fn tor_control_onion_lifecycle() {
     let first = tor.take_log();
     assert!(first.contains(&format!("AUTHENTICATE \"{TOR_PASSWORD}\"")));
     let onions = starts_with_any(&first, "ADD_ONION ");
+    assert_eq!(onions.len(), 3, "{onions:?}");
     let targets = [
-        format!("Port={regtest_port},127.0.0.1:{}", p2p.port()),
+        native_tor_port_mapping(&onions[0], p2p).0.to_owned(),
         format!("Port={0},127.0.0.1:{0}", electrum.port()),
         format!("Port={0},127.0.0.1:{0}", esplora.port()),
     ];
-    assert_eq!(onions.len(), 3, "{onions:?}");
     for (line, target) in onions.iter().zip(&targets) {
         assert_eq!(*line, format!("ADD_ONION NEW:ED25519-V3 {target}"));
     }
@@ -4040,7 +4279,15 @@ async fn tor_control_onion_lifecycle() {
     );
     let onions = starts_with_any(&second, "ADD_ONION ");
     assert_eq!(onions.len(), 3, "{onions:?}");
-    for (key, (line, target)) in private_keys.iter().zip(onions.iter().zip(&targets)) {
+    let restarted_targets = [
+        native_tor_port_mapping(&onions[0], p2p).0.to_owned(),
+        targets[1].clone(),
+        targets[2].clone(),
+    ];
+    for (key, (line, target)) in private_keys
+        .iter()
+        .zip(onions.iter().zip(&restarted_targets))
+    {
         assert_eq!(*line, format!("ADD_ONION {key} {target}"));
     }
     let creates = starts_with_any(&sam.take_log(), "SESSION CREATE");
@@ -4066,6 +4313,8 @@ async fn tor_control_onion_lifecycle() {
             .iter()
             .map(|l| l.rsplit(' ').next().unwrap())
             .collect();
+        let native = native_tor_port_mapping(&onion_lines[0], p2p).0.to_owned();
+        let targets = [native, targets[1].clone(), targets[2].clone()];
         let want: Vec<&str> = [true, electrum_on, esplora_on]
             .into_iter()
             .zip(&targets)

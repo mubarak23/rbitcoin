@@ -4,17 +4,17 @@
 //! paged / extent). Body slabs pack ULEB128 fk deltas; vouts expanded from
 //! Class A at query.
 
-use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
 use crate::fuse8_filter::SealedFuse8;
 use crate::hashhead::{sh_main_shard_count, HeadScale};
 use crate::io_backend::ReadIoBackend;
+use crate::page_guard;
 use crate::scripthash_head::{prefix_shard_of, ScriptHashHead};
 use crate::scripthash_layout::{
     head_key_from_full, pack8, pack8_bytes, payload_start, slab_bytes, ShHeadValue,
     SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_INLINE_CAP, SH_MAX_CLASS,
-    SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS,
+    SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
 };
 use crate::scripthash_mphf::{mix_key16, MphfHead};
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
@@ -31,7 +31,7 @@ use crate::scripthash_slabs::{
 use crate::scripthash_sorted_head::SortedHead;
 use bitcoin_hashes::{sha256, Hash};
 use rbitcoin_primitives::{le_u64, uleb128_len, Fk, TableKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -66,9 +66,11 @@ impl ColdProgress {
     pub fn store(&self, store_dir: &Path) -> Result<(), StoreError> {
         let p = Self::path(store_dir);
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Pack workers seal shards concurrently, so each write stages under
+        // its own name; a shared `.tmp` would truncate the other writer.
         let tmp = store_dir.join(format!(
             "{COLD_PROGRESS_NAME}.{}.tmp",
-            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let mut buf = Vec::with_capacity(36);
         buf.extend_from_slice(COLD_PROGRESS_MAGIC);
@@ -76,16 +78,7 @@ impl ColdProgress {
         buf.extend_from_slice(&self.body_bump.to_le_bytes());
         buf.extend_from_slice(&self.live_count.to_le_bytes());
         buf.extend_from_slice(&self.keys_written.to_le_bytes());
-        std::fs::write(&tmp, &buf).map_err(|e| StoreError::io(&tmp, e))?;
-        {
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&tmp)
-                .map_err(|e| StoreError::io(&tmp, e))?;
-            f.durable_sync_all().map_err(|e| StoreError::io(&tmp, e))?;
-        }
-        std::fs::rename(&tmp, &p).map_err(|e| StoreError::io(&p, e))?;
-        Ok(())
+        crate::file::write_synced_tmp_rename_at(&tmp, &p, &buf)
     }
 
     pub fn clear(store_dir: &Path) {
@@ -105,6 +98,20 @@ pub fn sh_rebuild_marked(store_dir: &Path) -> bool {
     store_dir.join(SH_REBUILD_NAME).is_file()
 }
 
+/// A requested rebuild drops the index files before open decodes them, so a
+/// torn file cannot stop the open that would rebuild it. Open then creates
+/// an empty index.
+pub(crate) fn discard_index_for_rebuild(store_dir: &Path) -> Result<(), StoreError> {
+    if !sh_rebuild_marked(store_dir) {
+        return Ok(());
+    }
+    page_guard::clear_sh_marks(store_dir)?;
+    for name in ["scripthash.body", "scripthash.ovf", "scripthash.head"] {
+        remove_store_path(&store_dir.join(name))?;
+    }
+    crate::file::fsync_parent_dir(store_dir).map_err(|e| StoreError::io(store_dir, e))
+}
+
 /// A finished rebuild drops the mark. A crash before this rebuilds again.
 pub fn clear_sh_rebuild(store_dir: &Path) -> Result<(), StoreError> {
     let path = store_dir.join(SH_REBUILD_NAME);
@@ -115,6 +122,334 @@ pub fn clear_sh_rebuild(store_dir: &Path) -> Result<(), StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StoreError::io(&path, e)),
     }
+}
+
+/// Present while a scripthash commit, seal, or unlink may have bytes that
+/// are not yet the durable index. Some of those writes land in place over
+/// bytes a durable head still points at (a same-class slab rewritten in
+/// place, a freed slab's free-list link, the alloc header), so after an
+/// unclean stop the index can read as valid and be wrong. A finished append
+/// or seal removes the file once that commit is synced, unless an earlier
+/// unlink still owes a flush. An unlink leaves it until
+/// [`ScriptHashTable::flush`]. The node refuses to start while it is
+/// present (#2074).
+pub const SH_DIRTY_NAME: &str = "scripthash.dirty";
+
+pub fn sh_dirty_marked(store_dir: &Path) -> bool {
+    store_dir.join(SH_DIRTY_NAME).is_file()
+}
+
+/// A `guard/sh-*` mark is left by an older build whose scripthash commit
+/// did not finish. That commit ran under [`SH_DIRTY_NAME`], so the index may
+/// read as valid and be wrong. Make sure the dirty mark is on disk, then
+/// drop the guard marks without copying their images back: a start with the
+/// index on refuses, and the operator chooses the rebuild. An index that no
+/// longer decodes is rebuilt by the store open instead.
+pub(crate) fn retire_leftover_sh_marks(store_dir: &Path) -> Result<(), StoreError> {
+    if !page_guard::sh_marks_present(store_dir)? {
+        return Ok(());
+    }
+    rbitcoin_log::warn!(
+        "store: leftover scripthash guard mark; marking the scripthash index dirty"
+    );
+    crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
+    page_guard::clear_sh_marks(store_dir)
+}
+
+/// Sync the directories whose files index writes and wipes create or
+/// remove (ingest seal, sealed and packed heads, compaction), so those
+/// entries are durable before [`SH_DIRTY_NAME`] goes.
+fn fsync_sh_dirs(store_dir: &Path) -> Result<(), StoreError> {
+    for d in [
+        store_dir.join("scripthash.body"),
+        store_dir.join("scripthash.head"),
+        store_dir.join(crate::scripthash_overflow::OVERFLOW_DIR),
+    ] {
+        if d.is_dir() {
+            crate::file::fsync_parent_dir(&d).map_err(|e| StoreError::io(&d, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// [`SH_DIRTY_NAME`] for one open table. A writer marks before it writes
+/// and holds `scope` for the write. A stage holds that scope from the
+/// allocator move until the commit publishes or puts the words back.
+/// [`ScriptHashTable::flush`] and [`ScriptHashTable::flush_async`] store
+/// allocators under the write side, so they wait out that stage. A flush
+/// clears the mark only if no write started since its sync began (`gen`
+/// unchanged).
+/// That full flush is what clears `flush_owed`. It never clears `held`:
+/// a mark found at open, or one a failed write left, stays until a wipe.
+struct ShDirty {
+    scope: crate::sync::RwLock<()>,
+    state: crate::sync::Mutex<ShDirtyState>,
+}
+
+struct ShDirtyState {
+    marked: bool,
+    /// A failed write. Stays until a wipe. A later flush does not clear it.
+    held: bool,
+    /// An unlink or a deferred empty-head commit returned. Its alloc header
+    /// is not synced. A full flush clears this. An append does not.
+    flush_owed: bool,
+    gen: u64,
+}
+
+impl ShDirty {
+    fn open(store_dir: &Path) -> Self {
+        let marked = sh_dirty_marked(store_dir);
+        Self {
+            scope: crate::sync::RwLock::new(()),
+            state: crate::sync::Mutex::new(ShDirtyState {
+                marked,
+                held: marked,
+                flush_owed: false,
+                gen: 0,
+            }),
+        }
+    }
+
+    /// A write returned an error partway: keep the mark until a wipe.
+    fn hold(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).held = true;
+    }
+
+    /// An unlink or deferred empty-head commit returned. Only a full flush
+    /// may drop the mark.
+    fn owe_flush(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_owed = true;
+    }
+
+    fn lock_read(&self) -> crate::sync::RwLockReadGuard<'_, ()> {
+        self.scope.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_write(&self) -> crate::sync::RwLockWriteGuard<'_, ()> {
+        self.scope.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bump `gen` and create the mark when it is absent. The caller holds
+    /// `scope`: taking it again here deadlocks.
+    fn mark_locked(&self, store_dir: &Path) -> Result<u64, StoreError> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.gen = s.gen.wrapping_add(1);
+        let gen = s.gen;
+        if !s.marked {
+            crate::file::write_synced_tmp_rename(&store_dir.join(SH_DIRTY_NAME), &[1])?;
+            s.marked = true;
+        }
+        Ok(gen)
+    }
+
+    /// Mark, run `write`, and on error `hold` before returning. The caller
+    /// holds `scope`, so that `hold` lands before the guard drops.
+    fn mark_and_run<T>(
+        &self,
+        store_dir: &Path,
+        write: impl FnOnce() -> Result<T, StoreError>,
+    ) -> (Result<T, StoreError>, u64) {
+        let gen = match self.mark_locked(store_dir) {
+            Ok(gen) => gen,
+            Err(err) => return (Err(err), 0),
+        };
+        let out = write();
+        if out.is_err() {
+            self.hold();
+        }
+        (out, gen)
+    }
+
+    fn begin(
+        &self,
+        store_dir: &Path,
+    ) -> Result<(crate::sync::RwLockReadGuard<'_, ()>, u64), StoreError> {
+        let scope = self.lock_read();
+        let gen = self.mark_locked(store_dir)?;
+        Ok((scope, gen))
+    }
+
+    /// The write count with no write in progress.
+    fn quiet_gen(&self) -> u64 {
+        let _quiet = self.lock_write();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).gen
+    }
+
+    fn is_marked(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).marked
+    }
+
+    /// The index files were wiped and the wipe synced: nothing is left to
+    /// distrust.
+    fn clear_after_wipe(&self, store_dir: &Path) -> Result<(), StoreError> {
+        let _quiet = self.lock_write();
+        fsync_sh_dirs(store_dir)?;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_marker(&mut s, store_dir)?;
+        s.held = false;
+        s.flush_owed = false;
+        Ok(())
+    }
+
+    /// Remove the file and sync its directory. `marked` follows the file:
+    /// once the unlink lands it is false even if the sync then fails, so the
+    /// next write creates the mark again instead of trusting a missing one.
+    fn remove_marker(s: &mut ShDirtyState, store_dir: &Path) -> Result<(), StoreError> {
+        let path = store_dir.join(SH_DIRTY_NAME);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::io(&path, e)),
+        }
+        s.marked = false;
+        crate::file::fsync_parent_dir(store_dir).map_err(|e| StoreError::io(store_dir, e))
+    }
+
+    /// Drop the mark when `gen` is still the sampled one.
+    ///
+    /// A publish synced only its own bytes, so it leaves a mark an earlier
+    /// unlink still owes. A full flush synced every body and head, so it
+    /// clears that debt when no newer write has started.
+    fn clear_if_unchanged(
+        &self,
+        store_dir: &Path,
+        gen: u64,
+        full_flush: bool,
+    ) -> Result<(), StoreError> {
+        let _quiet = self.lock_write();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if full_flush && s.gen == gen {
+            s.flush_owed = false;
+        }
+        if s.marked && !s.held && !s.flush_owed && s.gen == gen {
+            fsync_sh_dirs(store_dir)?;
+            Self::remove_marker(&mut s, store_dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// Test gate: the append thread pauses after a stage moves the allocator
+/// and before that commit starts. A flush on another thread must still be
+/// waiting here.
+#[cfg(debug_assertions)]
+struct StagedCommitPause {
+    state: std::sync::Mutex<StagedCommitPauseState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(debug_assertions)]
+struct StagedCommitPauseState {
+    reached: bool,
+    release: bool,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static PAUSE_BEFORE_STAGED_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+fn staged_commit_pause() -> &'static std::sync::Mutex<Option<std::sync::Arc<StagedCommitPause>>> {
+    static GATE: std::sync::Mutex<Option<std::sync::Arc<StagedCommitPause>>> =
+        std::sync::Mutex::new(None);
+    &GATE
+}
+
+/// Arm one pause on this thread, after the next staged batch and before its
+/// commit. The append thread calls [`pause_before_staged_commit`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_pause_before_staged_commit() {
+    let gate = std::sync::Arc::new(StagedCommitPause {
+        state: std::sync::Mutex::new(StagedCommitPauseState {
+            reached: false,
+            release: false,
+        }),
+        cv: std::sync::Condvar::new(),
+    });
+    *staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    PAUSE_BEFORE_STAGED_COMMIT.with(|slot| slot.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn pause_before_staged_commit() {
+    if !PAUSE_BEFORE_STAGED_COMMIT.with(|slot| slot.replace(false)) {
+        return;
+    }
+    let Some(gate) = staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.reached = true;
+    gate.cv.notify_all();
+    while !state.release {
+        state = gate.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Wait until the armed append reaches the pause. `false` on timeout.
+/// The gate is installed on the append thread, so this polls until that
+/// thread publishes it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn wait_staged_commit(timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let gate = loop {
+        if let Some(gate) = staged_commit_pause()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            break gate;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    let start = std::time::Instant::now();
+    while !state.reached {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        let (next, wait) = gate
+            .cv
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if wait.timed_out() && !state.reached {
+            return false;
+        }
+    }
+    true
+}
+
+/// Let the paused append commit.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn release_staged_commit() {
+    let Some(gate) = staged_commit_pause()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.release = true;
+    gate.cv.notify_all();
 }
 
 /// Load durable inclusion HWM (`0` if missing/corrupt).
@@ -141,17 +476,7 @@ pub fn store_include_hwm(store_dir: &Path, max_create_fk: u64) -> Result<(), Sto
         return Ok(());
     }
     let p = store_dir.join(INCLUDE_HWM_NAME);
-    let tmp = store_dir.join(format!("{INCLUDE_HWM_NAME}.tmp"));
-    std::fs::write(&tmp, max_create_fk.to_le_bytes()).map_err(|e| StoreError::io(&tmp, e))?;
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| StoreError::io(&tmp, e))?;
-        f.durable_sync_all().map_err(|e| StoreError::io(&tmp, e))?;
-    }
-    std::fs::rename(&tmp, &p).map_err(|e| StoreError::io(&p, e))?;
-    Ok(())
+    crate::file::write_synced_tmp_rename(&p, &max_create_fk.to_le_bytes())
 }
 
 /// P2TR scriptPubKey: `OP_1` then a 32-byte x-only key.
@@ -198,6 +523,69 @@ pub struct AppendTiming {
     pub head_ns: u64,
 }
 
+/// Slab and page writes, and slab frees, an ingest batch holds back from one body.
+///
+/// An ingest batch packs every key first. The payloads land only after the
+/// allocator header that stops naming a popped offset is durable, and a
+/// replaced slab joins the free list only after the head that named it is
+/// durable. The trade is RAM for that order: the batch keeps every new slab
+/// and page image until its body barrier, one contiguous buffer per body.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct StagedSlabs {
+    bytes: Vec<u8>,
+    writes: Vec<(u64, usize)>,
+    frees: Vec<(u8, u64)>,
+    /// Alignment-gap chunks the allocator carved. Their free-list links
+    /// share a block with the slab below the old bump, so they are imaged
+    /// and pushed with the frees, inside the armed commit.
+    pub(crate) gaps: Vec<(u8, u64)>,
+}
+
+impl StagedSlabs {
+    #[doc(hidden)]
+    pub fn write(&mut self, off: u64, bytes: &[u8]) {
+        self.writes.push((off, bytes.len()));
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    #[doc(hidden)]
+    pub fn free(&mut self, class: u8, off: u64) {
+        self.frees.push((class, off));
+    }
+
+    #[doc(hidden)]
+    pub fn write_to(&self, body: &TableFile) -> Result<(), StoreError> {
+        let mut at = 0usize;
+        for &(off, len) in &self.writes {
+            body.write_at(off, &self.bytes[at..at + len])?;
+            at += len;
+        }
+        Ok(())
+    }
+}
+
+/// One body's share of an ingest batch.
+struct BodyStage<'a> {
+    body: &'a TableFile,
+    alloc: &'a Mutex<AllocState>,
+    slabs: StagedSlabs,
+    /// Packing took an offset off this body's free list.
+    popped: bool,
+}
+
+/// One ingest batch between packing and its barriers.
+#[derive(Default)]
+struct IngestBatch<'a> {
+    head_final: Vec<([u8; 32], ShHeadValue, KeyHome)>,
+    stages: BTreeMap<usize, BodyStage<'a>>,
+    written: usize,
+    /// A body allocator in this batch changed and has not published.
+    alloc_moved: bool,
+    /// Those bodies, as they were before this batch's first change.
+    snaps: Vec<AllocSnap<'a>>,
+}
+
 /// Body slab allocator state (persisted in alloc header).
 #[derive(Clone, Copy)]
 #[doc(hidden)]
@@ -205,6 +593,30 @@ pub struct AllocState {
     pub live_count: u64,
     pub bump: u64,
     pub free_head: [u64; SH_MAX_CLASS as usize + 1],
+}
+
+/// Allocator words from before this batch's first mutation of one body.
+struct AllocSnap<'a> {
+    alloc: &'a Mutex<AllocState>,
+    state: AllocState,
+}
+
+fn remember_alloc<'a>(
+    snaps: &mut Vec<AllocSnap<'a>>,
+    alloc: &'a Mutex<AllocState>,
+    state: &AllocState,
+) {
+    let id = std::ptr::from_ref(alloc) as usize;
+    if snaps
+        .iter()
+        .any(|snap| std::ptr::from_ref(snap.alloc) as usize == id)
+    {
+        return;
+    }
+    snaps.push(AllocSnap {
+        alloc,
+        state: *state,
+    });
 }
 
 #[doc(hidden)]
@@ -236,15 +648,24 @@ pub fn pop_free_head(
     body: &TableFile,
     free_head: &mut [u64; SH_MAX_CLASS as usize + 1],
     class: u8,
+    bump: u64,
 ) -> Result<Option<u64>, StoreError> {
     let idx = class as usize;
     if idx >= free_head.len() || free_head[idx] == 0 {
         return Ok(None);
     }
     let off = free_head[idx];
+    let size = slab_bytes(class);
+    if off < SH_PREFIX_PAGE as u64 || off.saturating_add(size) > bump {
+        return Err(StoreError::Corrupt("scripthash free head out of range"));
+    }
     let mut next = [0u8; 8];
     body.read_at(off, &mut next)?;
-    free_head[idx] = u64::from_le_bytes(next);
+    let next = u64::from_le_bytes(next);
+    if next != 0 && (next < SH_PREFIX_PAGE as u64 || next.saturating_add(size) > bump) {
+        return Err(StoreError::Corrupt("scripthash free link out of range"));
+    }
+    free_head[idx] = next;
     Ok(Some(off))
 }
 
@@ -255,15 +676,32 @@ pub fn carve_gap_into_freelist(
     from: u64,
     to: u64,
 ) -> Result<(), StoreError> {
+    for (c, off) in gap_chunks(from, to) {
+        push_free_head(body, free_head, c, off)?;
+    }
+    Ok(())
+}
+
+/// Free slabs that cover `[from, to)`, largest class first.
+#[doc(hidden)]
+pub fn gap_chunks(from: u64, to: u64) -> Vec<(u8, u64)> {
+    let mut out = Vec::new();
     let mut off = from;
     while off < to {
-        let rem = to - off;
-        let Some(c) = largest_reloc_class_le(rem) else {
+        let Some(c) = largest_reloc_class_le(to - off) else {
             break;
         };
-        let sz = slab_bytes(c);
-        push_free_head(body, free_head, c, off)?;
-        off = off.saturating_add(sz);
+        out.push((c, off));
+        off = off.saturating_add(slab_bytes(c));
+    }
+    out
+}
+
+/// Publish the allocator bump as the body length. An armed commit calls
+/// this before its writes, so page 0 is imaged first.
+pub(crate) fn publish_bump(body: &TableFile, alloc: &AllocState) -> Result<(), StoreError> {
+    if alloc.bump > body.logical_len() {
+        body.set_logical_len(alloc.bump)?;
     }
     Ok(())
 }
@@ -296,6 +734,8 @@ pub struct ScriptHashTable {
     ovf_alloc: Option<Mutex<AllocState>>,
     /// Full-list unlinks whose empty head waits for the tip shrink.
     pending_empty: Mutex<Vec<unlink::PendingEmpty>>,
+    /// [`SH_DIRTY_NAME`] for this table.
+    dirty: ShDirty,
 }
 
 #[doc(hidden)]
@@ -361,14 +801,17 @@ pub fn detect_sh_body_layout(dir: &Path) -> Result<ShBodyLayout, StoreError> {
 #[doc(hidden)]
 pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
     let payload0 = payload_start(FILE_HEADER_LEN);
-    body.ensure_capacity(payload0)?;
-    body.set_logical_len(payload0)?;
     let state = AllocState {
         live_count: 0,
         bump: payload0,
         free_head: [0; SH_MAX_CLASS as usize + 1],
     };
-    write_alloc_header(body, &state)?;
+    // The alloc page is synced before the length names it. A crash between
+    // the two leaves a bare header, not a length over a page with no SHAL.
+    body.write_uncommitted(FILE_HEADER_LEN as u64, &alloc_header_bytes(&state))?;
+    body.ensure_capacity(payload0)?;
+    body.sync_data_only()?;
+    body.set_logical_len(payload0)?;
     Ok(state)
 }
 
@@ -445,23 +888,7 @@ pub fn shard_pack_mark_path(base: &Path) -> PathBuf {
 
 #[doc(hidden)]
 pub fn write_shard_pack_mark(base: &Path) -> Result<(), StoreError> {
-    let p = shard_pack_mark_path(base);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
-    }
-    let mut tmp_s = p.as_os_str().to_os_string();
-    tmp_s.push(".tmp");
-    let tmp = PathBuf::from(tmp_s);
-    std::fs::write(&tmp, [1u8]).map_err(|e| StoreError::io(&tmp, e))?;
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| StoreError::io(&tmp, e))?;
-        f.durable_sync_all().map_err(|e| StoreError::io(&tmp, e))?;
-    }
-    std::fs::rename(&tmp, &p).map_err(|e| StoreError::io(&p, e))?;
-    Ok(())
+    crate::file::write_synced_tmp_rename(&shard_pack_mark_path(base), &[1u8])
 }
 
 #[doc(hidden)]
@@ -629,6 +1056,7 @@ pub fn discard_incomplete_scripthash_head(dir: &Path, n_shards: usize) -> Result
     if sorted_main_present(dir, n_shards) {
         return Ok(());
     }
+    page_guard::clear_sh_marks(dir)?;
     remove_store_path(&dir.join("scripthash.head"))
 }
 
@@ -942,6 +1370,16 @@ impl From<LocatedHome> for KeyHome {
     }
 }
 
+/// `seal_ingest` moved every ingest row into a sealed file. Keys still
+/// tagged `Ingest` in the batch snapshot would also land in the new table.
+fn retarget_ingest_after_seal(heads: &mut HashMap<[u8; 32], (ShHeadValue, KeyHome)>) {
+    for (_, home) in heads.values_mut() {
+        if *home == KeyHome::Ingest {
+            *home = KeyHome::SealedOvf;
+        }
+    }
+}
+
 impl ScriptHashTable {
     pub fn create(dir: &std::path::Path) -> Result<Self, StoreError> {
         Self::create_with_scale(dir, HeadScale::Mainnet)
@@ -989,6 +1427,7 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc: Some(Mutex::new(ovf_st)),
             pending_empty: Mutex::new(Vec::new()),
+            dirty: ShDirty::open(dir),
         })
     }
 
@@ -1070,6 +1509,7 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc,
             pending_empty: Mutex::new(Vec::new()),
+            dirty: ShDirty::open(dir),
         };
         // v1 = schema-13 slabs; v2 = schema-14 pages; v3 = schema-15 slabs.
         // Field layout is the same; only an empty older header upgrades silently.
@@ -1140,6 +1580,7 @@ impl ScriptHashTable {
             bump: payload0,
             free_head: [0; SH_MAX_CLASS as usize + 1],
         };
+        page_guard::clear_sh_marks(&self.store_dir)?;
         // The unlink undo record shares the prefix block with the header. An
         // armed one names pages of the old body, so it goes with them.
         for (i, body) in self.bodies.iter().enumerate() {
@@ -1164,6 +1605,33 @@ impl ScriptHashTable {
         if let (Some(ovf), Some(oa)) = (&self.ovf_body, &self.ovf_alloc) {
             let g = oa.lock().unwrap();
             write_alloc_header(ovf, &g)?;
+        }
+        Ok(())
+    }
+
+    fn sync_bodies_for(&self, keys: &[([u8; 32], ShHeadValue, KeyHome)]) -> Result<(), StoreError> {
+        let mut seen = BTreeSet::new();
+        for (key, _, kh) in keys {
+            let body = self.body_for(key, *kh);
+            if seen.insert(body.path().to_path_buf()) {
+                body.sync_data_only()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_alloc_headers_for(
+        &self,
+        keys: &[([u8; 32], ShHeadValue, KeyHome)],
+    ) -> Result<(), StoreError> {
+        let mut seen = BTreeSet::new();
+        for (key, _, kh) in keys {
+            let body = self.body_for(key, *kh);
+            if seen.insert(body.path().to_path_buf()) {
+                let alloc_mu = self.alloc_for(key, *kh);
+                let alloc = alloc_mu.lock().unwrap();
+                write_alloc_header(body, &alloc)?;
+            }
         }
         Ok(())
     }
@@ -1648,8 +2116,13 @@ impl ScriptHashTable {
                 let ents = val.inline_entries();
                 Ok(ents.iter().copied().max_by_key(|f| f.0))
             }
-            ShHeadValue::Slab { class, off, .. } => {
+            ShHeadValue::Slab { class, off, used } => {
                 let ents = self.read_slab(body, *class, *off)?;
+                if ents.len() != *used as usize {
+                    return Err(StoreError::Corrupt(
+                        "invariant: scripthash slab used != decoded fk count",
+                    ));
+                }
                 Ok(ents.last().copied())
             }
             ShHeadValue::Extent { last_page } => {
@@ -1676,106 +2149,356 @@ impl ScriptHashTable {
         &self,
         recs: &[ScriptHashRecord],
     ) -> Result<(usize, AppendTiming), StoreError> {
-        let mut timing = AppendTiming::default();
         if recs.is_empty() {
-            return Ok((0, timing));
+            return Ok((0, AppendTiming::default()));
         }
+        // Sort and seed only read. A failed read leaves the previous index.
+        // A move that does not publish holds the mark until a wipe. When
+        // the commit never started and that mark cannot be written, the
+        // allocator returns to the words from before the move. Once the
+        // commit has started, a later failure leaves the new words in place.
+        // A published batch drops the mark once it is synced, unless an
+        // earlier unlink still owes a flush.
+        self.append_staged_creates(recs)
+    }
+
+    fn append_staged_creates(
+        &self,
+        recs: &[ScriptHashRecord],
+    ) -> Result<(usize, AppendTiming), StoreError> {
+        let mut timing = AppendTiming::default();
 
         let t_sort = std::time::Instant::now();
         let mut order: Vec<usize> = (0..recs.len()).collect();
         order.sort_by(|&a, &b| recs[a].scripthash.cmp(&recs[b].scripthash));
         timing.sort_ns = t_sort.elapsed().as_nanos() as u64;
 
-        let mut heads: HashMap<[u8; 32], ShHeadValue> = HashMap::new();
-        let mut home: HashMap<[u8; 32], KeyHome> = HashMap::new();
-
         let t_seed = std::time::Instant::now();
-        // Cold body (no prior creates): skip N head gets — empty table probes.
-        if self.entry_count() > 0 || !self.head_is_empty() {
-            let mut keys: Vec<[u8; 32]> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for &i in &order {
-                let rec = &recs[i];
-                if rec.create_tx_fk.is_null() {
-                    continue;
-                }
-                if seen.insert(rec.scripthash) {
-                    keys.push(rec.scripthash);
-                }
-            }
-            keys.sort_unstable();
-            for key in keys {
-                if let Some((v, kh)) = self.locate_head(&key)? {
-                    heads.insert(key, v);
-                    home.insert(key, KeyHome::from(kh));
-                } else {
-                    home.insert(key, KeyHome::Absent);
-                }
-            }
-        }
+        let mut heads = self.seed_batch_heads(recs, &order)?;
         timing.seed_ns = t_seed.elapsed().as_nanos() as u64;
 
-        let t_body = std::time::Instant::now();
-        let mut head_final: Vec<([u8; 32], ShHeadValue, KeyHome)> = Vec::new();
         let mut written = 0usize;
-
         let mut i = 0usize;
         while i < order.len() {
-            let rec0 = &recs[order[i]];
-            if rec0.create_tx_fk.is_null() {
-                i += 1;
-                continue;
-            }
-            let key = rec0.scripthash;
-            let mut fk_vals: Vec<u64> = Vec::new();
-            while i < order.len() {
-                let rec = &recs[order[i]];
-                if rec.scripthash != key {
-                    break;
+            if self.ingest_room() == 0 {
+                let before = self.ovf_seal_stamp();
+                self.seal_ingest()?;
+                if self.ovf_seal_stamp() != before {
+                    retarget_ingest_after_seal(&mut heads);
                 }
-                if !rec.create_tx_fk.is_null() {
-                    fk_vals.push(rec.create_tx_fk.0);
+                continue;
+            }
+            let room = self.ingest_room();
+            let t_body = std::time::Instant::now();
+            let mut batch = IngestBatch::default();
+            let mut staged = 0u64;
+            // The read side covers the move and the commit. A flush stores
+            // allocators under the write side, so it waits. Clear takes that
+            // write side too, and runs after this guard drops.
+            let published = {
+                let _scope = self.dirty.lock_read();
+                while i < order.len() && staged < room {
+                    let key = recs[order[i]].scripthash;
+                    let mut fk_vals: Vec<u64> = Vec::new();
+                    while i < order.len() && recs[order[i]].scripthash == key {
+                        let fk = recs[order[i]].create_tx_fk;
+                        if !fk.is_null() {
+                            fk_vals.push(fk.0);
+                        }
+                        i += 1;
+                    }
+                    if fk_vals.is_empty() {
+                        continue;
+                    }
+                    let (cur, kh) = heads
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or((ShHeadValue::Empty, KeyHome::Absent));
+                    if let Err(e) = self.stage_key_creates(&mut batch, key, fk_vals, &cur, kh) {
+                        self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+                        return Err(e);
+                    }
+                    staged = staged.saturating_add(1);
                 }
-                i += 1;
-            }
-            if fk_vals.is_empty() {
+                timing.body_ns = timing
+                    .body_ns
+                    .saturating_add(t_body.elapsed().as_nanos() as u64);
+                if batch.head_final.is_empty() {
+                    None
+                } else {
+                    #[cfg(debug_assertions)]
+                    pause_before_staged_commit();
+                    let t_head = std::time::Instant::now();
+                    let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
+                    let before = self.ovf_seal_stamp();
+                    let gen = self.commit_staged_batch(&batch, flush_each)?;
+                    Some((gen, before, batch.written, t_head))
+                }
+            };
+            let Some((gen, before, n, t_head)) = published else {
                 continue;
+            };
+            if let Err(e) = self.dirty.clear_if_unchanged(&self.store_dir, gen, false) {
+                let _ = self.hold_dirty();
+                return Err(e);
             }
-            fk_vals.sort_unstable();
-            fk_vals.dedup();
-
-            let cur = heads.get(&key).cloned().unwrap_or(ShHeadValue::Empty);
-            let kh_early = home.get(&key).copied().unwrap_or(KeyHome::Absent);
-            let max = self.last_create_fk_on(self.body_for(&key, kh_early), &cur)?;
-            let max_u = max.map(|f| f.0).unwrap_or(0);
-            let add: Vec<Fk> = fk_vals
-                .into_iter()
-                .filter(|&fk| max.is_none() || fk > max_u)
-                .map(Fk)
-                .collect();
-            if add.is_empty() {
-                continue;
+            timing.head_ns = timing
+                .head_ns
+                .saturating_add(t_head.elapsed().as_nanos() as u64);
+            if self.ovf_seal_stamp() != before {
+                retarget_ingest_after_seal(&mut heads);
             }
-            written += add.len();
-            let kh = home.get(&key).copied().unwrap_or(KeyHome::Absent);
-            let body = self.body_for(&key, kh);
-            let alloc_mu = self.alloc_for(&key, kh);
-            let mut alloc = alloc_mu.lock().unwrap();
-            let new_val = self.append_sorted_creates(body, &mut alloc, &cur, &add)?;
-            write_alloc_header(body, &alloc)?;
-            drop(alloc);
-            head_final.push((key, new_val, kh));
-        }
-
-        timing.body_ns = t_body.elapsed().as_nanos() as u64;
-
-        if !head_final.is_empty() {
-            let t_head = std::time::Instant::now();
-            let flush_each = recs.len() as u64 >= Self::LARGE_BATCH_ROWS;
-            self.apply_head_upserts(&head_final, flush_each)?;
-            timing.head_ns = t_head.elapsed().as_nanos() as u64;
+            written = written.saturating_add(n);
         }
         Ok((written, timing))
+    }
+
+    /// Locate the durable head and home of every key the batch names. A key
+    /// not in the map is absent; a cold body (no prior creates) skips the gets.
+    fn seed_batch_heads(
+        &self,
+        recs: &[ScriptHashRecord],
+        order: &[usize],
+    ) -> Result<HashMap<[u8; 32], (ShHeadValue, KeyHome)>, StoreError> {
+        let mut heads = HashMap::new();
+        if self.entry_count() == 0 && self.head_is_empty() {
+            return Ok(heads);
+        }
+        let mut keys: Vec<[u8; 32]> = order
+            .iter()
+            .map(|&i| &recs[i])
+            .filter(|rec| !rec.create_tx_fk.is_null())
+            .map(|rec| rec.scripthash)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for key in keys {
+            if let Some((v, kh)) = self.locate_head(&key)? {
+                heads.insert(key, (v, KeyHome::from(kh)));
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Pack one key's creates past its durable max into its body's stage.
+    /// Nothing is written to the body here.
+    fn stage_key_creates<'a>(
+        &'a self,
+        batch: &mut IngestBatch<'a>,
+        key: [u8; 32],
+        mut fk_vals: Vec<u64>,
+        cur: &ShHeadValue,
+        kh: KeyHome,
+    ) -> Result<(), StoreError> {
+        fk_vals.sort_unstable();
+        fk_vals.dedup();
+        let body = self.body_for(&key, kh);
+        let max = self.last_create_fk_on(body, cur)?;
+        let max_u = max.map(|f| f.0).unwrap_or(0);
+        let add: Vec<Fk> = fk_vals
+            .into_iter()
+            .filter(|&fk| max.is_none() || fk > max_u)
+            .map(Fk)
+            .collect();
+        if add.is_empty() {
+            return Ok(());
+        }
+        batch.written += add.len();
+        let alloc_mu = self.alloc_for(&key, kh);
+        let stage = batch
+            .stages
+            .entry(std::ptr::from_ref(body) as usize)
+            .or_insert_with(|| BodyStage {
+                body,
+                alloc: alloc_mu,
+                slabs: StagedSlabs::default(),
+                popped: false,
+            });
+        let mut alloc = alloc_mu.lock().unwrap();
+        remember_alloc(&mut batch.snaps, alloc_mu, &alloc);
+        let free_before = alloc.free_head;
+        let bump_before = alloc.bump;
+        let live_before = alloc.live_count;
+        let staged = self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs);
+        if alloc.bump != bump_before
+            || alloc.live_count != live_before
+            || alloc.free_head != free_before
+        {
+            batch.alloc_moved = true;
+        }
+        let new_val = staged?;
+        stage.popped |= alloc.free_head != free_before;
+        drop(alloc);
+        batch.head_final.push((key, new_val, kh));
+        Ok(())
+    }
+
+    /// Land a packed batch: payloads, alloc headers, heads, then the frees.
+    ///
+    /// A payload on a popped offset waits for a durable header that no longer
+    /// names it. A body that popped nothing writes its payloads before the
+    /// first barrier. The caller holds `dirty.scope` and drops it before
+    /// clearing `gen`.
+    fn commit_staged_batch(
+        &self,
+        batch: &IngestBatch<'_>,
+        flush_each: bool,
+    ) -> Result<u64, StoreError> {
+        // `started` is set only after the mark is up. A failure before that
+        // wrote nothing, so the old allocator can return. After it, heads
+        // and the new header may already be durable: copying the snapshot
+        // back would let a later flush reuse a slab a head still names.
+        let mut started = false;
+        let (result, gen) = self.dirty.mark_and_run(&self.store_dir, || {
+            started = true;
+            self.land_staged_batch(batch, flush_each)?;
+            self.maybe_seal_ingest()
+        });
+        match result {
+            Ok(()) => Ok(gen),
+            Err(err) => {
+                if !started {
+                    self.hold_moved_or_restore(batch.alloc_moved, &batch.snaps);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn land_staged_batch(
+        &self,
+        batch: &IngestBatch<'_>,
+        flush_each: bool,
+    ) -> Result<(), StoreError> {
+        for stage in batch.stages.values() {
+            publish_bump(stage.body, &stage.alloc.lock().unwrap())?;
+        }
+        for stage in batch.stages.values().filter(|s| !s.popped) {
+            stage.slabs.write_to(stage.body)?;
+        }
+        self.sync_bodies_for(&batch.head_final)?;
+        self.write_alloc_headers_for(&batch.head_final)?;
+        self.sync_bodies_for(&batch.head_final)?;
+        for stage in batch.stages.values().filter(|s| s.popped) {
+            stage.slabs.write_to(stage.body)?;
+            stage.body.sync_data_only()?;
+        }
+        self.apply_head_upserts(&batch.head_final, flush_each)?;
+        self.sync_upserted_heads(&batch.head_final)?;
+        self.free_replaced_slabs(&batch.stages)
+    }
+
+    /// Sync main and sealed heads this commit updated in place. Ingest heads
+    /// are already synced by `insert_many`. A same-class word is one sector,
+    /// and it has to be durable before the mark drops: until then the payload
+    /// `used` is new and the head `used` is old, which reads as `Corrupt`.
+    /// The free below runs only after this, so a live slab is not linked
+    /// while a durable head still names it. A sealed key syncs the one L0
+    /// file that holds it, or L1 when no L0 does.
+    fn sync_upserted_heads(
+        &self,
+        upserts: &[([u8; 32], ShHeadValue, KeyHome)],
+    ) -> Result<(), StoreError> {
+        let mut shards = Vec::new();
+        let mut sealed = false;
+        for (key, _, home) in upserts {
+            match home {
+                KeyHome::Main => {
+                    let si = self.shard_index(key);
+                    if !shards.contains(&si) {
+                        shards.push(si);
+                    }
+                }
+                KeyHome::SealedOvf => sealed = true,
+                KeyHome::Ingest | KeyHome::Absent => {}
+            }
+        }
+        for si in shards {
+            if let Some(slot) = self.sorted_main.get(si) {
+                if let Some(h) = slot.read().unwrap().as_ref() {
+                    h.flush()?;
+                }
+            }
+        }
+        if sealed {
+            self.sync_sealed_upserts(upserts)?;
+        }
+        Ok(())
+    }
+
+    /// Fsync the sealed files this commit wrote. The lock stays across the
+    /// locate and those fsyncs so a compact cannot move the indexes.
+    fn sync_sealed_upserts(
+        &self,
+        upserts: &[([u8; 32], ShHeadValue, KeyHome)],
+    ) -> Result<(), StoreError> {
+        let mut need_l1 = false;
+        {
+            let sealed = self.sealed_ovf.lock().unwrap();
+            let mut idxs = Vec::new();
+            for (key, _, home) in upserts {
+                if *home != KeyHome::SealedOvf {
+                    continue;
+                }
+                match Self::sealed_l0_index(&sealed, key)? {
+                    Some(i) => {
+                        if !idxs.contains(&i) {
+                            idxs.push(i);
+                        }
+                    }
+                    None => need_l1 = true,
+                }
+            }
+            for i in idxs {
+                sealed[i].flush()?;
+            }
+        }
+        if need_l1 {
+            if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
+                l1.head.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the mark when a moved allocator did not publish. The caller holds
+    /// the read scope. A mark that cannot be written puts those bodies back,
+    /// so a later flush does not persist a header the commit never started.
+    fn hold_moved_or_restore(&self, moved: bool, snaps: &[AllocSnap<'_>]) {
+        if !moved {
+            return;
+        }
+        if self.dirty.mark_locked(&self.store_dir).is_err() {
+            for snap in snaps {
+                *snap.alloc.lock().unwrap() = snap.state;
+            }
+        } else {
+            self.dirty.hold();
+        }
+    }
+
+    /// Link the slabs a class change replaced once the heads that named them
+    /// are durable: the links, a body barrier, then the header that names
+    /// them, then one more barrier so that header is durable before the mark
+    /// drops. The header is one sector. A crash while it is written leaves
+    /// the previous header (the slab leaks) or the new one.
+    fn free_replaced_slabs(
+        &self,
+        stages: &BTreeMap<usize, BodyStage<'_>>,
+    ) -> Result<(), StoreError> {
+        for stage in stages
+            .values()
+            .filter(|s| !s.slabs.frees.is_empty() || !s.slabs.gaps.is_empty())
+        {
+            let mut alloc = stage.alloc.lock().unwrap();
+            for &(class, off) in stage.slabs.frees.iter().chain(&stage.slabs.gaps) {
+                self.free_slab(stage.body, &mut alloc, class, off)?;
+            }
+            stage.body.sync_data_only()?;
+            write_alloc_header(stage.body, &alloc)?;
+            stage.body.sync_data_only()?;
+        }
+        Ok(())
     }
 
     /// Route head upserts without get-then-insert:
@@ -1866,8 +2589,17 @@ impl ScriptHashTable {
         Ok(missed)
     }
 
-    #[doc(hidden)]
-    pub fn sealed_ovf_update_rev(
+    fn sealed_l0_index(sealed: &[SortedHead], key: &[u8; 32]) -> Result<Option<usize>, StoreError> {
+        let hk = head_key_from_full(key);
+        for (i, head) in sealed.iter().enumerate().rev() {
+            if head.locate_rec(&hk)?.is_some() {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    fn sealed_ovf_update_rev(
         &self,
         sealed: &[SortedHead],
         key: &[u8; 32],
@@ -1905,6 +2637,13 @@ impl ScriptHashTable {
         Ok(false)
     }
 
+    fn ovf_seal_stamp(&self) -> (usize, bool) {
+        (
+            self.sealed_ovf.lock().unwrap().len(),
+            self.ovf_l1.lock().unwrap().is_some(),
+        )
+    }
+
     fn ingest_room(&self) -> u64 {
         let g = self.ingest.lock().unwrap();
         match g.as_ref() {
@@ -1928,11 +2667,16 @@ impl ScriptHashTable {
 
     #[doc(hidden)]
     pub fn ingest_insert_many(&self, ups: &[([u8; 32], ShHeadValue)]) -> Result<(), StoreError> {
+        if ups.is_empty() {
+            return Ok(());
+        }
         let mut i = 0usize;
         while i < ups.len() {
             let room = self.ingest_room();
             if room == 0 {
-                self.seal_ingest()?;
+                // The commit that called us already holds the mark. A nested
+                // `seal_ingest` would take the same read guard and deadlock.
+                self.seal_ingest_inner()?;
                 continue;
             }
             self.ensure_ingest()?;
@@ -1959,11 +2703,20 @@ impl ScriptHashTable {
         if load < ScriptHashHead::SH_SEAL_LOAD {
             return Ok(());
         }
-        self.seal_ingest()
+        // Same as the room check in `ingest_insert_many`: already under the
+        // commit's mark. `seal_ingest` is the seal that runs outside one.
+        self.seal_ingest_inner()
     }
 
     #[doc(hidden)]
     pub fn seal_ingest(&self) -> Result<(), StoreError> {
+        if self.ingest.lock().unwrap().is_none() {
+            return Ok(());
+        }
+        self.dirty_publish(|| self.seal_ingest_inner())
+    }
+
+    fn seal_ingest_inner(&self) -> Result<(), StoreError> {
         let mut recs = {
             let g = self.ingest.lock().unwrap();
             let Some(g) = g.as_ref() else {
@@ -1977,6 +2730,12 @@ impl ScriptHashTable {
             recs
         };
         if recs.is_empty() {
+            // Nothing to move. An empty table can still report no room when
+            // its occupancy is unknown, so retire it instead of returning
+            // with that table in place. The next insert creates a new one.
+            let p = ingest_path(&self.store_dir);
+            *self.ingest.lock().unwrap() = None;
+            crate::scripthash_head::remove_ingest_files(&p)?;
             return Ok(());
         }
         recs.sort_unstable_by_key(|a| a.0);
@@ -2131,9 +2890,9 @@ impl ScriptHashTable {
         body: &TableFile,
         alloc: &mut AllocState,
         live: &[Fk],
-    ) -> Result<ShHeadValue, StoreError> {
+    ) -> Result<(ShHeadValue, StagedSlabs, bool), StoreError> {
         if live.is_empty() {
-            return Ok(ShHeadValue::Empty);
+            return Ok((ShHeadValue::Empty, StagedSlabs::default(), false));
         }
         for w in live.windows(2) {
             if w[1].0 <= w[0].0 {
@@ -2142,7 +2901,11 @@ impl ScriptHashTable {
                 ));
             }
         }
-        self.pack_entries(body, alloc, live, false)
+        let mut staged = StagedSlabs::default();
+        let free_before = alloc.free_head;
+        let val = self.pack_entries(body, alloc, live, false, &mut staged)?;
+        let popped = alloc.free_head != free_before;
+        Ok((val, staged, popped))
     }
 
     /// Append strictly increasing `new_ents` (all already `> durable max`) without
@@ -2154,6 +2917,7 @@ impl ScriptHashTable {
         alloc: &mut AllocState,
         old: &ShHeadValue,
         new_ents: &[Fk],
+        staged: &mut StagedSlabs,
     ) -> Result<ShHeadValue, StoreError> {
         if new_ents.is_empty() {
             return Ok(old.clone());
@@ -2168,11 +2932,11 @@ impl ScriptHashTable {
         alloc.live_count = alloc.live_count.saturating_add(new_ents.len() as u64);
 
         match old {
-            ShHeadValue::Empty => self.pack_entries(body, alloc, new_ents, true),
+            ShHeadValue::Empty => self.pack_entries(body, alloc, new_ents, true, staged),
             ShHeadValue::Inline { .. } => {
                 let mut live = old.inline_entries().to_vec();
                 live.extend_from_slice(new_ents);
-                self.pack_entries(body, alloc, &live, true)
+                self.pack_entries(body, alloc, &live, true, staged)
             }
             ShHeadValue::Slab { class, off, .. } => {
                 let mut live = self.read_slab(body, *class, *off)?;
@@ -2184,8 +2948,14 @@ impl ScriptHashTable {
                     }
                 }
                 live.extend_from_slice(new_ents);
-                let new_val =
-                    self.pack_entries_reuse(body, alloc, &live, true, Some((*class, *off)))?;
+                let new_val = self.pack_entries_reuse(
+                    body,
+                    alloc,
+                    &live,
+                    true,
+                    Some((*class, *off)),
+                    staged,
+                )?;
                 if !matches!(
                     &new_val,
                     ShHeadValue::Slab {
@@ -2194,12 +2964,12 @@ impl ScriptHashTable {
                         ..
                     } if *nc == *class && *no == *off
                 ) {
-                    self.free_slab(body, alloc, *class, *off)?;
+                    staged.free(*class, *off);
                 }
                 Ok(new_val)
             }
             ShHeadValue::Extent { last_page } => {
-                let last = self.append_fks_to_pages(body, alloc, *last_page, new_ents)?;
+                let last = self.append_fks_to_pages(body, alloc, *last_page, new_ents, staged)?;
                 Ok(ShHeadValue::extent(last))
             }
         }
@@ -2214,8 +2984,9 @@ impl ScriptHashTable {
         alloc: &mut AllocState,
         live: &[Fk],
         slack: bool,
+        staged: &mut StagedSlabs,
     ) -> Result<ShHeadValue, StoreError> {
-        self.pack_entries_reuse(body, alloc, live, slack, None)
+        self.pack_entries_reuse(body, alloc, live, slack, None, staged)
     }
 
     #[doc(hidden)]
@@ -2226,6 +2997,7 @@ impl ScriptHashTable {
         live: &[Fk],
         slack: bool,
         reuse: Option<(u8, u64)>,
+        staged: &mut StagedSlabs,
     ) -> Result<ShHeadValue, StoreError> {
         let n = live.len() as u32;
         if n == 0 {
@@ -2235,7 +3007,7 @@ impl ScriptHashTable {
             return Ok(ShHeadValue::inline_one(live[0]));
         }
         if n >= SH_MEGAKEY_MIN_FKS {
-            let last = self.write_new_page_chain(body, alloc, live)?;
+            let last = self.write_new_page_chain(body, alloc, live, staged)?;
             return Ok(ShHeadValue::extent(last));
         }
         let mut raw = [0u64; SH_MEGAKEY_MIN_FKS as usize - 1];
@@ -2247,7 +3019,7 @@ impl ScriptHashTable {
         let class = match Self::slab_class_fitting(n, packed_len, slack) {
             Some(c) => c,
             None => {
-                let last = self.write_new_page_chain(body, alloc, live)?;
+                let last = self.write_new_page_chain(body, alloc, live, staged)?;
                 return Ok(ShHeadValue::extent(last));
             }
         };
@@ -2261,14 +3033,14 @@ impl ScriptHashTable {
             if rc == class {
                 ro
             } else {
-                self.alloc_slab(body, alloc, class)?
+                self.alloc_slab(body, alloc, class, &mut staged.gaps)?
             }
         } else {
-            self.alloc_slab(body, alloc, class)?
+            self.alloc_slab(body, alloc, class, &mut staged.gaps)?
         };
         let mut buf = [0u8; 2048];
         buf[..packed_len].copy_from_slice(&payload[..packed_len]);
-        body.write_at(off, &buf[..cap])?;
+        staged.write(off, &buf[..cap]);
         Ok(ShHeadValue::slab(class, n as u16, off))
     }
 
@@ -2304,13 +3076,14 @@ impl ScriptHashTable {
         body: &TableFile,
         alloc: &mut AllocState,
         live: &[Fk],
+        staged: &mut StagedSlabs,
     ) -> Result<u64, StoreError> {
         if live.is_empty() {
             return Err(StoreError::Corrupt("scripthash empty page chain"));
         }
         let chunks = sh_page_chunk_ranges(live)?;
         let n_pages = chunks.len();
-        let base = self.alloc_extent(body, alloc, n_pages)?;
+        let base = self.alloc_extent(body, alloc, n_pages, &mut staged.gaps)?;
         let mut page = [0u8; SH_PAGE_SIZE];
         for (pi, &(start, end)) in chunks.iter().enumerate() {
             let off = base.saturating_add((pi as u64).saturating_mul(SH_PAGE_SIZE as u64));
@@ -2322,7 +3095,7 @@ impl ScriptHashTable {
                 let next = off.saturating_add(SH_PAGE_SIZE as u64);
                 sh_page_pack_fks(&mut page, &raw, next)?;
             }
-            body.write_at(off, &page)?;
+            staged.write(off, &page);
         }
         Ok(base.saturating_add(((n_pages - 1) as u64).saturating_mul(SH_PAGE_SIZE as u64)))
     }
@@ -2339,6 +3112,7 @@ impl ScriptHashTable {
         alloc: &mut AllocState,
         last_page: u64,
         tail: &[Fk],
+        staged: &mut StagedSlabs,
     ) -> Result<u64, StoreError> {
         if tail.is_empty() {
             return Ok(last_page);
@@ -2363,9 +3137,9 @@ impl ScriptHashTable {
         }
         for fk in tail {
             if !sh_page_try_append(&mut page, *fk)? {
-                let new_off = self.alloc_page(body, alloc)?;
+                let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
                 sh_page_set_next(&mut page, new_off)?;
-                body.write_at(last, &page)?;
+                staged.write(last, &page);
                 let glued = new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
                 n = if glued { n.saturating_add(1) } else { n };
                 sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
@@ -2381,21 +3155,30 @@ impl ScriptHashTable {
         if creates > 0 {
             crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
         }
-        body.write_at(last, &page)?;
+        staged.write(last, &page);
         Ok(last)
     }
 
     #[doc(hidden)]
-    pub fn alloc_page(&self, body: &TableFile, alloc: &mut AllocState) -> Result<u64, StoreError> {
-        self.alloc_slab(body, alloc, SH_PAGE_SLAB_CLASS)
+    pub fn alloc_page(
+        &self,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        gaps: &mut Vec<(u8, u64)>,
+    ) -> Result<u64, StoreError> {
+        self.alloc_slab(body, alloc, SH_PAGE_SLAB_CLASS, gaps)
     }
 
     #[doc(hidden)]
+    ///
+    /// An alignment gap goes to `gaps`, not the file. The caller pushes those
+    /// links and publishes the bump inside its armed commit.
     pub fn alloc_extent(
         &self,
         body: &TableFile,
         alloc: &mut AllocState,
         n_pages: usize,
+        gaps: &mut Vec<(u8, u64)>,
     ) -> Result<u64, StoreError> {
         if n_pages == 0 {
             return Err(StoreError::Corrupt("scripthash empty extent"));
@@ -2403,30 +3186,31 @@ impl ScriptHashTable {
         let mut off = alloc.bump;
         let aligned = (off + 4095) & !4095;
         if aligned != off {
-            carve_gap_into_freelist(body, &mut alloc.free_head, off, aligned)?;
+            gaps.extend(gap_chunks(off, aligned));
             alloc.bump = aligned;
             off = aligned;
         }
         let need = (n_pages as u64).saturating_mul(SH_PAGE_SIZE as u64);
         alloc.bump = alloc.bump.saturating_add(need);
         body.ensure_capacity(alloc.bump)?;
-        if alloc.bump > body.logical_len() {
-            body.set_logical_len(alloc.bump)?;
-        }
         Ok(off)
     }
 
     #[doc(hidden)]
+    ///
+    /// An alignment gap goes to `gaps`, not the file, as in
+    /// [`Self::alloc_extent`].
     pub fn alloc_slab(
         &self,
         body: &TableFile,
         alloc: &mut AllocState,
         class: u8,
+        gaps: &mut Vec<(u8, u64)>,
     ) -> Result<u64, StoreError> {
         if class > SH_MAX_CLASS {
             return Err(StoreError::Corrupt("scripthash page class overflow"));
         }
-        if let Some(off) = pop_free_head(body, &mut alloc.free_head, class)? {
+        if let Some(off) = pop_free_head(body, &mut alloc.free_head, class, alloc.bump)? {
             return Ok(off);
         }
         let need = slab_bytes(class);
@@ -2434,16 +3218,13 @@ impl ScriptHashTable {
         if class >= SH_PAGE_SLAB_CLASS {
             let aligned = (off + 4095) & !4095;
             if aligned != off {
-                carve_gap_into_freelist(body, &mut alloc.free_head, off, aligned)?;
+                gaps.extend(gap_chunks(off, aligned));
                 alloc.bump = aligned;
                 off = aligned;
             }
         }
         alloc.bump = alloc.bump.saturating_add(need);
         body.ensure_capacity(alloc.bump)?;
-        if alloc.bump > body.logical_len() {
-            body.set_logical_len(alloc.bump)?;
-        }
         Ok(off)
     }
 
@@ -2504,12 +3285,8 @@ impl ScriptHashTable {
         let Some(g) = g.as_ref() else {
             return Err(StoreError::Corrupt("scripthash: ingest missing"));
         };
-        if new_val.is_empty() {
-            g.clear_key(scripthash)?;
-        } else {
-            g.insert(scripthash, new_val)?;
-        }
-        Ok(())
+        g.stage_rewrites(&[(*scripthash, new_val.clone())])?;
+        g.sync_and_drop_ahead()
     }
 
     #[doc(hidden)]
@@ -2518,21 +3295,27 @@ impl ScriptHashTable {
         scripthash: &[u8; 32],
         new_val: &ShHeadValue,
     ) -> Result<(), StoreError> {
-        let hk = head_key_from_full(scripthash);
-        let si = self.shard_index(scripthash);
-        let updated_sorted = if let Some(slot) = self.sorted_main.get(si) {
-            let g = slot.read().unwrap();
-            match g.as_ref() {
-                Some(h) => h.update_value(&hk, new_val)?,
-                None => false,
-            }
-        } else {
-            false
-        };
-        if !updated_sorted {
+        if !self.sorted_main_updated(scripthash, new_val)? {
             self.unlink_write_ingest(scripthash, new_val)?;
         }
         Ok(())
+    }
+
+    fn sorted_main_updated(
+        &self,
+        scripthash: &[u8; 32],
+        new_val: &ShHeadValue,
+    ) -> Result<bool, StoreError> {
+        let hk = head_key_from_full(scripthash);
+        let si = self.shard_index(scripthash);
+        let Some(slot) = self.sorted_main.get(si) else {
+            return Ok(false);
+        };
+        let g = slot.read().unwrap();
+        match g.as_ref() {
+            Some(h) => h.update_value(&hk, new_val),
+            None => Ok(false),
+        }
     }
 
     #[doc(hidden)]
@@ -2566,8 +3349,108 @@ impl ScriptHashTable {
         Ok(())
     }
 
+    /// Write and sync every body and head. A sync with no write started
+    /// since it began clears [`SH_DIRTY_NAME`].
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.persist_all_allocs()?;
+        let gen = self.dirty.quiet_gen();
+        self.flush_synced()?;
+        self.dirty.clear_if_unchanged(&self.store_dir, gen, true)
+    }
+
+    /// Process exit. A dirty index gets the full synced [`Self::flush`], which
+    /// clears [`SH_DIRTY_NAME`] so the next start trusts it. A clean one has
+    /// nothing unsynced to lose and keeps the fast unsynced writeback.
+    pub fn flush_for_close(&self) -> Result<(), StoreError> {
+        if self.dirty.is_marked() {
+            self.flush()
+        } else {
+            self.flush_async()
+        }
+    }
+
+    /// After a wipe for rebuild, sync the reset bodies and heads, then drop
+    /// [`SH_DIRTY_NAME`] once the wipe is durable.
+    pub fn clear_dirty_after_wipe(&self) -> Result<(), StoreError> {
+        self.flush_synced()?;
+        self.dirty.clear_after_wipe(&self.store_dir)
+    }
+
+    /// Mark [`SH_DIRTY_NAME`] and keep it until a wipe. For a write that
+    /// returned but whose meaning depends on a later step that failed: a
+    /// disconnect's unlinks when the tip shrink did not reach the disk.
+    pub fn hold_dirty(&self) -> Result<(), StoreError> {
+        // Hold the write scope until `held` is set: a flush that samples
+        // the generation in between would otherwise clear the new mark.
+        let (_scope, _) = self.dirty.begin(&self.store_dir)?;
+        self.dirty.hold();
+        Ok(())
+    }
+
+    /// Mark, run `write`, and drop the mark when `write` returns `Ok`.
+    ///
+    /// The mark stays through the write, including a seal this commit
+    /// started. The clear syncs `scripthash.body`, `scripthash.head`, and
+    /// `scripthash.ovf` before it unlinks the file. It does not unlink a
+    /// mark an earlier unlink still owes, and it does not clear a held
+    /// mark. An error holds the mark until a wipe.
+    fn dirty_publish<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        // `hold` runs inside `mark_and_run`, before this guard drops. `flush`
+        // waits on that guard, then unlinks the mark unless `held` is set.
+        let (out, gen) = {
+            let _scope = self.dirty.lock_read();
+            self.dirty.mark_and_run(&self.store_dir, write)
+        };
+        match out {
+            Ok(value) => {
+                self.dirty.clear_if_unchanged(&self.store_dir, gen, false)?;
+                Ok(value)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fail a publish after the mark is up. The model pairs this with `flush`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    pub fn publish_that_fails(&self) -> Result<(), StoreError> {
+        self.dirty_publish(|| Err(StoreError::Corrupt("scripthash model publish failed")))
+    }
+
+    /// Run a write that can land in place with [`SH_DIRTY_NAME`] set for its
+    /// whole span. An error keeps the mark until a wipe. A success owes a
+    /// flush: the alloc header is not synced, and the next append must not
+    /// drop the mark.
+    pub(crate) fn dirty_write<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let _scope = self.begin_dirty_write()?;
+        let out = write();
+        if out.is_err() {
+            self.dirty.hold();
+        } else {
+            self.dirty.owe_flush();
+        }
+        out
+    }
+
+    /// Mark [`SH_DIRTY_NAME`] before a write that can land in place. Hold the
+    /// guard until the write returns.
+    #[doc(hidden)]
+    pub fn begin_dirty_write(&self) -> Result<crate::sync::RwLockReadGuard<'_, ()>, StoreError> {
+        Ok(self.dirty.begin(&self.store_dir)?.0)
+    }
+
+    fn flush_synced(&self) -> Result<(), StoreError> {
+        {
+            // Wait out a stage that has moved an allocator and has not
+            // published it or put the words back.
+            let _quiet = self.dirty.lock_write();
+            self.persist_all_allocs()?;
+        }
         self.flush_all_bodies()?;
         if let Some(h) = self.ingest.lock().unwrap().as_ref() {
             h.flush()?;
@@ -2587,7 +3470,12 @@ impl ScriptHashTable {
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {
-        self.persist_all_allocs()?;
+        {
+            // Same wait as `flush_synced`: an unmarked close still stores
+            // allocators, and a stage may not have marked yet.
+            let _quiet = self.dirty.lock_write();
+            self.persist_all_allocs()?;
+        }
         self.flush_all_bodies_async()?;
         if let Some(h) = self.ingest.lock().unwrap().as_ref() {
             h.flush_async()?;
@@ -2690,6 +3578,9 @@ impl ScriptHashTable {
             free_head,
         };
         write_alloc_header(body, &state)?;
+        // `.packed` makes open trust these chains. Body bytes, length, and
+        // alloc header reach the device before it.
+        body.flush()?;
         *self.shard_alloc(shard).lock().unwrap() = state;
         self.note_shard_packed(shard)?;
         self.drop_ingest_covered_by_packed_main(shard)?;
@@ -2744,10 +3635,12 @@ impl ScriptHashTable {
         let Some(ingest) = ingest.as_ref() else {
             return Err(StoreError::Corrupt("scripthash: ingest missing"));
         };
-        for key in &covered {
-            ingest.clear_key(key)?;
-        }
-        Ok(())
+        let rows: Vec<([u8; 32], ShHeadValue)> = covered
+            .iter()
+            .map(|key| (*key, ShHeadValue::Empty))
+            .collect();
+        ingest.stage_rewrites(&rows)?;
+        ingest.sync_and_drop_ahead()
     }
 
     #[doc(hidden)]
@@ -3183,8 +4076,9 @@ impl<'a> ScriptHashBulkSession<'a> {
     #[doc(hidden)]
     pub fn alloc_reloc_class(&mut self, class: u8) -> Result<u64, StoreError> {
         {
+            let bump = self.bump;
             let (body, free) = self.body_and_free();
-            if let Some(off) = pop_free_head(body, free, class)? {
+            if let Some(off) = pop_free_head(body, free, class, bump)? {
                 return Ok(off);
             }
         }
@@ -3305,6 +4199,10 @@ impl<'a> ScriptHashBulkSession<'a> {
 
 #[doc(hidden)]
 pub fn write_alloc_header(body: &TableFile, state: &AllocState) -> Result<(), StoreError> {
+    body.write_at(FILE_HEADER_LEN as u64, &alloc_header_bytes(state))
+}
+
+fn alloc_header_bytes(state: &AllocState) -> Vec<u8> {
     // Stop at the freelist. Bytes after that hold an in-progress unlink undo.
     let mut buf = vec![0u8; 24 + 8 * (SH_MAX_CLASS as usize + 1)];
     buf[0..4].copy_from_slice(&SH_ALLOC_MAGIC);
@@ -3319,7 +4217,7 @@ pub fn write_alloc_header(body: &TableFile, state: &AllocState) -> Result<(), St
         buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
         off += 8;
     }
-    body.write_at(FILE_HEADER_LEN as u64, &buf)
+    buf
 }
 
 /// Read SHAL alloc page. Returns `(state, on_disk_version)`.
@@ -3351,15 +4249,24 @@ pub fn read_alloc_header(body: &TableFile) -> Result<(AllocState, u16), StoreErr
     }
     let live_count = le_u64!(buf, 8);
     let bump = le_u64!(buf, 16);
+    let logical = body.logical_len();
+    if bump < SH_PREFIX_PAGE as u64 || bump > logical {
+        return Err(StoreError::Corrupt("scripthash alloc bump out of range"));
+    }
     let mut free_head = [0u64; SH_MAX_CLASS as usize + 1];
     let mut off = 24usize;
-    for h in &mut free_head {
+    for (class, h) in free_head.iter_mut().enumerate() {
         if off + 8 > avail {
             break;
         }
         let mut word = [0u8; 8];
         word.copy_from_slice(&buf[off..off + 8]);
         *h = u64::from_le_bytes(word);
+        if *h != 0
+            && (*h < SH_PREFIX_PAGE as u64 || h.saturating_add(slab_bytes(class as u8)) > bump)
+        {
+            return Err(StoreError::Corrupt("scripthash free head out of range"));
+        }
         off += 8;
     }
     Ok((

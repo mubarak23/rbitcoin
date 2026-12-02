@@ -86,6 +86,16 @@ pub enum Subnet {
 }
 
 impl Subnet {
+    /// Some address in `127.0.0.0/8` or `::1` is in this subnet.
+    pub fn overlaps_loopback(self) -> bool {
+        match self {
+            Subnet::V4 { addr, .. } => {
+                addr.octets()[0] == 127 || self.contains(IpAddr::from([127, 0, 0, 1]))
+            }
+            Subnet::V6 { .. } => self.contains(IpAddr::from(Ipv6Addr::LOCALHOST)),
+        }
+    }
+
     pub fn contains(self, ip: IpAddr) -> bool {
         // Core's `CNetAddr` reads a v4-in-v6 address as IPv4, so a V4 subnet
         // matches the mapped form too (an outbound `[::ffff:a.b.c.d]` peer).
@@ -335,6 +345,8 @@ pub struct NetPermTable {
     pub whitelist: Vec<WhitelistGrant>,
     pub whitebind: Vec<WhitebindGrant>,
     pub onion_bind: Option<SocketAddr>,
+    /// Native Tor's automatic bind does not tell us where an external service forwards.
+    pub onion_bind_is_implicit: bool,
 }
 
 impl NetPermTable {
@@ -358,7 +370,7 @@ impl NetPermTable {
     }
 
     /// `apply_whitelist` is false for an inbound whose TCP address is the
-    /// Tor or I2P forwarder. `--net-permission-bind` still matches `bind`.
+    /// Tor or I2P forwarder. Bind grants can match configured listeners.
     pub fn flags_for_matched(
         &self,
         ip: IpAddr,
@@ -366,6 +378,9 @@ impl NetPermTable {
         bind: SocketAddr,
         apply_whitelist: bool,
     ) -> NetPermissionFlags {
+        if inbound && self.onion_bind_is_implicit && self.onion_bind == Some(bind) {
+            return NetPermissionFlags::NONE;
+        }
         let mut flags = NetPermissionFlags::NONE;
         if apply_whitelist {
             for g in &self.whitelist {

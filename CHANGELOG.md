@@ -11,8 +11,2282 @@ before 1.0).
 
 ### Changed
 
-- **Workspace version 0.9.99:** in-tree toward 0.10.0.
-  The latest published release is 0.9.2; `v0.9.x` is the patch branch.
+- **Workspace version 0.10.99:** in-tree toward 0.11.0.
+  Published GitHub Releases remain 0.10.0; `v0.10.x` is the patch branch.
+
+## [0.10.0] — 2026-11-29
+
+### Highlights
+
+- **Opening a 0.9 data directory rewrites it, and 0.9 will not open it afterwards.**
+  The on-disk format is the schema. Open takes a 0.7, 0.8, or 0.9
+  directory and rewrites it to schema 31. It adopts the spend log in
+  place, as a spend delta: a side log of spends, so a torn write cannot
+  drop a spend that already committed. There is no full reindex. A 0.9.2
+  binary then refuses the directory. A directory from 0.6 or earlier is
+  refused. `{datadir}/peers` is the address book. It is saved with an
+  `rbitcoin-peers-v3` header. v1 and v2 files still load. A 0.9 binary
+  does not understand that header, starts with an empty book, and its
+  next save replaces the file. Copy `peers` before you roll the binary
+  back.
+- **Silent payments now follow the Frigate spec, so Sparrow can restore a wallet.**
+  A silent payment does not put the recipient's address on the chain.
+  Frigate is how a wallet asks a node to scan for those payments. A
+  Unix-time `start` is turned into a block height. The scan starts where
+  the client asked, not at the last 256 blocks, runs in the background,
+  and sends `progress` as it goes. `"FROM-TO"` ranges work. One
+  connection may subscribe to 16 addresses (`--electrum-max-sp-subs`).
+  The node runs at most 32 of these scans at once.
+- **`rbitcoin-cli` now takes the flags Core's client already has.**
+  The new ones are `--named`, `--stdin`, `--rpcwait`, and `--getinfo`.
+  Every option also accepts a single dash, so `-rpcwait` and `-stdin`
+  work. A TCP call waits 900 seconds by default, up from 30.
+  `--rpcclienttimeout 0` means no limit. `--rpc-client-version` sets the
+  number `getnetworkinfo` reports as `version`. The default stays
+  190000. Bark's captaind needs 310000. The `logging` RPC turns debug
+  categories on and off without a restart.
+- **Esplora can summarize a block, and say why a transaction left the mempool.**
+  These two routes extend Blockstream's Esplora protocol. Their shapes
+  are in our OpenAPI spec, `docs/esplora-openapi.yaml`. They were added
+  mostly so rbitcoin.space can use them. `GET /block/:hash/txs/summary`
+  returns one `[txid, fee, weight, value]` row per transaction, taken
+  from stored stats, so it still answers on a `--prune-seqsigwit` node.
+  `GET /mempool/removed` lists recent removals in Bitcoin Core's own
+  words. On the unix socket, a local caller can go past the public page
+  cap: `/internal/address/…` and `/internal/scripthash/…` return the
+  totals, and their history routes stream every confirmed transaction.
+- **The node can learn its public address from peers, and it dials a saved book before DNS.**
+  `--discover-from-peers` is off by default. With no `--external-ip`, it
+  announces the clearnet address outbound peers say they reached. It
+  never does this over Tor, I2P, CJDNS, or `--proxy`. On restart, a saved
+  peers book is dialed before the DNS seeds. The node waits 11 seconds,
+  or 5 minutes when the book has 1,000 or more rows, and asks the seeds
+  only if fewer than two outbound full-relay peers are up. An empty book
+  still asks at once.
+- **A loopback wallet grant stops applying when onion or I2P forwarding shares that listener.**
+  A loopback grant is a permission such as
+  `noban,relay,download@127.0.0.1` for connections from your own machine.
+  It stops applying with `--listen-onion` and no `=onion` bind, with
+  `--i2p-accept-incoming`, or with an onion `--external-ip` and no marked
+  listener. 0.9.2 did apply it. `--net-permission-bind` on that port
+  keeps the grant, and also gives it to every inbound peer on that
+  socket, including a forwarded onion or I2P peer. Put the wallet grant
+  on a listener the forwarder does not use. Startup warns.
+- **A quiet Electrum client stays connected for 10 minutes.**
+  A client that subscribed and then sat still was cut off after 2
+  minutes and missed the pushes sent before it came back. The idle time
+  is now 600 seconds, ElectrumX's default. `--electrum-idle-timeout`
+  sets it from 1 second to 86400 seconds. A client that stops reading
+  still times out at 120 seconds.
+- **Version 3 transactions relay, and local indexers get a plaintext listener.**
+  RPC accepts `nVersion` 3. A version-3 transaction follows BIP 431: one
+  unconfirmed parent and one unconfirmed child. A 0-fee parent may carry
+  one 0-value anchor, and the child must spend it, so Bark's exit
+  packages relay. The public listener speaks encrypted v2. A separate
+  bind, `--net-permission-bind v1,noban@127.0.0.1:8335`, speaks the older
+  plaintext v1 to NBXplorer, bitcoinj, and Neutrino. It needs its own
+  private port, is not advertised, and stays up when `--listen=0`. Every
+  other listener stays v2. `--network testnet5` is BIP 95, and BIP 54
+  applies there from block 1. Other networks are unchanged. Testnet5 has
+  no seeds, so name a peer with `--connect`. Regtest can move difficulty
+  the way mainnet does, with `--regtest-block-time` and
+  `--regtest-retarget-interval`.
+- **A power cut no longer leaves the tip pointing at transactions that never reached disk.**
+  The tip is the record of the latest block. It is written only after
+  every archive file that block names has been synced to disk. On the
+  next start, the node keeps the transactions a durable record names and
+  downloads the rest again. On Linux, a full disk fails when the file is
+  grown, not halfway through a later write. A first start that is killed
+  before any chain data exists is replaced on the next start.
+- **One measured mainnet catch-up finished in about eight hours.**
+  This is one run, not a promise. A ThinkPad X1 Carbon Gen 13 (Core
+  Ultra 7 258V, 32 GiB, Crucial T500 2 TB), with the scripthash index
+  on, reached height 978,065 in 7 hours 44 minutes and left initial sync
+  in 8 hours 11 minutes. The master tip is published nightly as `nightly`
+  and `nightly-YYYYMMDD`, for `linux/amd64` and `linux/arm64`. This
+  release's image is `ghcr.io/rbitcoin-org/rbitcoin:0.10.0`, with no
+  leading `v`.
+
+Thanks to @MrHodl for reviews, advisories, and contributions throughout this release, including the 2026-11-10 review of the compact-filter send budget, pong accounting, IBD stall progress, and header.adopt writes (findings 109–113 in docs/external_findings/). Thanks to Nitesh Balusu for the 2026-11-14 report and fix of a reconnected block losing the outputs it spent inside itself (finding 116). Thanks to @evoskuil for the discussion about data safety that pushed us to go the extra mile on improving data safety in rbitcoin. Thanks to the Internet Privacy Foundation for the donation of Claude tokens.
+
+
+### Changed
+
+- **Workspace version 0.10.0.** `v0.10.x` is the patch branch.
+  The previous published release is 0.9.2 on `v0.9.x`.
+
+
+- **Includes everything in 0.9.1 and 0.9.2.** Upgrading from 0.9.0, read
+  those sections too: they turn Electrum and Esplora onion and I2P
+  publishing into opt-in switches, add the `{datadir}/network` marker, and
+  ask a datadir that connected the bad same-block re-spend to re-sync.
+- **Store schema 30: spends are recorded in a spend delta.** Every spend
+  is a note under `store/spent.delta/`, checkpointed every 10 minutes or
+  at 2,000,000 open notes and folded into `spent.body` in the background,
+  so a torn write can no longer lose a committed spend. Opening a 0.9.x
+  datadir (schema 26 or 27) upgrades it in place with no reindex: open
+  reads `spent.body` once and adopts it as the first delta generation.
+  **A 0.9.x binary will not open the datadir afterwards.** Each checkpoint
+  logs `store: spend delta …`, and `ibd: perf_full` gains
+  `spend_room_wait_ms`. After 60 failed checkpoints in a row confirm stops
+  waiting at the open-note cap and returns a store error instead of
+  stalling.
+- **An unknown conf key is a startup error.** A misspelled key used to be
+  warned about and ignored, so a typo in a privacy or security setting
+  failed open. The error names the file, line, and key.
+- **A held P2P port fails startup with Core's bind error** (`Unable to bind
+  to <addr> on this computer. rbitcoin is probably already running.`).
+  Every listener on Windows sets `SO_EXCLUSIVEADDRUSE`, as in Core.
+- **A restart with a known peers book dials it before the DNS seeds.** As
+  in Core, the node waits 11 s (5 min with 1,000 or more rows) and asks the
+  seeds only if fewer than two outbound full-relay peers are up. An empty
+  book still asks at once. Start skips the fixed-seed table when the book
+  already covers every reachable net.
+- **A private broadcast is retried if it does not come back.** If no
+  normal peer echoes the transaction, it is sent privately again to two
+  peers every 2 to 3.5 minutes, up to 1,000 rounds, until it confirms.
+- **Electrum and Stratum v2 connect and disconnect lines log at DEBUG,**
+  so a reconnecting client cannot fill the log. Their max-connection
+  refusals stay WARN. The RPC max-connections, self-connection, and
+  header-reject lines are each logged at most once a second per thread.
+- **Some IBD diagnostic lines are gone:** the "download gate closed" and
+  15-second "tip stall" warnings, the slow confirm-write phase breakdown,
+  and the rehydrate summaries.
+- **The SV2 template provider uses the November 2026 Stratum crates.** Wire
+  bytes are unchanged. A `SubmitSolution` time-window log line now says
+  `ntime`. The AES-GCM crates leave the build.
+- **IBD uses less memory and CPU.** At a ~962k tip, the confirmed-hash set
+  (~66 MiB), the peer readers' header map (41–82 MiB), and most of the
+  resume header index (~210 MiB → ~48 MiB) are gone, and each block's raw
+  bytes are dropped as soon as they are decoded (25–60 MB per lookup
+  wave). The body queue, in-flight tracking, and spend reads were reworked
+  so a status tick, rewind, or stuck-gate check no longer scans every
+  queued row. Removing a mempool transaction no longer rescans every
+  accept time. Announcing a new tip reads parents from stored headers, not
+  rebuilt blocks.
+- **The open `tx.head` segment lives in memory.** It is written once at
+  clean shutdown. After a crash, open rebuilds only that tail from
+  `txid.body` instead of the whole index.
+- **Core's tests run from Bitcoin Core master `e211dd01`**, after v32.1:
+  `script_tests` 1280/1280, `tx_valid` 122/122, `tx_invalid` 97/97, plus
+  the new functional checks. Release binaries are still compared against
+  v32.1. The functional harness keeps Core's message text and counts in
+  its shim and log map, so the node changes only where a peer would miss
+  a block or transaction or a documented RPC code would differ.
+- **Docs follow the code.** The Core, Fulcrum, Hornet, satd, and BLVM
+  comparison pages, the Hornet rule cross-reference (35-rule spec), and the
+  living operator docs were brought up to date.
+- **Tests and CI.** The test guide names four layers; peer and RPC tests
+  wait on conditions instead of sleeps; the default suite is faster.
+  Nightly mutants found gaps that were closed with journeys or by deleting
+  unobservable compares. Fixed-width store reads go through one typed
+  helper, so an out-of-range window does not compile. A dozen flaky or
+  macOS-only test failures were fixed.
+- **Confirm queues measure a batch's wire size once.** The load, script,
+  and write queue accounting each walked every transaction of every block
+  in a batch (`Block::total_size`) to log its wire bytes, about four walks
+  per batch. Load now measures it once and the batch carries it.
+- **Sealed `tx.head` probes keep their MPHF page buffers.** Each probe of
+  a sealed segment's FdOnly `g` allocated and zeroed a pool of up to 128
+  page buffers (512 KiB), then zeroed each buffer again before its read.
+  The resolve thread now keeps the pool between waves, and a page buffer is
+  not zeroed before the read that fills it (a short read already re-reads
+  the whole page).
+- **A spend delta checkpoint reads merge records in one completion-session batch.**
+  The merge used to `pread` each span on its own. A mainnet checkpoint
+  does that for every sealed page that already has a record, on the order
+  of a few hundred thousand reads, and confirm waits out the whole
+  checkpoint. Those spans now go out together, at ring depth 128, into
+  the one buffer the merge already sizes. Records that touch in a segment
+  still share one span, so the gap between them is not read. `merge_reads`
+  still counts spans. `RBITCOIN_IO=pread`, and a ring that will not open,
+  keep the libc pread bulk fallback.
+- **Confirm reads spend-delta records in one completion-session batch.**
+  A lookup that missed the open notes used to `pread` each page's record
+  on its own. Those records now go out together, at ring depth 128, on
+  the same session as the `spent.body` peeks. Records that touch in a
+  segment share one span. `RBITCOIN_IO=pread`, and a ring that will not
+  open, keep the libc pread bulk fallback. A folded page with no record
+  is still not read from the delta, and a RAM note is still not read.
+- **A doc comment left on the wrong item fails `qc`.** Inserting an item
+  between a `///` block or an attribute and its item, or deleting an item
+  and keeping its block, moves that block onto another item with no
+  warning. `./scripts/doc-attach.sh` compares a pull request with its base
+  and fails on both. Three such blocks on master are back on their items,
+  one of them a `#[doc(hidden)]` that had moved from a public function to a
+  private one.
+- `--external-ip` and `external_ip=` accept explicit public P2P ports for IPv4, bracketed IPv6, and Tor v3 onion addresses.
+- Append `=onion` to a P2P listen address to dedicate it to Tor forwarding and keep source-IP permission rules on ordinary listeners.
+- **Inbound loopback loses source-IP grants when onion or I2P forwarding is on.** That is `--listen-onion` with no `=onion` bind, `--i2p-accept-incoming`, or an onion `--external-ip` with no marked listener. A local wallet under `noban,relay,download@127.0.0.1` loses those grants; v0.9.2 applied them. A `--net-permission-bind` on that port keeps them, and it applies them to every inbound peer on that listener, including a forwarded onion or I2P peer. Put the wallet grant on a listener the forwarder does not use. An onion `--external-ip` with no marked listener also withholds self-announcements from inbound loopback. `--listen-onion` alone, or `--i2p-accept-incoming` alone, still announces that overlay address.
+- **Confirm load chooses each parent's plan pin in one pass.** It walked
+  the batch's parents three times (batch pins, in-flight creates, recent
+  stamped pins), checking a growing map each time. One pass now takes the
+  first source that holds the parent, into a map sized for the batch.
+  `ibd: perf_full` drops `load_pin_recent_outs_ms`, the third walk's wall,
+  which `load_thin_fill_ms` already covers.
+- **Block filters are built without copying every script.** The BIP158
+  encoder took rust-bitcoin's `GcsFilterWriter`, which copies each output
+  and spent script into an ordered set. It now hashes borrowed scripts,
+  sorts them by hash, and drops exact duplicates; the filter bytes are the
+  same. The live filter job also stopped cloning every transaction's
+  cached prevouts before encoding, and reads the block's txids from the
+  batch instead of hashing each transaction again for in-block spends.
+- **Integer-keyed maps no longer compare every slot on a probe.** The
+  identity hasher behind `U64Map`, `U64Set`, `FkMap`, `FkSet`, and
+  `U32Map` returned the raw key. hashbrown filters a probe group by a tag
+  from the top 7 bits of the hash, and every fk, height, and offset is far
+  below 2^57, so all entries shared one tag and each probe compared every
+  full slot in its group. The hash now keeps the key in the low 57 bits, so
+  buckets and locality are unchanged, and puts a multiplied tag in the top
+  7. These maps sit on every confirm thread (pins, stamp, structural spend
+  checks).
+  The structural spend check's set of `spent.body` slot offsets (8 bytes
+  apart) now uses the spend-delta's stride hasher, which spreads those
+  keys over every bucket instead of one in eight.
+- **Each `header.head` overflow generation is twice the one before it.** A
+  header lookup probes every generation, and equal-size generations made it
+  linear in the header count past the first: 10,000 headers on the 64-slot
+  test scale were 179 files per lookup. They are now 8. Older stores with
+  equal-size generations open as before; no schema bump.
+- **Archive planning finds a spend's block by binary search.** For every
+  input of a batch, the plan checked whether its parent sits in the same
+  block by scanning the batch's per-block ranges from the start. The
+  ranges are in height order, so it now searches them.
+- **An anchor ask reads the ordered queue only when it can matter.**
+  `unproved_anchor` read every ordered hash once per checkpoint, so a long
+  queue with several look-ahead checkpoints rescanned it on each
+  `send_getheaders`. It now reads the queue only when a checkpoint sits at
+  or above the queue front, from the back, and stops at the first hash that
+  reaches the lowest such checkpoint.
+- **Merged body peeks reuse one bounce buffer.** A merged page-span read
+  allocated and zeroed a fresh buffer on every wave. Each wave now carves
+  its merged spans from one per-thread buffer kept up to 1 MiB; a wave that
+  needs more gets a buffer of its own and the kept one stays.
+- **IBD's work-path maps hash block hashes in a few operations.** The
+  in-flight, ordered, height, parent, known-header, header-fk, and body
+  presence maps used std's SipHash over every 32-byte block hash. The
+  per-second hygiene sweep visits every slot of the download window with
+  two or three of those lookups, and assign does the same per request.
+  They now fold the hash's four words with a rotate and a multiply.
+- **IBD logs less and says more.** A spend checkpoint now writes one compact
+  INFO summary; its detailed timing is DEBUG (category `store`). Repeated
+  checkpoint failures warn once a minute, with one recovery line.
+- **`ibd: perf` is split by cadence.** The 5s line (category `ibd`) is a
+  compact headline: pace, queues, stage totals, the spend window, and RSS. The
+  full `ibd: perf_full` object is written every 30s or on a slow phase.
+  `ibd: perf_full` gains a nested `spend` object with the checkpoint count,
+  worst wall time, and `spend_notes_ram`.
+- **The 5s RSS path no longer reads `smaps_rollup`.** `rss_kb` and the
+  `RssAnon` / `RssFile` split stay fresh from `/proc/self/status`; the
+  `smaps_rollup` fallback (and `Locked`) is on the 30s deep read.
+- **A slow confirm phase warns on entry, once a minute, and on recovery**
+  instead of every 5s.
+- **Dropped duplicate `ibd: perf` keys:** the six `stamp_batch_*` child
+  timers (use `arch_prep_*`), `plan_blks` / `plan_ms` / `plan_collect_ms` /
+  `plan_head_ms` / `plan_cold_io_ms` (use the `lookup_*` names, including the
+  new `lookup_blocks` / `lookup_ms` / `lookup_collect_ms` / `lookup_head_ms` /
+  `lookup_cold_io_ms`), the duplicate `arch_prep_probe_ms` /
+  `arch_prep_idx_ms` / `arch_prep_body_txid_ms`, the `_ns` twins of the
+  `_ms` stage timers, `wf_body_store` / `wf_store_body_ms`,
+  `rss_locked_kb`, the cumulative `uring_recover_n` /
+  `uring_slow_drain`, and the duplicate age histogram
+  (`arch_prep_age_hit_compact` plus `cdf7/15/31`; keep `cdf0`, `cdf3`, and
+  `age_hit_n`). The full key list is `SAMPLE_FIELDS`.
+- **IBD lookup no longer reads parents that are still in the confirm pipeline.** A lookup wave left out of its `tx.head` read only the transactions created in the same wave. A parent created by an earlier wave whose block was not yet connected was read, missed in every sealed `tx.head` segment, and then bound by load from in-flight anyway. Lookup now keeps the txids of the blocks it has decoded above its last drain+fence snapshot and leaves those parents out too. In a control sync, 30% to 50% of the txids lookup read between heights 400,000 and 850,000 were such parents. The set is one fixed table of 8 MiB: 2^20 slots, each a 40-bit tag of a txid hashed under a random per-process key and the height that created it. A slot is reused once its height has drained, a full bucket gives up its oldest create, whose spends are then read from `tx.head`, and every re-arm zeroes the table. The set binds nothing: load binds these parents from in-flight as before. Two txids with one tag in one bucket answer as one, so the set can hide a parent that is already on disk. Load then reads that one parent from `tx.head`, binds it, and logs a warning with the block hash, the height, and the parent txid. The table's heap counts toward the 1 GiB accounted heap the in-flight pin window is sized against. `ibd: perf_full` gains `lookup_undrained_skip` and `conf_pipe.undrained_bytes`. In 20-minute runs at heights 861,000 to 902,000 on a build where the write thread was no longer the limit, such parents were 12% of the txids lookup read, and leaving them out took the lookup thread's work from 25.1 ms to 21.8–23.0 ms per block. Those runs kept the set as one hash set with per-height txid lists; the table has not been timed on a node.
+- **Confirm parent pins no longer pay a per-thread walk.** Each pin half
+  (outs, layout) was an `ArcSwap` after its first publish. In `arc-swap` a
+  store and a drop each visit every thread that has used the crate, so the
+  IBD write thread paid that walk for every parent pin it filled and freed.
+  A half is now one `Arc` behind a mutex. A publish and a pin drop cost the
+  same at any thread count, and a pin keeps one snapshot per half instead of
+  the first one plus the current one.
+- **`create.loc` window decodes no longer start over at an overflow
+  slot.** The 8-slot fast decode stopped at the first slot that needs an
+  overflow row, and the scalar decode then redid the whole window. Now
+  only that 8-slot chunk takes the scalar decode, and the fast decode goes
+  on after it.
+- **A `/metrics` scrape no longer walks the process page tables.**
+  `process_resident_memory_bytes` read `/proc/self/smaps_rollup`, which
+  the kernel builds by walking every mapped page, to report the resident
+  size `/proc/self/status` already gives. It now reads `status` only.
+- **The nightly image guard is a tested script.** The check that keeps
+  `docker-publish` from moving `nightly` back to an older commit moved out
+  of `release.yml` into `scripts/nightly-guard.sh`, with a self-test in
+  `qc` that replays each way it broke before. No behavior change.
+- **The overlay runner builds the node before it starts the meshes.** A
+  broken build fails in seconds instead of after three minutes of daemons,
+  and the TUN a journey binds no longer sits idle through the build.
+- **`ibd: perf_full` shows what page-grouped body reads copy and drop.**
+  `load_cold_range_read_kb` is what the confirm load's `txout.body` preads
+  asked for (a merged group reads its whole page span, holes included);
+  `load_cold_range_kept_kb` is what reached the parent jobs. The gap is the
+  hole the grouping copied, the number a change to the merge limits needs.
+  The write thread's `spent.body` slot peeks report the same pair as
+  `meta_read_kb` / `meta_kept_kb`.
+- **Merged spend-slot reads reuse the thread's kept buffer.** The write
+  thread's `spent.body` peeks allocated and zeroed a fresh buffer for every
+  merged group. They now read into the same per-thread bounce pool as the
+  body peeks.
+- **Confirm load borrows a pinned parent's output when scripts are not
+  run.** Below the assumevalid milestone each spend of a batch-pinned parent
+  took the pin's lock, cloned its outputs `Arc` twice, and looked the output
+  up twice, then dropped the handle because no script job needed it. It now
+  reads value and script under the batch's last-used outputs `Arc`. Script
+  jobs still take their own handle.
+- **`tx.head` insert overlaps confirm again.** `ibd-confirm-head` runs that insert beside structural work and Class C. `--datadir-hdd` still starts it after annotate. The insert stays outside the spindle hold.
+- **Txid resolve walks sealed `tx.head` segments at the cost of the keys
+  still open.** Each sealed segment allocated a candidate list per key of
+  the whole wave (up to 256k) and made several passes over all of them,
+  even when a handful were still unresolved. The walk now carries the
+  unresolved key indices, a segment returns candidates only for keys that
+  have some, and identity reads walk only those keys. The pick, fence, and
+  fallback rules are unchanged.
+- **A spend delta checkpoint merges into two buffers, not a map per
+  page.** The merge read each touched page's committed record into its own
+  copy, built a B-tree of its slots, laid the sealed notes over it, and
+  encoded a new record per page: about seven allocations a page, and a
+  mainnet checkpoint touches about 180,000 pages every 20 seconds in IBD.
+  It now reads the committed records into one buffer sized from the
+  directory and writes the merged records straight into one more, which
+  the segment append writes from. Records that reclaim carries go into a
+  buffer of their own, so they never regrow the merge's. Records are byte
+  for byte what they
+  were, and a committed record whose slots are out of order still refuses
+  the merge. On a mainnet IBD, anonymous RSS stayed about 220 MiB higher
+  for several seconds after each checkpoint while mimalloc held the freed
+  memory; how much of that this removes needs the next IBD to tell.
+- **Spend delta fold rounds reuse their buffers.** A checkpoint composes
+  every folded page into one page buffer and every round into one `fold`
+  buffer, emptied but kept after each round's copy. It used to allocate a
+  4 KiB image per folded page and regrow the round's `fold` buffer (up to
+  16 MiB) from empty every 4,096 pages: about 12.5 KiB asked of the
+  allocator per folded page, now about 0.7 KiB. Peak RSS is unchanged:
+  mimalloc already reused those blocks on the same thread.
+- **The spend delta's in-RAM notes take about 100 MiB at the cap in IBD,
+  peaking near 170 MiB while a checkpoint sorts, instead of several
+  hundred, and a few hundred KiB at the tip.** Open
+  notes were a SipHash map of pages, each holding a B-tree of its slots:
+  about 34 bytes a note plus about 100 bytes a touched page. Open notes are
+  now one hash map keyed by slot index, and a checkpoint sorts the notes it
+  seals into a slot-ordered array of 16 bytes a note with a small
+  key-range directory, read and merged in page order. Each checkpoint
+  allocates the next window's map before the freeze, sized from the window
+  it closes: after a window at the 2,000,000-note cap, a map of about
+  68 MiB that holds the cap and a full write phase past it without
+  regrowing. The freeze under the confirm exclusion swaps maps, and after
+  a disconnect also copies the notes to judge them; the sort runs after
+  it. The `store: spend delta` open and checkpoint lines gain
+  `notes_ram=`, the RAM the notes allocate after the commit.
+- **The confirm write thread reads a parent's spent range without a lock.**
+  The spent-slot position of every spend was read through the pin's layout
+  snapshot: a mutex and an `Arc` clone per spend, twice per spend per batch.
+  Setting it cloned the whole layout, spender rels included. A create's
+  spent range is fixed at its append, so the pin now holds it in a
+  write-once cell beside the layout.
+- **Library tests are out of production `src/` again.** The inline
+  `#[cfg(test)]`
+  modules that returned after the suite move now live in each production
+  crate's `tests/suite` target, where the default `cargo test` runs them.
+  Tests that only reached a private helper were dropped; the public journey
+  already covered that line. `./scripts/src-test-modules.sh` fails `qc`
+  when `#[cfg(...test...)]` returns to a production `src/` file;
+  `rbitcoin-bench` is the exempt benchmark crate.
+- **Store locator, spill, and durable-sidecar code has one implementation
+  each.** `create.loc` and `seqsigwit.loc` share their append bookkeeping;
+  the keys and postings spill directories share one protocol; and the RPC
+  request envelope is parsed and answered once for both entry points.
+- **Durable store sidecars fsync the parent directory.** Cold-progress,
+  inclusion-HWM, phase-mark, and scripthash-occupancy writes now use the
+  store's shared temp+rename helper instead of a private copy, so a renamed
+  sidecar survives a power loss like the rest of the store.
+- **Two equal-work tip siblings are scripted together.** A body already held
+  for the same parent now runs its script wave beside the preferred block's,
+  with each wave capped at half the worker pool while the other still claims.
+  The first candidate whose strict scripts and write succeed is the tip; the
+  other is parked. An invalid first block no longer delays a valid sibling for
+  a full script wave.
+- **A fully held, strictly heavier branch is connected before an expensive
+  tip child** instead of after it.
+- **A `tx.head` snapshot the store will not trust is not loaded.** At
+  open, the footer generation and layout of the open tail snapshot are
+  checked before its slots are allocated. A snapshot whose writer died
+  before the footer commit no longer costs a zeroed table (128 MiB on
+  mainnet) and a full read before it is dropped. A trusted snapshot is read
+  straight into the table without zero-filling it first (#1717).
+- **`tx.head` insert stores one slot.** A batch hops the live table and
+  writes the empty slot. It does not copy the probe page.
+- **Single confirmed-transaction lookups skip older index segments.** Once a
+  transaction ID matches a row on the active chain, the lookup skips the
+  remaining segments.
+- **A `pub` item nothing names fails `qc`.** rustc does not report a dead
+  `pub` item in a library crate, so the last caller could go and leave it
+  behind. `./scripts/unused-pub.sh` now fails on a plain `pub` item in
+  `src/` that no production file, test, or fuzz target names. Every such
+  item on master is deleted, with the store's write-backend selector that
+  no write path read and a directory-sync fault hook nothing could arm.
+- **Script and witness XOR runs without a multiply per byte.** Every
+  stored script and witness byte is XORed with a keystream whose mix byte
+  came from a 64-bit multiply of its offset. Consecutive offsets differ by
+  one, so the walk now adds the constant instead; the bytes are the same.
+- **Mempool admission resolves a confirmed parent once per read and looks it
+  up again if a block connects or disconnects during that read.**
+
+
+- **A failed append refuses later writes to its files until reopen.** When
+  a group of appends fails, a length may already be durable, so every file
+  in that group refuses writes until the store reopens; reads continue and
+  a flush may still republish the RAM length.
+
+
+- **Class A keeps no page images.** Under the 512-byte sector rule an
+  append leaves the sectors it shares with committed rows unchanged, and
+  open keeps only the creates a durable `header_txs` range or
+  `class_a.synced` names. A barrier now syncs the stems and writes no
+  `tear_guard/` image. A leftover `tear_guard/` or `{stem}.kept` from a
+  master build that imaged pages is written back to the stems, synced,
+  and removed on open. The choice of what to write back is saved first,
+  so an open after a failed write or sync finishes it. One that does not
+  decode stops open as corrupt and stays on disk.
+
+
+- **Class C flushes publish a forward page-guard mark.** `confirmed[]`,
+  `header_txs` first+count, and `strong_tx` share `store/guard/class_c`.
+  Open copies every named 4 KiB image onto its page before any read of
+  those files, then removes the mark. A crash between the two
+  `header_txs` columns cannot leave the pair split. Marks publish only
+  after store `meta` is 31. A table fixture with no `meta` still arms.
+  Creating `store/guard/` syncs the store directory. A `header_txs` pair
+  whose two column lengths straddle the in-RAM cap refuses to open, since
+  only a both-fd pair writes under one mark. Open refuses a leftover
+  `confirmed.body.ahead`, `header_txs_first.body.ahead`, or
+  `header_txs_count.body.ahead`. Scripthash `ingest.ahead` still replays.
+
+
+- **Coverage LCOV floor 92%:** production `LH*100 >= LF*92` (was 91%).
+  Master measured 92.91% at `883bc9047`.
+
+
+- **Electrum closes a quiet connection after 600 seconds, not 120, and
+  `--electrum-idle-timeout SECS` sets it.** Since one idle window began
+  counting from the last request rather than restarting on every push, a
+  wallet that subscribed and waited, or pinged less often than every two
+  minutes (Electrum's header-only interfaces, BDK's rust-electrum-client),
+  was closed and missed the pushes sent before it reconnected. The default
+  is now ElectrumX's 600 seconds. `--electrum-idle-timeout` (conf
+  `electrum_idle_timeout=`, NixOS `services.rbitcoin.electrum.idleTimeout`)
+  takes 1 to 86400 seconds. A write to a client that stops reading still
+  times out at 120 seconds, and Esplora's idle timeout is unchanged (#2080).
+
+
+- **Startup warns when Tor or I2P forwarding drops a loopback
+  `--net-permission` grant.** A rule such as `noban@127.0.0.1` does not
+  apply on a P2P listener that a forwarder delivers into (see the 0.10.0
+  security note). The warning names a `--net-permission-bind` port the
+  forwarder does not use, and, without I2P incoming, a marked `=onion`
+  bind.
+
+
+- **A failed `guard/` sync now latches until restart.** After a page-guard
+  mark change whose directory sync fails, the files it dropped refuse
+  writes, new marks, and a mempool compact until the node restarts. A later
+  sync that succeeds no longer releases them, because it cannot show the
+  earlier unlink reached the device (#2209).
+
+
+- **`header.body` appends with no page images.** A header batch writes its
+  rows past the end, syncs, then publishes and syncs the length before the
+  head insert. Only the first batch arms `store/guard/header.body`, now an
+  empty flag that lets open index rows beside a still-empty head. A failed
+  append refuses later header puts until the store reopens.
+- **Open indexes every unnamed row of the last header batch.** A batch
+  now commits in chunks of at most 2000 rows. Open looks up each row of
+  the last chunk, so a crash inside a head insert that named a later row
+  no longer leaves an earlier one out of `header.head`.
+- **`header.head` rewrites slots under a forward mark.** One
+  `header.head` generation uses `store/guard/header.head`; open copies it
+  back before any head read. The first fill of an empty generation images
+  and writes only the pages its keys land in. Open refuses a leftover
+  `header.head.ahead` or `header.head.gN.ahead`, and only `meta` 24/25
+  converts a 96-byte `header.body`; a later `meta` beside that length
+  refuses to open.
+
+
+- A confirm batch that seals filters and silent-payment tweaks syncs those
+  appends in three waits: every payload, then both body lengths, then both
+  index lengths. Payload bytes are durable before the length that publishes
+  them, and a body length is durable before the index length that names
+  those bytes.
+
+
+- **A mempool flush appends its body with no page image.** It writes the new
+  `tx.body` records past the durable length, syncs, writes and syncs the
+  length, and only then arms `mempool/guard/flush` for slots and `meta`. A
+  crash before the slots leaves records that no LIVE slot names, which open
+  ignores.
+
+
+- **`header.head.mlt` leaves the `header.head` mark.** The multi-list only
+  appends, so its rows and then its length are synced before the head mark
+  arms. The mark images head pages only. A crash after the rows and before
+  the head leaves unreferenced rows past the last id the head names. They
+  are never read.
+  A failed `.mlt` length flush refuses later inserts until reopen.
+
+
+- **The NixOS module eval checks testnet5 ports.** `network = "testnet5"`
+  must default the P2P port to 18353 and the RPC port to 18352 and pass
+  `--network testnet5`.
+- **`p2p.openFirewall` no longer opens a `v1` `netPermissionBind` port.**
+  That listener is plaintext P2P for a local wallet indexer. To reach it
+  from another LAN host, open the port on that interface with
+  `networking.firewall.interfaces.<name>.allowedTCPPorts`. Evaluation
+  refuses a `v1` bind on the RPC, health, or SV2 port as well.
+- **NixOS `p2p.onionListen` marks the Tor forwarding listener.**
+  `p2p.onionListen = "127.0.0.1:8334"` passes `--listen 127.0.0.1:8334=onion`
+  after the P2P listen flags, so `listenOnion` publishes that listener and
+  source-IP grants stay on the P2P listener. Evaluation refuses a host that
+  is not an IPv4 or bracketed IPv6 literal, an unspecified address in any
+  spelling (including `::ffff:0:0`), a port outside 1–65535, a port shared
+  with P2P, Electrum, Esplora, RPC, health, SV2, or a `v1` bind, `maxInbound = 0`, `trustPeer`, a missing `listenOnion` or onion
+  `externalIp`, and I2P incoming without `p2p.listen`. The firewall never
+  opens it, even when a `netPermissionBind` grant names its address or
+  another address at that port. It
+  replaces the `extraArgs` recipe in `docs/operator/operations.md`.
+
+
+- **One measured mainnet catch-up.** A ThinkPad X1 Carbon Gen 13 (Core Ultra
+  7 258V, 32 GiB, Crucial T500 2 TB) reached height 978,065 in 7 h 44 min
+  and left IBD in 8 h 11 min. That store was 762 GiB.
+
+
+- **Body peeks fill a smaller hole.** Pin and txout reads merge a hole of at
+  most 4 KiB, or 64 KiB when `--datadir-hdd` is on, and still stop at a
+  256 KiB span. Spend-slot peeks merge only when the slots share a page or
+  straddle two.
+
+
+- Structural spentness does not read a spend slot whose parent this
+  confirm batch appended. That slot is still empty. A parent from an
+  earlier batch, including one this batch is connecting again, is still
+  read.
+
+
+- **Opening a datadir rewrites store `meta` to schema 31.** Schema 31 adds
+  page-guard marks under `store/guard/` and changes no table. A 0.9 binary
+  refuses a datadir this build has opened.
+
+
+- **Block-filter and silent-payment tweak puts keep no page mark.** Under the
+  512-byte sector rule a put is an append: body and idx bytes are synced, then
+  the body length, then the idx length. `store/guard/blockfilter` and
+  `store/guard/sp_tweaks` are gone. A failed put still refuses later writes
+  until restart.
+- A first enable of either index that fails or crashes before it finishes, or
+  a crash while a new segment pair is made, no longer leaves an index that
+  refuses to open: the next start makes it again or drops the empty pair.
+
+
+- **Crash safety rests on 512-byte atomic sectors.** The store now assumes the
+  device writes a 512-byte sector whole and that nothing below the filesystem
+  re-encodes larger units (for example dm-crypt with a 4 KiB sector on a
+  512-byte disk, or a RAID 5/6 stripe without a write journal). An append, or
+  a write inside one sector, needs no page mark, except that a file with a
+  live mark still refuses an in-place write to a page outside it. `txstat` stamps no longer
+  arm `store/guard/txstat`: each cell is synced in place.
+
+
+- **Scripthash writes keep no page images.** Every scripthash commit,
+  unlink, and deferred empty-head commit already runs under
+  `scripthash.dirty`, and after a crash inside one a start with the index
+  on refuses until it is rebuilt, so the per-commit `guard/sh-*` images and
+  their syncs are gone (#2207). A published `guard/sh-*` mark left by an
+  earlier development build is dropped without being copied back and marks
+  the index dirty, so the operator chooses the rebuild. A dirty index whose
+  open fails with `Corrupt` or a bad magic requests the rebuild at open
+  instead of stopping it; that rebuild runs without the operator's go-ahead.
+  An I/O error still stops the open. The ingest head keeps its `.ahead`
+  journal: the cold pack path rewrites it without `scripthash.dirty`
+  (#2208).
+
+
+- **A finished scripthash append drops `scripthash.dirty` once that commit is synced.**
+  Sorting and seeding do not mark the index. A stage that moves a body
+  allocator and then fails holds the mark until a wipe. A flush waits while
+  that stage has not published the move or put the words back, so it cannot
+  store those words with no mark. The commit syncs the
+  payloads, every head word it wrote, the free-list links, and the alloc
+  header that names those frees, finishes a seal it started, syncs the index
+  directories, and then removes the mark. A crash before that leaves the
+  mark, and a start with the index on refuses until the index is rebuilt.
+  An unlink still leaves the mark until `flush`. A later append or seal does
+  not clear it. `scripthash.include_hwm` still advances only after that flush.
+
+
+- **A start after an unclean stop with unsynced scripthash writes is
+  refused.** Some scripthash index writes land in place over bytes the
+  durable index still points at, so a power cut or kill mid-write could
+  leave an index that reads as valid and answers address and scripthash
+  queries wrongly, with no decode error to trigger a rebuild. Those writes
+  now leave `store/scripthash.dirty` until the index is synced, and a
+  clean shutdown syncs it. A mark left by a crash, or by a failed index
+  write, stays until the index is rebuilt; running without `--sh-index`
+  does not clear it. A start with `--sh-index` that finds the file
+  stops with a message: start once with `RBITCOIN_SH_FORCE_REBUILD=1` to
+  wipe and rebuild the index (address queries answer 503 until it is
+  rebuilt at tip), or start without `--sh-index`. The node does not
+  rebuild on its own (#2074).
+
+
+- **Spend-delta checkpoint timing stays at DEBUG.** The detailed
+  `store: spend delta gen=… timing …` line is no longer promoted to INFO
+  when a checkpoint is slow. The compact checkpoint summary stays at INFO.
+
+
+- **`spent.ovf` publishes its length only after its nodes are synced.** An
+  overflow append writes past the durable length and moves only the RAM
+  length. A spend checkpoint or store flush samples the length, syncs the
+  nodes, then writes and syncs that length; an append that lands during the
+  flush waits for the next one. A crash during the length write reopens at
+  either length, and both name only synced nodes, so a torn tail is never
+  read as the committed list. A failed sync still refuses later flushes until restart.
+  No page mark is written.
+
+
+- **Store integrity docs:** `docs/crash-recovery.md` now states the crash
+  prefix guarantee, the `(D, tip]` revalidation window, the difference between
+  authoritative and derived state, and the residual in-place Class C and
+  derived-index cases (#2071–#2075).
+
+
+- **A torn mempool page restores the committed bytes.** A mempool flush is one `mempool/guard/flush` mark for the new
+  slots, durable deaths, and meta. `tx.head` seal always renames
+  `NNNNNN.mlt` into place. The segment meta `mlt` flag says that file must
+  exist; an older segment without the flag still loads a missing file as an
+  empty map. Open refuses a leftover `txstat.body.ahead`.
+
+
+- **A failed write or sync in a block-stats stamp stops the node.** The
+  `getblockstats` stamp writes and syncs `txstat` files the Class A barrier
+  also syncs. A failure there now latches Class A, as a failed barrier sync
+  does, so no later barrier can succeed over pages the kernel dropped.
+
+### Added
+
+- **`--network testnet5`** (BIP 95). Genesis mined at mainnet height
+  975,744, pow limit `0x1a0fffff`, no 20-minute
+  minimum-difficulty rule, message start `FIVE`, P2P port 18353, RPC port
+  18352, `tb` addresses. Conf takes `testnet5` or `testnet5=1`; NixOS
+  `services.rbitcoin.network = "testnet5"`. There are no seeds yet, so name
+  a peer with `--connect`.
+- **BIP 54 (consensus cleanup) on testnet5 from block 1.** Timewarp and
+  negative-interval headers, witness-stripped 64-byte transactions, a
+  coinbase not timelocked to the previous height, and more than 2,500
+  legacy sigops in one transaction's inputs are invalid. The mempool
+  refuses the 64-byte and over-2,500-sigop transactions; the header and
+  coinbase rules are block-only. `getblocktemplate` lists
+  `!consensuscleanup` and requires the client to name it, and SV2
+  `NewTemplate` hands out the coinbase fields for a conforming coinbase.
+  Official BIP 54 vectors run in the consensus suite. Other networks are
+  unchanged.
+- **Version 3 (TRUC) and anchor packages, as in Core.** RPC submit takes
+  `nVersion` 1 to 3. A version-3 transaction follows BIP 431: one
+  unconfirmed parent and one unconfirmed child, at most 10,000 vB (1,000 vB
+  with an unconfirmed parent). A second child that pays enough evicts the
+  first under Core's replacement rules instead of failing
+  `TRUC-violation`. A 0-fee transaction may carry one 0-value anchor
+  output, which its child must spend (`missing-ephemeral-spends`).
+  `submitpackage` admits the anchor parent with its fee-paying child, and
+  peers relay the pair as 1p1c, so Bark's exit packages reach the network.
+- **A v1 P2P listener for local wallet indexers.**
+  `--net-permission-bind v1,noban@127.0.0.1:8335` (conf
+  `net_permission_bind=`) accepts plain v1 P2P for NBXplorer, bitcoinj and
+  similar clients; a BIP324 peer there still gets v2. Every other listener
+  and every outbound connection stay v2 only. The bind needs its own port
+  and a private address (loopback intended), is never advertised, and
+  stays up under `--listen=0`. `getpeerinfo.transport_protocol_type` is per
+  peer.
+- **`--rpc-client-version N`** (conf `rpc_client_version=`, NixOS
+  `rpc.clientVersion`) sets `getnetworkinfo.version`. The default stays
+  190000. Bark's captaind needs 310000.
+- **`--discover-from-peers`**, off by default: with no clearnet
+  `--external-ip` and a non-loopback P2P bind, announce the IP outbound
+  clearnet peers say they
+  reached us at, as Core's `-discover` does behind NAT. Never over Tor,
+  I2P, CJDNS, or `--proxy`.
+- **Regtest can retarget like mainnet.** `--regtest-block-time` and
+  `--regtest-retarget-interval` (e.g. `10` and `60`) run mainnet's
+  difficulty adjustment with Core's clamp, so a dev stack can exercise a
+  difficulty change on a CPU. Validation, `generate*`,
+  `getblocktemplate`, and SV2 all follow it. Regtest only; not a Core
+  option.
+- **rbitcoin-cli gains `--named`, `--stdin`, `--rpcwait`, and
+  `--getinfo`,** as in Core's client.
+- **`getpeerinfo.last_block_announcement`**, as in Core.
+- **Esplora `GET /block/:hash/txs/summary`.** One `[txid, fee, weight,
+  value]` row per transaction, from stamped stats, so it is far cheaper
+  than `getblock` verbosity 2 and still answers on a `--prune-seqsigwit`
+  node. A dialect route, not in Blockstream's API.
+- **Totals and full history above `--max-sh-creates` for a trusted local
+  caller.** On the Esplora unix socket only, `GET
+  /internal/address/:address` and `/internal/scripthash/:hash` return the
+  totals, and `.../history` streams every confirmed transaction as
+  Electrum `get_history` rows in 4,096-create waves. TCP Esplora and
+  Electrum keep the cap.
+- **Esplora serves blocks disconnected during this run**, with
+  `in_best_chain: false`. A restart forgets them.
+- **Silent Payments subscriptions follow the Frigate spec.** Sparrow
+  wallets restore their history: a Unix-time `start` resolves to a height,
+  the scan runs from where the client asked (not the last 256 blocks) in
+  the background with `progress` notifications, and `"FROM-TO"` ranges
+  work. A connection keeps up to 16 addresses
+  (`--electrum-max-sp-subs`); the node runs at most 32 history scans at
+  once.
+- **Nightly container image.** The master tip is published nightly as
+  `nightly` and `nightly-YYYYMMDD` for `linux/amd64` and `linux/arm64`,
+  after a regtest boot of each arch.
+- **`rbitcoin-cli --rpcclienttimeout` and `--rpcwaittimeout`.** Both take
+  seconds, and `0` means no limit, as in Core. `--rpcclienttimeout`
+  applies to TCP and the unix socket. It defaults to Core's 900 seconds
+  on TCP, up from the fixed 30 seconds, and to no limit on the unix
+  socket as before. It also bounds the connect and the host name
+  lookup, as does what is left of `--rpcwait`. A timeout names the
+  option that ran out. A negative value is refused; Core reads it as no
+  limit.
+  `--rpcwaittimeout` caps how long `--rpcwait` retries and still defaults
+  to 30 seconds (Core waits forever) (#1705).
+- **`rbitcoin-cli` takes Core's single dash for every option.**
+  `-rpcwait`, `-named`, `-stdin`, `-getinfo`, `-datadir=PATH`,
+  `-rpcclienttimeout=0` and the rest parse as their `--` form, so
+  `rbitcoin-cli -rpcclienttimeout=0 importmempool PATH` runs as written.
+  `-h`, `-V` and a negative number parameter are unchanged, and a Core
+  option the client lacks is still an unknown argument. A switch given a
+  value (`--rpcwait=1`) is refused.
+- **`ibd: perf_full` meters the IBD heap that `accounted` leaves out.** Each
+  full line has an `owned.heap` object: the in-flight pin estimate the
+  retain governor charges (`pin_est`) and the heap its maps hold at their
+  high-water capacity past that estimate (`pin_maps`), the decoded bodies
+  alive in the confirm pipeline (`decoded_blocks`, `decoded`), the spend
+  delta's notes and page directory (`spend_notes`, `spend_dir`), and the
+  confirm header plans (`conf_plans`). `work.map_bytes` is the work-path
+  maps' heap from their capacity. These are meters only; `accounted` and the
+  retain governor do not change. `docs/ibd-memory.md` has a `jq` line for
+  the anonymous heap no meter names. The 5 s compact `ibd: perf` line still
+  prints only its RSS summary.
+- **CI runs the workspace test suite on macOS.** The new `macos-test` job
+  runs `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
+  on `macos-26`. Until now, macOS CI ran only the smoke test. The job is not a
+  required check yet.
+- **Esplora `GET /mempool/removed` says why a transaction left the mempool.**
+  A dialect route on both Esplora listeners lists the recent committed
+  removals, oldest first, each with its sequence, txid, and Core's reason
+  (`expiry`, `sizelimit`, `reorg`, `block`, `conflict`, or `replaced` with
+  the replacing txid). The route holds at most 16,666 removal rows and
+  reports the lowest sequence it still covers as `oldest`, so a client
+  must check that `oldest` is at or below its first pool snapshot before
+  relying on the rows. To make the rows usable, `getrawmempool false true`
+  now returns Core's `mempool_sequence`: it advances on every add and every
+  removal, a mined block included, and is read with the txid list. A client
+  that lists the pool at S1 and at S2 finds the reason for each txid that
+  left in the row numbered `S1 <= seq < S2`, provided `oldest <= S1`.
+- **Overlay journeys for daemon restarts.** The overlay-functional harness now restarts tor, i2pd and cjdroute under a running node and checks the node is reachable again at the same address without a restart: `tor_onion_comes_back_after_tor_restarts`, `i2p_destination_comes_back_after_i2pd_restarts` and `cjdns_listener_works_after_cjdroute_restarts`.
+- **`--test bip94` enforces BIP94 on regtest.** It matches Core's
+  `-test=bip94` (conf `test=bip94`): a difficulty period's first block
+  more than 600 seconds before its parent is `time-timewarp-attack`, and
+  a retarget starts from the period's first `nBits`. Another network or
+  another option fails start. The Core-functional `bitcoind` shim
+  forwards `-test=bip94` (#1779).
+- **`logging` RPC.** Read or change debug categories at runtime, as in
+  Core: `logging` lists each category, `logging '["mempool"]'` turns one
+  on, `logging '[]' '["mempool"]'` turns it off. `"all"` covers every
+  category, and an unknown name is refused without changing anything.
+  The categories are rbitcoin's own log prefixes (`api`, `electrum`,
+  `i2p`, `ibd`, `mempool`, `node`, `p2p`, `query`, `store`, `sv2`, `tip`,
+  `tor`, `txrelay`). `--log-level debug` and `trace` start with all of
+  them on, so startup output is unchanged.
+- **Test suites can skip file flushes.**
+  `cargo test --workspace --features skip-flushes` turns off every
+  `sync_all` / `sync_data` in the `suite` target of the query, net, rpc,
+  ibd, rbitcoin-test, electrum, esplora, sv2, and node crates. On macOS
+  each flush waits on the whole drive, and those suites
+  timed out. A node still flushes, and so do a node process a test starts
+  and the crates' other test binaries.
+
+
+- **The node logs how long each step of a stop took.** Before `node: clean
+  exit`, a `node: shutdown steps` line gives the time since the stop was
+  requested, the time since the shutdown tail began, and the time spent
+  stopping the listeners, joining the write-behind threads, waiting for tip
+  accepts, in the spend checkpoint (including the wait for one already
+  running), in the store and mempool flushes, and stopping peer tasks.
+  During catch-up the spend checkpoints are most of a stop (#2118). The
+  operator setup guide now recommends `TimeoutStopSec=5min` for systemd
+  units you write yourself.
+
+
+- **`--sv2-tp-netgroup-sessions N` sets the SV2 netgroup share.** It is
+  how many of the 8 template-provider sessions one IPv4 `/16` or IPv6
+  `/32` may hold, 1 to 8 (default 4). Miners behind one NAT, one LAN or
+  one loopback tunnel can set 8 to turn the share off. The NixOS module
+  option is `services.rbitcoin.sv2.tp.netgroupSessions`.
+
+
+### Fixed
+
+- **A block that connects again keeps the outputs it spent inside itself
+  spent.** After a disconnect and reconnect of the same block across two
+  spend checkpoints, outputs that block both created and spent read
+  unspent, so a later re-spend was accepted where Core rejects it. A node
+  that already did this keeps the wrong spends until `store/spend_durable`
+  is deleted and the node restarted, which revalidates the chain
+  ([116](docs/external_findings/116-reconnected-in-block-spend.md)).
+- **Power loss no longer leaves the chain naming lost transactions.**
+  Before it writes the confirmed tip, the connect barrier device-syncs
+  every archive file the block commit names, on the configured IO backend
+  so the syncs overlap. A power cut used to leave the tip pointing at bytes
+  that never reached disk; the node then refused to start, rejected the
+  next valid block, or wedged until the store was wiped. On open, the
+  archive keeps exactly the transactions a durable record names and cuts
+  the rest, which then download again. A datadir torn below a committed
+  block asks for a reindex instead. A failed archive write or fsync stops
+  the node instead of failing every later block, so a full disk needs a
+  restart once space is freed. The store's `meta` and `store.secret`, the
+  unbroadcast list, and a first mempool `meta` are written whole by
+  rename; later mempool `meta` updates rewrite the 24-byte image in place
+  and sync it. A torn
+  address index, an interrupted `tx.head` rebuild, or a torn
+  `getblockstats` cell now rebuilds itself instead of refusing or failing.
+- **A full disk fails the store grow on Linux, not a later page write.**
+  `fallocate` ENOSPC or EDQUOT used to fall back to a sparse file, so the
+  error surfaced mid-rewrite. The grow now fails up front and leaves the
+  file length and capacity unchanged, or succeeds at the smaller size the
+  caller needs; only a failed rollback truncate can leave the file longer.
+  Filesystems without `fallocate` (and macOS, Windows) still
+  extend sparsely.
+- **A killed first start no longer bricks the datadir.** A partial create
+  with no chain data is replaced on the next start.
+- **A block rebuilt from the store is checked against its witness
+  commitment before it is served** by P2P, Esplora, or `getblock` at
+  verbosity 0/2+, when its coinbase carries a commitment and a 32-byte
+  reserved witness item, so damaged witness bytes on disk are refused
+  instead of served. A block with neither still serves, and damage to the
+  commitment magic or the reserved value is not checked; verbosity 1 and
+  the paths in `docs/errata.md` are also unchecked.
+- **A scripthash history read no longer drops creates committed between
+  its two lists**, and does not count them twice.
+- **Headers and IBD:**
+  - A header at or below its parent's median time past is a permanent
+    reject, as in Core; only `time-too-new` stays temporary.
+  - Outbound full-relay and block-relay peers whose short `headers` batch
+    ends under `--min-chain-work` (Core `-minimumchainwork`), and whose
+    earlier best-known chain does not already meet it, are dropped during
+    IBD (bitcoin/bitcoin#36426). Inbound and manual peers stay.
+  - Below the work floor, confirm follows a matched header lead of at most
+    65,536 blocks or 1 GiB, a short header batch does not extend the walk,
+    and a walk faster than six headers per second since genesis is
+    refused. `header.adopt` is written when the walk is proved and then
+    every 2,000 headers, not on every batch.
+  - A full pending-header map still accepts the next connecting header,
+    evicting failed proof of work, then unconnecting headers, then lighter
+    forks, then equal-work forks.
+  - An unconnecting `headers` message no longer clears our outstanding
+    `getheaders` (bitcoin/bitcoin#36422).
+  - IBD stall detection counts solicited block bytes, and a `block`
+    message under 80 bytes counts against the peer's rate window.
+  - Tip-follow no longer drops a fast peer for serving the blocks it was
+    asked for.
+- **P2P:**
+  - A later ping's pong no longer overtakes the reply to an earlier
+    message, a peer gets one pong per ping burst, and that pong is charged
+    at its fixed 64-byte estimate on the per-peer send budget;
+    compact-filter and `cmpctblock` replies are charged their payload
+    size.
+  - A compact block is relayed only after its body matches the witness
+    commitment, and near the tip a block is also asked of other
+    high-bandwidth peers. A `blocktxn` that cannot fill, or fails for a
+    reason other than a consensus verdict, asks the announcing peer for
+    the full block again.
+  - `getblocks` is answered as Core answers it (`MSG_BLOCK`, stop before
+    `hashStop`, continue a full page), so bitcoinj syncs from the v1
+    listener.
+  - The orphanage is keyed by wtxid, a re-parked orphan is not evicted
+    first, and a just-rejected transaction is not requested again from
+    another announcer.
+  - A loopback peer that arrived through Tor or I2P no longer takes a
+    `127.0.0.1` net permission.
+  - A burst of unsolicited small blocks (e.g. 108 unsolicited bodies in
+    the versionbits test, whose period is 144) no longer trips the
+    decode-queue cap.
+  - An inv of a tip that is not a descendant of the last tip offered is
+    held 200 ms and sent once, the same as a reorg header announcement; a
+    normal extend goes out immediately.
+  - Idle listeners no longer exhaust file descriptors: health, Esplora,
+    and unfinished BIP324 handshakes are capped and timed out, and
+    descriptors are reserved for the store and RPC.
+- **Tor, I2P, and proxy:**
+  - Onion services and I2P sessions come back after tor or i2pd
+    restarts, with saved keys and a 1 s / 1.5x backoff capped at 10
+    minutes (Core's growth factor; the cap is ours); the node stops
+    announcing the address while it is down.
+  - `--tor-control` gives up after 20 s per step and bounds reply size,
+    and SIGTERM during the Tor step exits at once.
+  - A Tor control reply with a multi-byte character no longer panics,
+    and a status code that is not three digits is an error.
+  - `--proxy` uses the same DNS seed rules as a direct start (none with
+    `--connect`, on a custom signet, or on regtest).
+- **Mempool and mining:**
+  - A restart after a reorg no longer reloads a child whose parent is
+    gone, which made every template invalid.
+  - `getblocktemplate` and `generate*` fail as Core does when the next
+    block's earliest time is past the two-hour future limit.
+  - Overlapping regtest `generate` calls no longer mine one transaction
+    twice.
+  - A multi-transaction `testmempoolaccept` leaves the mempool as it was.
+  - `maxburnamount` checks each output, as in Core; the
+    `sendrawtransaction` reject is now `-25`.
+  - Unconfirmed admission keeps legacy scriptCode constant and charges
+    each legacy sighash preimage against 32,000,000 bytes per
+    transaction, so a standard multisig spend of any size fits. Block
+    connect is unchanged.
+- **RPC and CLI:**
+  - `gettxout`, `waitforblockheight`, `gettxspendingprevout`,
+    `getblockhash`, and `getblock`/`getrawtransaction` verbosity read their
+    numbers as Core's `int`: out of range is `-1`, not a wrap to 0.
+  - A refused request (401, 404, 405) gets its answer instead of a
+    connection reset.
+  - A non-object batch element gets Core's `-32600` reply.
+  - Side-branch `getblock` verbosity 1 reports `size`, `strippedsize`,
+    and `weight`; `getmempoolinfo.maxdatacarriersize` is `100000`, not
+    `null`.
+  - `getblockfilter` on a block that never connected answers Core's `-5`.
+  - `disconnectnode` on a peer already leaving returns `-29`.
+  - rbitcoin-cli accepts negative numbers and types each method's
+    parameters, so a digit-only hex string stays a string.
+  - `--help` and `--version` print to stdout, and help states the real
+    per-peer download cap (64).
+  - The startup line's `io=` names the backend in use.
+- **Electrum and Esplora:**
+  - Electrum outpoint subscribers hear a mempool spend at once.
+  - Electrum `mempool.get_fee_histogram` answers in sat/vB with each
+    bin's own size.
+  - Electrum answers malformed JSON with `-32700` and keeps the
+    connection, and its port is released when the node stops.
+  - Esplora answers 404 on the transaction body, hex, raw, and outspend
+    routes for a stored transaction that is neither confirmed nor in the
+    mempool; `/tx/:txid/status` answers `200 {"confirmed":false}` for a
+    txid that was never stored, and a reorg gets 503 `chain view moved`.
+  - An outspend lookup past a transaction's outputs answers unspent
+    instead of 500.
+  - Bulk outspends requests are capped at 250,000 outputs, so a 3 KB URL
+    can no longer exhaust memory.
+  - `POST /txs/test` rounds vsize up, and merkleblock proofs use the
+    stored header.
+- **`--sp-tweaks-dust 545`, not 546, matches Cake's electrs.** Behavior is
+  unchanged; only the help and docs were wrong.
+- **A block body parked below `--min-chain-work` (Core `-minimumchainwork`) is fetched again after its
+  peer leaves.** Tip follow parks a requested body while its chain is still
+  under the floor. The body stayed asked after that session ended, after it
+  was evicted from the parked set, or when it was too large to park, so no
+  other peer was asked for it until 4096 other asks had gone out. Each body
+  ask is now held by the session table, the parked body, or the accept in
+  progress, and is released when that holder lets go.
+- **Tip-follow reads a `block` message with bytes after its last
+  transaction,** as Core does. The message was dropped as unknown, so a
+  peer that sent one never delivered that block. `submitblock` and the IBD
+  body path already ignored those bytes (#1773).
+- **Electrum `blockchain.transaction.broadcast`, Esplora `POST /tx` and
+  BlindBit `forward-tx` answer the txid for a transaction already in the
+  mempool,** as `sendrawtransaction` does and as electrs and Esplora in
+  front of Core do. They returned `duplicate <txid>`, so a protocol where
+  both parties broadcast the same transaction (Bisq MuSig) aborted (#1701).
+- **A broadcast no longer returns the txid of a transaction that a
+  concurrent package then removes.** `sendrawtransaction`, Electrum
+  `blockchain.transaction.broadcast`, Esplora `POST /tx` and BlindBit
+  `forward-tx` could answer success for a transaction that a
+  `submitpackage` or a 1p1c pair had just put in the pool and then took
+  back, so the caller held a txid that was never relayed. A broadcast that
+  meets such a transaction (or a spender of one) now waits until that
+  admit is done, as Core does under `cs_main`, then answers from the pool
+  or admits the transaction itself (#1856).
+- **A torn Class A page no longer drops creates the tip already names.** Open keeps exactly the creates a durable `header_txs` range or `class_a.synced` names, and a still-zero `input.body`, `txstat.*`, `seqsigwit.body`, or `spent.body` tail is kept as data, because a coinbase edge, an unstamped txstat cell, an empty seqsigwit pad, and an unspent slot are zero bytes. On Windows a recycled `HANDLE` is bound to the completion port again; the old "already associated" hit left a read with no completion and the connect flush aborted.
+- **A compact block whose reconstruct fails its witness commitment is asked
+  for again as a full block from the same peer.** Only other high-bandwidth
+  peers were asked, so a single `--connect` or noban peer left the node one
+  block behind until another header or a child arrived. Core's `FillBlock`
+  asks the same peer and does not score it, because a short-id collision is
+  not the sender's fault. The peer is no longer scored (#1791).
+- **Docs match the code for 0.10.0.** An audit before the release corrected
+  stale names and numbers across the operator, schema, interface, test, and
+  process docs: `tip: accept` JSON keys, the `run/*.addr` list, RPC default
+  ports, refusal lines removed with flat `*.idx.meta`, the tx-head lookup
+  order, renamed tests and functions, and the BIP54 rows in the BLVM
+  crosswalk. `docs/esplora-openapi.yaml` gains the four output-by-position
+  routes.
+- **Docs name the current release and schema.** `README.md`, `SECURITY.md`,
+  and the mainnet runbook said the published release was 0.9.0 and named
+  schema 27 or 29 as the one an upgrade writes. They now follow the in-tree
+  version and point at the schema table in `docs/operator/storage.md`
+  instead of repeating it.
+- **An IPv4 peer accepted on a `[::]` listener is an IPv4 peer.** Linux
+  makes that listener dual-stack, and the peer was kept as
+  `::ffff:a.b.c.d`. `getpeerinfo.addr` showed the mapped form, a local
+  `127.0.0.1` client that misbehaved was discouraged (loopback is exempt)
+  and refused on reconnect, and a discouraged remote IPv4 address did not
+  match the same address seen elsewhere. The listener still accepts IPv4,
+  as before.
+- **`--net-permission` reads `::ffff:a.b.c.d` as IPv4 `a.b.c.d`, as Core
+  does.** A grant written in the mapped form `getpeerinfo` used to show
+  (`noban@::ffff:127.0.0.1`) still matches that peer, now that it is kept
+  as IPv4. The prefix counts IPv4 bits, so `::ffff:10.0.0.0/8` is
+  `10.0.0.0/8`, and a prefix over 32 such as `::ffff:0:0/96` is rejected
+  at startup with "Invalid netmask".
+- **Electrum keeps a request that arrives in pieces.** A request line
+  split across TCP reads lost its first part when a push (a scripthash
+  tick, a new tip, a mempool announce, a silent-payment scan step, or a
+  tweaks wave) ran between the pieces, and the client got
+  `-32700 parse error` instead of its reply. The bytes read so far now
+  stay with the connection until the line ends. The request-line cap and
+  its `-32600 request line too long` answer are unchanged (#1806).
+- **Electrum `blockchain.silentpayments.unsubscribe` no longer waits on
+  the scripthash index.** With `--sh-index` off it answered `scripthash
+  index disabled`, and while the index rebuilt or froze it answered
+  `scripthash index rebuilding` / `updating`, although the subscribe it
+  ends was served: a silent-payment scan reads the tweak index, not the
+  scripthash index.
+- Electrum `blockchain.transaction.get` now returns Bitcoin Core's standard missing-transaction error text (`RAW_TX_NOT_FOUND`) instead of `tx not found` when a txid is absent from both chain and mempool.
+- **Esplora `/scripthash/:hash` takes `sha256(scriptPubKey)` hex in digest
+  order, as electrs does.** The path and the `POST /scripthashes/txs` entries
+  were read byte-reversed (Electrum's scripthash order), so a client sending
+  the electrs, blockstream.info, or mempool.space form got 200 with an empty
+  history. This covers `/scripthash/:hash`, `/utxo`, `/txs`, `/txs/chain`,
+  `/txs/mempool`, `/txs/summary`, the POST routes, and unix-socket
+  `/internal/scripthash/:hash` and `/internal/scripthash/:hash/history`. A
+  client that sent the reversed form now gets empty results: send the digest
+  unreversed, or use `/address/:address`.
+  Electrum is unchanged (#1662).
+- **Esplora `/tx/:txid/status` answers `200 {"confirmed":false}` for a txid
+  that is neither stored nor in the mempool, as electrs, blockstream.info and
+  mempool.space do.** It
+  answered 404, which `esplora-client`'s `get_tx_status` returns as an error,
+  so a client asking before it broadcasts (rgb-lib's refresh after an RGB ACK)
+  failed. `/tx/:txid`, `/hex`, `/raw` and the outspend routes stay 404 for that
+  txid, and so does `/status?asof=`. A stored transaction that was reorged out
+  and is not in the mempool answers the same `200 {"confirmed":false}`, as
+  electrs does (#1916, #2092).
+- Peers on a dedicated `=onion` listener no longer trigger IP discouragement or eviction cooldowns for other peers sharing a non-loopback Tor forwarder.
+- **Nightly fuzz builds again.** `drain_pending_now` takes a `PeerOutTx`,
+  so the block and compact drain harnesses build their writer channel with
+  `peer_out_channel()`.
+- **`getblockfilter` walks at most 10,000 stale blocks.** A stale block
+  is rebuilt from its best-chain fork point. That walk had no depth bound,
+  so a request for the tip of a long stored side branch rebuilt every block
+  on it. Past 10,000 stale blocks, the same bound as Esplora's stored-header
+  walk, the request now fails with "Filter not found. Stale branch is
+  deeper than 10000 blocks." before any body is rebuilt. Core keeps every
+  connected block's filter and has no such limit (#1684).
+- **A block that connects during a getheaders reply is still announced.**
+  An empty headers reply marked our current tip as sent to the peer. A
+  block that connected while the reply was built became that tip, so its
+  announcement was skipped and the peer waited up to two minutes for the
+  headers poll. The reply now marks the block where the peer's locator met
+  our chain.
+- **`getpeerinfo.bytessent_per_msg` counts what was sent.** It was always
+  `{}`: nothing wrote the per-message map. The session writer now counts
+  each message it puts on the wire, so a v1 peer gets payload plus the
+  24-byte header, the same rule `bytesrecv_per_msg` uses, and a v2 peer
+  gets its BIP324 contents plus 20 bytes (see the v2 counter below). That
+  includes `sendheaders`,
+  `sendcmpct`, the first `ping` and `feefilter` at session start. The
+  version handshake (`version`, `verack`, `wtxidrelay`, `sendaddrv2`) is
+  not counted.
+- **A panicked `tx.head` insert keeps the batch.** `ibd-confirm-head` leaves that batch parked until the insert returns `Ok`. The write puts it back on the pending list when the worker panics.
+- **The header walk drops only its oldest dead end at the cap.** Past 1,024
+  look-ahead tips that every peer left empty, the walk cleared the whole
+  set, so one more mark forgot every earlier one. It now drops only the
+  oldest, as the refused-tip set already does.
+- **An empty headers reply no longer stalls the header walk until restart.**
+  Before the work floor, an empty reply counted toward abandoning the walk
+  tip even when we had not asked that peer. Once every taller peer had sent
+  one, the walk could mark its own starting point dead, drop every later
+  batch built on it, and stall until the node restarted. A reply now counts
+  only while the walk is still at the tip its ask named, and the starting
+  point is never marked dead.
+- **An empty headers reply below the work floor no longer re-asks the peer
+  that just answered empty.** The reservation now moves to another peer that
+  has not answered empty at the walk tip, preferring one taller than the tip.
+  The all-peers-empty rewind therefore hears from every taller peer still on
+  the walk instead of waiting for the reserved peer to time out.
+- **IBD `headers` and `notfound` frames take the peer's session window.**
+  Both are charged to the same messages and bytes budget as any other P2P
+  frame before their decode is spawned, so a peer that floods either one is
+  disconnected. The one `headers` reply that answers each outstanding
+  `getheaders` stays exempt, so header sync is not clipped.
+- **IBD asks for an equal-work sibling block and stops re-getting a body that
+  only arrives mutated.** A `--connect` or noban peer that answered a block
+  getdata with a mutated copy re-opened that hash on every copy, so `ordered`
+  never emptied and IBD never left catch-up; the sibling block, whose header
+  breaks no rule, was never asked for. The sibling is now recorded and asked
+  for once the occupying header is abandoned (Core asks at once, on
+  `nChainWork >=`), and after three copies from a peer IBD keeps, the header
+  is taken off the path instead of re-opened (#1811).
+- **IBD keeps a `--connect` peer that sends a mutated block.** It used to
+  disconnect it and dial it again, and with one peer that kept serving the
+  block the node never settled. Core never disconnects a manual peer for
+  misbehavior; tip-follow already kept one, and IBD already kept a stalling
+  one (#1265). The block is still asked for again (#1772).
+- **An IBD `notfound` is no longer block progress.** A peer that still owes a requested block now stalls out even while it keeps sending `notfound`. A `notfound` counts only for blocks the peer was asked for, and keeps the peer off each for 30 s unless it announces that block: padding the message or announcing other blocks no longer hands the block straight back. When the per-peer record is full, the block stays owed. The record expires its oldest answers in O(1) instead of scanning the whole map for every hash.
+- **A rewind no longer disconnects a confirmed chain that grew during its
+  search.** The rewind read the confirmed tip after selecting a heavier
+  fork. If confirm extended the chain while the walk ran, that extension
+  became the tip the depth check measured, and the rewind disconnected it
+  even though the fork was now the lighter chain. Both the off-lock pass and
+  the pass under the coordinator lock now read the tip before selection,
+  compare it again under the tip commit before disconnecting, and hold that
+  commit through the commit. A path that no longer disconnects is left for
+  confirm, and a moved tip selects again on a later turn (#1736).
+- **IBD selects a heavier fork as deep as the rewind cap allows.** Below
+  the work floor a header rewind may disconnect 65,536 blocks, but the walk
+  that finds the fork's connected ancestor stopped at 10,000 headers. A
+  heavier fork that needed a longer walk was never selected, and the node
+  stayed on the lighter chain. The coordinator's and the header thread's
+  heavier-fork checks now walk as far as the rewind cap in force needs
+  (65,537 headers below the floor; 10,000 above it, as before), pass over
+  a fork deeper than that cap, and rewind to the candidate with the most
+  work rather than the first heavier one. Checks that run under the
+  coordinator lock, on a reject or a held side block, still walk 10,000
+  headers. Below the floor they leave the choice to the next coordinator
+  check when more than one candidate is in play, and they hand over what
+  they miss and any fork whose rewind could not run yet. An unplanted
+  header-walk tip 65,537 or more above the confirmed tip is not walked
+  (#1691).
+- **Refused listener sockets log at most once a second.** The health
+  listener wrote one warning per refused connection past its cap, and every
+  listener (P2P, Electrum, Esplora, health) wrote one per socket it refused
+  to keep descriptors for the store, so a client that reconnected in a loop
+  could fill the log. Those lines now share the per-thread limit the RPC
+  max-connections line already has.
+- **A full mempool no longer grows `mempool/tx.body` on every admission.**
+  Each admit reused the slot its eviction freed but appended the new payload,
+  leaving the dead payload in the body. Compaction only ran on block connect
+  and only when dead slots were a large share of the table, so a pool that
+  stayed near full kept every admitted payload and open read the whole body.
+  An admit now compacts first when dead payloads reach the live payload bytes
+  (#1674).
+- **A full mempool evicts with one disk sync per pass.** Making room for a
+  new transaction used to sync the mempool files once for every chunk it
+  dropped, holding up other admits each time. The pass now syncs once,
+  after its last chunk and before it returns, so an evicted transaction
+  still does not come back after a crash.
+- **A failed mempool compaction no longer revives a removed transaction.**
+  Compact swapped in the packed body and slot table before the temporary-file
+  writes could fail, so the graph kept the old slot numbers while the store
+  used the packed ones. A later removal then marked the wrong slot, and the
+  next successful compact reloaded the removed transaction from its still-LIVE
+  slot. The images are now installed before the store adopts them, so a failed
+  write leaves body, slots, and the live counts as they were. If the body
+  rename lands and the slots rename fails, the pool follows the packed body
+  and keeps writing the live table to `slots.tmp` until a later persist or the
+  next open links it, so removals made in that window survive the restart.
+- **Tip-follow asks a `--connect` or noban peer again for a block it sent
+  as a mutated copy.** The copy was dropped and the request forgotten, and
+  nothing asked for the block again until a later message from that peer,
+  so a single `--connect` peer could leave the node one block behind. Core
+  asks again at once. A copy whose witness bytes the block does not commit
+  to is handled as mutated, as Core's `IsBlockMutated` does: the sender is
+  punished like the other mutations, and the block is not marked invalid.
+  A signet block with no witness commitment is a consensus failure (Core
+  `CheckSignetBlockSolution`, `bad-signet-blksig`): the hash is marked
+  invalid and is not asked for again. A signet body that still carries
+  witness data and has no commitment stays a mutated copy, because Core
+  reports `unexpected-witness` first (#1771).
+- **A frame parked for the peer's send budget no longer hides a stalled
+  writer from the ping timeout.** A decoded non-block frame is put back at
+  the front of the decode queue while the writer is over budget. The
+  heartbeat treated every non-empty queue as a frame still waiting on a
+  decode permit, so the ping and block-download timeouts stayed suspended
+  and the peer kept its slot until something else dropped it. A held frame
+  now leaves those timeouts armed. A frame still waiting to decode at the
+  front still suspends them, and request expiry stays suspended while any
+  frame is queued, including one behind a held front.
+- **A locator with the zero hash, or with no known hash, no longer serves
+  genesis.** `headers_after_locator` treated the zero hash as "start at
+  genesis" and broke out of the locator walk, so a valid hash later in the
+  same locator was ignored. A locator that matched nothing also started at
+  height 0. Both now skip unknown hashes, use genesis as the fallback fork
+  point, and reply from the block after it. A known hash on a stale branch
+  that contains our tip is still not mapped to that tip; the walk skips it
+  and keeps looking for an active-chain entry, falling back to genesis only
+  when none matches. The header-cache fallback starts after genesis the
+  same way, at `chain[0]` when its window no longer includes genesis.
+- **NixOS module fixes.** `sv2.tp.authoritySecretFile` is loaded as a
+  systemd credential, so a root-only path such as `/run/keys/...` works
+  (the unit used to restart forever). `silentPaymentIndex` with
+  `pruneSeqSigWit` is allowed, as the node has allowed it since 0.9.1. A
+  `$` in `alertNotify`, `startupNotify`, or `extraArgs` reaches the node
+  instead of being expanded by systemd. `rpc.rest` works with only the
+  unix socket. A `v1` `netPermissionBind` on the P2P, Electrum, or Esplora
+  port, or with `p2p.maxInbound = 0`, fails evaluation instead of startup.
+- **An IBD peer's ping that lands while its pong is written is answered.**
+  The IBD pong slot used release/acquire ordering, so the reader and the
+  writer could each miss the other's store and the ping was never answered.
+  The tip-follow session had the same race fixed earlier. Both now share one
+  pong type.
+- Evicting a peer on a marked onion listener no longer pauses new connections through the same loopback forwarder.
+- **Forwarded Tor peers can use the shared inbound limit.** A P2P listener marked `=onion` uses the node's inbound connection limit and handshake timeout for all forwarded peers. Ordinary TCP listeners still cap unfinished handshakes per source IP.
+- **The overlay cjdns mesh survives a `cjdroute` crash.** `cjdns-run.sh`
+  restarts the angel and its core as a pair after the runner's cjdns 22.3
+  segfaults around the first TCP, so a journey is never handed a dead TUN.
+  The restarted pair reclaims the same address, and the runner fails with
+  the cjdns log when the device cannot come back.
+- **The overlay cjdns supervisor no longer exits with the TUN down.** The
+  angel can die alone and leave its core behind. The supervisor used to call
+  that survivor healthy and exit; the core then exited 232 at the 20-second
+  `Security_setupComplete` deadline, the TUN went with it, and nothing
+  restarted the pair. It now kills the orphan core, clears the device and
+  starts a fresh pair on the same address. `run.sh` also waits for both
+  cjdns addresses to bind before each journey, so a dead TUN fails the
+  harness with the daemon logs instead of panicking in a journey that means
+  to bind it.
+- **Missed mutants through nightly run 44483845560.** Pins and equivalent rewrites cover every `missed.txt` line after the merged kill at run 43385435784.
+- **Pruned RPC answers match Core's codes.** `getblock` at verbosity 0 or
+  2+ below `pruneheight` returns `-1`; verbosity 1 still answers with the
+  txids. An unstamped `getblockstats` below `pruneheight` returns `-1`; a
+  stamped block still answers. A blockhash-scoped `getrawtransaction` below
+  `pruneheight` returns `-1`; an unscoped one returns `-5` with Core's
+  no-txindex text. LND can restart after more than 288 blocks offline on a
+  pruned backend.
+- **Regtest's difficulty period is 144 blocks, as in Core.** Its target
+  timespan was rust-bitcoin's two weeks, so the period was 2016 blocks.
+  The minimum-difficulty walk now stops at a multiple of 144.
+  `getnetworkhashps` with `nblocks` at or below 0 counts back to the last
+  multiple of 144. `getblocktemplate` sets `mintime` from the new period:
+  the timewarp floor applies at a multiple of 144, and the floor that keeps
+  a period's last block from being earlier than its first applies one height
+  before it. With `--regtest-pow-bits`, a block at a multiple of 144 now
+  keeps its parent's bits. Two kinds of block mined there before this change
+  no longer pass: one with the `--regtest-pow-bits` bits whose parent has
+  the pow limit, and one with the pow limit, more than two spacings after a
+  harder parent. A datadir holding such a block still opens, because open
+  does not check `nBits` again, but a node syncing that chain rejects the
+  block, so the chain needs to be mined again. A chain whose blocks all have
+  the pow limit is unaffected (#1775).
+- **The GitHub Release thanks contributors again.** `release-notes.sh`
+  started its range at the newest tag, which in `release.yml` is the tag
+  being released, so the automatic thanks line was empty (0.9.0's Release
+  has been corrected by hand). It now starts at the newest release tag the
+  commit descends from, and the Release job fetches full history. The
+  release playbook also runs `release.yml` on the ship branch before
+  merge, so a Windows, Darwin, image, or NixOS VM failure shows before the
+  tag is pushed.
+- Remove the test wave from the shared script pool after the republish test finishes, so later tests cannot mistake it for their own wave.
+- **Every outbound message kind takes its own size on the send budget.**
+  `getheaders`, `getblocktxn`, and `version` were charged a flat 64 bytes
+  whatever their length. The size table now lists every message kind, so
+  a kind it does not list fails the build.
+- **The 4 MiB per-peer send budget counts every queued message.** Block
+  announces (`headers`, `inv`, `cmpctblock`), `getheaders`, pings,
+  `getaddr`, `feefilter`, `sendcmpct`, and our own `addr` announce were
+  queued without a charge, yet the writer still subtracted their size, so
+  a session read new requests while replies past the budget were still
+  queued. Every message is now charged when it is queued and released
+  once it is written, as Core's `nSendSize` does. A peer that stops
+  reading now pauses at the budget, counting those messages too.
+- **A scripthash index fault no longer wedges the chain.** A `Corrupt` or I/O error from the SH index during a disconnect, from a write-behind append, or from a history, listunspent or count read of a torn key used to fail the block or every read of that key (`scripthash extent last page not ver=2`) and leave the node unable to disconnect or connect, with `RBITCOIN_SH_FORCE_REBUILD` unreachable below tip. The index is now marked degraded: blocks keep connecting and disconnecting with SH deferred, Electrum returns `scripthash index rebuilding` as a JSON-RPC error and Esplora answers 503 with the same text, and a background supervisor waits for in-flight reads, wipes the index, rebuilds it from Class A, and re-arms write-behind. A read that overlaps the fault, the rebuild, or a disconnect's unlink batch is refused instead of returning a partial answer (503 on Esplora, the same JSON-RPC error on Electrum). A `store/scripthash.degraded` marker, published with a synced rename and directory fsync, makes a restart wipe the broken index at open; it is removed only after the replacement head's `SEAL` and `include_hwm` are durable. `RBITCOIN_SH_FORCE_REBUILD` now also wipes at open, not only at tip entry. `RBITCOIN_SH_AUTO_REBUILD=0` (a new flag, default on) leaves the index degraded until a restart. A write-behind error that is not a scripthash `Corrupt` or I/O error still halts as before. No schema change. The wipe also clears the ingest and sealed overflow heads, which a cold rebuild used to leave in place. Tip entry and the in-place rebuild take one owner lock for the SH build, so they never write the run and unsorted files together; a degraded index at tip entry is left to the supervisor. The wipe disarms an unlink undo record left armed by a failed unlink. An Esplora request the timeout layer drops keeps its read guard until its blocking read returns. `blockchain.scripthash.unsubscribe` works while the index rebuilds, and a refused Electrum read drops the join it filled. `scripthash index rebuilding` and `scripthash index updating` are documented in COMPAT.md and the OpenAPI `Unavailable` response.
+- **A zero scripthash occupancy sidecar does not wipe a live head.**
+  A kill between the slot-table write and the sidecar rename used to
+  leave `.occ` at 0. Open treated that large head as empty, so the next
+  insert bulk-filled over the live slots and a packed shard skipped the
+  ingest soft-clear. Open scans that head and keeps the count it finds.
+  An empty large ingest is removed instead, and the file is created on the
+  first insert rather than when the store is created.
+- **Core's `wallet_txn_clone.py` passes again.** The functional test
+  wallet left an Esplora 404 response open. Python 3.14 then printed a
+  finalizer error to the wallet's stderr, and Core's harness fails any
+  node that writes to stderr. Esplora answers 404 for a conflicted
+  transaction since this release.
+- **Silent-payment labels are read as BIP-352 `u32` values and capped as
+  they are read.** `blockchain.silentpayments.subscribe` folded a label of
+  2^32 or more into a smaller one (2^32 became label 0), and it
+  deduplicated the whole label list before refusing more than ten, so one
+  long list cost quadratic CPU. A label past `u32` is now refused, and the
+  eleventh distinct label stops the read.
+- **The leftover tweak-file notice names the real flag.** Opening a store
+  that still had pre-schema-17 `sp_tweaks.idx` / `sp_tweaks.body` files
+  printed "--sptweaks backfill regenerates", a flag the node refuses. It now
+  says `--sp-tweaks`, and the three leftover-file notices on open are WARN
+  log lines instead of bare stderr.
+- **The strong-bit image no longer stops the node at 2^31 creates.** `strong_tx`
+  is one bit per create and was sized by the 256 MiB Class C load cap, which
+  holds exactly 2^31 bits. The create past that index asked for a page beyond
+  the reservation and failed with `strong bit image exceeds the reservation` on
+  every retry, so the node could not confirm the block that carried it. The
+  image now reserves address space for 2^33 creates from a constant of its own;
+  the Class C load cap keeps its original job for `confirmed` and
+  `header_txs_*`. Only address space is reserved, so resident memory stays one
+  bit per create and operators see no change at today's chain height.
+- **`submitpackage` names Core's package reason in `package_msg`.** When
+  the package evaluation refuses a 0-fee parent because its child leaves
+  the ephemeral anchor unspent, `package_msg` is `unspent-dust`; when the
+  package would exceed the cluster limit, it is `too-large-cluster`. Both
+  were `transaction failed`. The per-member errors are unchanged. Checks
+  run in a different order than Core's, so a package that fails several
+  rules, or a script, may name a different reason.
+- **Three races in shared counters and flags:**
+  - Two peers' heartbeats could both time out a noban peer's headers sync
+    and both release the one sync slot. The count wrapped, so no headers
+    sync could start again until restart while the header tip was more
+    than a day old. A late heartbeat could also end the sync the peer had
+    just restarted, so a second getheaders went out.
+  - The IBD confirm queues counted a batch after handing it over, so the
+    next stage could count it out first and leave a batch that was never
+    there. Lookup's room for new work shrank by one each time.
+  - A mempool change during a fee or transaction snapshot refresh could be
+    lost, and that snapshot stayed stale until it aged out.
+- **The Class A tear-guard copy no longer locks the append.** One thread appends each stem and publishes that length after the pwrite. The tip flush reads only up to the length it loaded, writes the inactive tail slot, and fsyncs that slot in the same sync as the stems. The next body write no longer waits out that copy, so the confirm write queue is not stuck behind it. A page-0 image stores that loaded length before its checksum. Open writes the tail slot's length into that same page once, including when the page already holds the image without that length, so a length torn in during the copy does not hide a zeroed tail.
+- **A replay of a known-invalid body costs no lane slot.** `on_block` drops it
+  after the header checks, before relay and enqueue. A bad-proof-of-work
+  header still scores the peer.
+- **A rejected tip block no longer runs index work.** The tip path publishes
+  the index wave only after the script wave passes.
+- **`getblockcount` does not stall on a tip-pair script race.**
+- **A crash just after a `tx.head` roll no longer fails the next start.**
+  When the open cut dropped the new tail, the segment whose seal was still
+  running became the tail without a table, and open failed with
+  `tx.head insert: open missing OA`. Open now rebuilds that segment from
+  the archive.
+- **A peer that did not send `wtxidrelay` hears of a transaction as
+  `MSG_TX` by txid.** Every peer was sent `MSG_WTX` by wtxid, which BIP339
+  allows only after `wtxidrelay`. A pre-70016 client such as bitcoinj could
+  not parse the inventory type and dropped the connection on every relayed
+  transaction. The per-peer announced set now holds the hash the peer was
+  sent, as Core's known-inventory filter does (#1700).
+- **`getdata` `MSG_TX` is answered without the witness,** as Core does.
+  Only `MSG_WITNESS_TX` and `MSG_WTX` carry it, so a client that asks by
+  `MSG_TX` gets a transaction it can parse (#1700).
+- **A peer that sends `wtxidrelay` after `verack` is disconnected,** as
+  Core does. The relay mode is fixed when the handshake ends, so a tx INV is
+  never matched against the other hash (#1700).
+- **A `wtxidrelay` from a peer below protocol 70016 is ignored,** as Core
+  does. We send our own only from that version up, so such a peer still
+  hears of a transaction by txid (#1700).
+- **A transaction announced by txid that confirms in the tip block before
+  the peer's `getdata` is still served,** from that block, as one announced
+  by wtxid already was. `MSG_TX` gets it without the witness,
+  `MSG_WITNESS_TX` with it (#1700).
+- **`getpeerinfo` counts a v2 message as Core does.** `bytesrecv_per_msg` and
+  `bytessent_per_msg` added the 24-byte v1 header to the payload for every
+  peer, so a message with a short id read 3 bytes high and one in the long
+  form (`sendheaders`, `verack`, `version`) read 9 bytes low. A v2 message is
+  now its BIP324 contents plus the 20-byte cipher expansion, and the sums
+  follow. A v1 peer keeps payload plus 24.
+
+
+- **Admission asks what needs only the transaction and the tip first.**
+  Every admit (P2P, `sendrawtransaction`, `testmempoolaccept`,
+  `submitpackage`, Esplora, Electrum) now checks Libre standardness of
+  shape and locktime finality before the mempool and the coins, as Core
+  does. A non-final transaction with a missing parent is `non-final` and
+  no longer parks as an orphan, unless the trusted peer sent it. A package
+  member that is non-final or non-standard and clashes with a mempool
+  transaction reports that, not `bip125-replacement-disallowed`. A spend
+  that fails both BIP68 and coinbase maturity is `non-BIP68-final`. On
+  testnet5 a 64-byte coinbase is `coinbase`, not `txn-size-64`.
+  A loose coinbase is `coinbase`, Core's reason, not `bad-txns-is-coinbase`,
+  from `sendrawtransaction`, `testmempoolaccept` and Esplora, and one whose
+  scriptSig is not 2 to 100 bytes is `bad-cb-length`, as Core's
+  `CheckTransaction` asks.
+
+
+- **Balance, UTXO and outspend reads no longer fail at every block.** Each
+  block connect holds the mempool for a moment, and an Esplora or Electrum
+  read that arrived then answered "chain view moved" (Esplora 503) at once.
+  That hit Electrum `get_balance` and `listunspent`, Esplora `/utxo`,
+  address stats, `/outspend(s)` and the tx routes about once per block. The
+  read now waits for the hold to end, up to 5 s, and then answers. A longer
+  hold, or a tip move during the read, still answers "chain view moved",
+  except that Electrum `get_balance` and `listunspent` read once more on a
+  new sample when the settle check refused them and the tip has moved.
+  `/metrics` counts the waits (`rbitcoin_api_settle_waits_total`,
+  `_wait_seconds_total`, `_gave_up_total`, `_refused_total`), and a 5 s window
+  with a wait or a refusal logs one INFO `api: settle waits=` line.
+
+
+- **Electrum `blockchain.transaction.broadcast` and Esplora `POST /tx` refuse a
+  transaction with the reason `sendrawtransaction` gives, as electrs reports
+  it.** They answered internal text (`broadcast reject: policy: min
+  relay fee`, `orphaned <txid>`, `missing prevout <txid>:0`), so a client that
+  matches Core's reason, such as rgb-lib's `min relay fee not met`, missed it.
+  Electrum's message is the bare reason at electrs's daemon-error code 2
+  (a malformed request is still 1). Esplora answers 400
+  `sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}`;
+  BlindBit `forward-tx` carries the same reason inside its `{"error"}` body.
+  A transaction whose outputs are still coins is
+  `-27 Transaction outputs already in utxo set` on all three, as on RPC with
+  the tx index on (#1904). Electrum (single tx and package), Esplora
+  `POST /tx`, and BlindBit `forward-tx` apply the same nonstandard-version
+  and default max-fee rejects as `sendrawtransaction` (`"version"`; `-25`
+  `Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)` at
+  0.10 BTC/kvB) (#2020). A one-parent one-child submit whose parent is only
+  in the extra pool is held to that same cap (the caller's `maxfeerate` on
+  RPC): the parent rolls back and the answer is the same `-25`. A child
+  whose parent is already in the mempool at admit time is held to that cap
+  before it commits. An Electrum package over 25 transactions or 404,000
+  weight is refused with the package-too-large reason before the fee walk.
+
+- **Class C and derived writes survive a torn in-place page.** A
+  `header_txs` append rewrote the block holding the previous tip's committed
+  range; both columns now arm one mark, so open restores the pair whole.
+  `header.head` rewrote a 3 KiB chunk beside committed slots, and
+  `txstat.body` stamped cells in place. A power cut could tear those pages, and
+  open accepted a missing `header_txs` range as `Ok` or served a
+  well-formed wrong stats or filter value. Those writes now arm a synced
+  page-guard mark of the intended pages first and open restores it
+  (`class-c-guard.md`); a txstat stamp is a one-sector write synced in
+  place. A torn
+  strong flush is repaired from the confirmed fence instead. `txstat.blk`
+  and `txstat.ovf` are unchanged ([#2071],
+  [#2072], [#2073], [#2075]).
+- **A later write keeps outstanding page images.** Replacing a mark merges
+  every image the new write does not cover; new images win on overlap
+  ([#2108]).
+- **Header and scripthash ingest heads become durable after their bodies.**
+  `HeaderTable::ensure_batch` syncs `header.body` before `insert_many`.
+  Scripthash ingest syncs slabs and the alloc header before
+  `ingest_insert_many`.
+- **Scripthash free-list links become durable before the allocator header.**
+  Ingest, unlink, suffix free, and undo recovery sync the body after
+  `free_slab` before `write_alloc_header`. An unlink batch syncs each body
+  once after every free on that file, then writes its header once. Ingest
+  rewrites in that batch share one `*.ahead` image; the home flush syncs
+  the head file and then drops the sidecar. A batch that does not sync
+  ingest leaves an outstanding ingest image in place. Covered ingest keys
+  cleared for a packed shard share one head barrier. A full head-page
+  cache syncs and drops its image before the next wave starts. `bump`
+  and free heads must be in
+  range, a popped link must be in range, and a slab's decoded count must
+  match its head's `used`. A same-class slab rewritten in place can still
+  pass that `used` check; copy-on-write is not in this change ([#2074]).
+- **A served block filter is checked against its index hash.** A torn body
+  no longer returns filter bytes that do not match the stored
+  `filter_hash`. A by-height read that sees that mismatch recomputes the
+  filter and writes it back when the hash matches the idx slot and that
+  slot is still the row. A slot that moved is left alone. The read takes
+  the replacement row, and errors if the row keeps moving. A by-hash read
+  returns that error instead of a filter the idx rejected. If the height's
+  block changed during the read, the by-hash read rebuilds the requested
+  hash instead of returning the replacement row. It returns a stored row
+  only when that row's idx slot still names the block and the body matches
+  the slot. A block that leaves the best chain during the read counts toward
+  the stale-block budget, including a budget of zero.
+- A torn block-filter parent rebuild is still deferred ([#2109]).
+
+[#2071]: https://github.com/rbitcoin-org/rbitcoin/issues/2071
+[#2072]: https://github.com/rbitcoin-org/rbitcoin/issues/2072
+[#2073]: https://github.com/rbitcoin-org/rbitcoin/issues/2073
+[#2074]: https://github.com/rbitcoin-org/rbitcoin/issues/2074
+[#2075]: https://github.com/rbitcoin-org/rbitcoin/issues/2075
+[#2108]: https://github.com/rbitcoin-org/rbitcoin/issues/2108
+[#2109]: https://github.com/rbitcoin-org/rbitcoin/issues/2109
+
+
+- **`rbitcoin-cli --stdin` can supply the method name.** `echo
+  getblockcount | rbitcoin-cli --stdin` failed with usage because stdin
+  lines were only appended as parameters after the method was chosen
+  from argv. Stdin lines are now taken in order, so the first line is
+  the method when argv has none, and stdin lines stay parameters when
+  argv already names a method.
+
+
+- **`testnet4=` with an empty value selects the network again.** The
+  network keys (`regtest`, `signet`, `testnet`, `testnet4`, `testnet5`) in
+  `rbitcoin.conf` and as `--key=` flags refused an empty value and stopped
+  startup. Core reads it as true, and so did 0.9.x for the four keys it had.
+  Other values still have to be `0`, `1`, `true`, `false`, `yes`, `no`, `on`
+  or `off`.
+
+- **`confirmed[]` survives a torn page, and open refuses a hole in it.**
+  Every `confirmed[]` flush rewrites the length in page 0 and the 4 KiB block
+  that holds the previous tip, with no image. A torn page 0 failed open with
+  `BadMagic`. A torn tip block zeroed committed heights; the tip-seal clamp
+  could leave that null run untrimmed and shrink the tip onto a null slot.
+  A null below the revalidation window was skipped by the height fence, and
+  open then cleared the strong bits of that block's transactions. The flush
+  now arms a synced page-guard mark of those pages first and open restores
+  it (`class-c-guard.md`). Open clamps to the seal, compares the sealed hash, then trims null
+  slots. Before it builds the fence it cuts the tip below a null in the
+  block that holds the sealed tip (a crash under an older binary) and
+  refuses a null anywhere else. An array flush images page 0 even when a
+  shrink ends on a block boundary or empties the table, which covers
+  `header_txs` too.
+
+
+- **Load and the write thread hear the lowest height a reorg disconnected.**
+  Both drop in-flight blocks from the disconnect height they are told up.
+  Before, they were told only the latest disconnect, so a disconnect at 8,
+  a reconnect, and a disconnect at 11 before their next poll left the
+  first branch's blocks at 8 to 10 in flight. A poll that overlapped the
+  next disconnect could also get the newer height twice and never the
+  older one. A poll now reports the lowest height disconnected since that
+  stage's last poll, from a short record kept with the disconnect count.
+  A stage too far behind for the record drops everything it holds; load
+  already does that after a rejected wave (#2113).
+
+
+- **A lagged Electrum session no longer loses a reorg for silent-payment
+  and outpoint subscribers.** When a slow connection dropped tip events,
+  only scripthash statuses were sent again: a lost reorg left live
+  silent-payment subscriptions scanned above the fork, running scans were
+  not restarted, and outpoint subscribers got no push. A lag now sends the
+  outpoint, silent-payment and scripthash notes for the store's tip; the
+  queued events still push their headers. When the last tip the session
+  handled is no longer on the chain, the lag counts as a reorg from where
+  that tip's stored header leaves the chain (six blocks below the lowest
+  silent-payment height when the header is not stored), and those blocks
+  are scanned again.
+
+
+- **An Electrum outpoint subscribe no longer cancels a pending restatus.**
+  When a status read failed at a tip, or tip events lagged, the next tip
+  was meant to restatus every subscribed outpoint. A
+  `blockchain.outpoint.subscribe` in between reset that, so the next block
+  restatused only the outpoints it touched, and a spend made in the failed
+  block was never pushed to that connection (#2081).
+
+
+- **Electrum `get_balance` and `listunspent` answer across a block
+  connect, disconnect or reorg.** A tip move during the read made it
+  answer "chain view moved", and after a disconnect or reorg the read
+  first pinned again on the settle sample taken before its first pin, which
+  was refused too. A read the settle check refuses now stops at once,
+  samples the settle generation again, pins once more and answers at the
+  tip the move left (#2160). `rbitcoin_api_settle_refused_total` counts the
+  refused attempt, and the give-up WARN no longer says the read answered
+  "chain view moved".
+
+
+- **Esplora `POST /txs/test` tests two or more transactions as a package.**
+  mempool/electrs forwards the array to bitcoind `testmempoolaccept`, which
+  does. rbitcoin tested each one alone, so a child of a parent in the same
+  request failed `missing-inputs`. The route now uses the same checks as
+  RPC `testmempoolaccept`. `reject-reason` is Core's text, `vsize` rounds
+  up as Core does, `fees` adds `effective-feerate` and
+  `effective-includes`, and a package-wide failure such as
+  `conflict-in-package` is one row per transaction with `package-error`.
+  An empty array is `400` with bitcoind's `Array must contain between 1
+  and 25 transactions.` error, as mempool/electrs relays it, not `200 []`.
+
+
+- **A `getaddr` reply carries each row's learned time, not the reply time.**
+  Every row used to be stamped with `now`, so a receiver stored a dead
+  address as freshly seen and kept it in its book and on the wire (addr
+  stamping). A row now keeps the `addrv2` time a peer gossiped, inside
+  Core's window (after 1973, at most ten minutes ahead), discounted two
+  hours as Core charges a source's claim; an untrusted time is five days
+  back. The backdate is fixed on the row's first serve, so the row ages.
+  The catch-up dial book keeps the same time, and a catch-up flush merges
+  only the time, so it keeps a normalization and a session's cleared flags.
+  A full outbound session refreshes the time after twenty minutes when it
+  ends (Core `Connected_` via `FinalizeNode`); a live session is never
+  advertised as just seen. Newer gossip refreshes the time after Core's
+  one-hour (online) or one-day (offline) interval. A stored time more than
+  ten minutes ahead is backdated, never served as now. The relayed `addrv2` row carries the same sanitized time.
+  The time survives a restart in `rbitcoin-peers-v3` (v1 and v2 still
+  load). A 0.9.x binary does not know the v3 header, starts with an empty
+  book, and its next save replaces `{datadir}/peers`. Copy that file before
+  rolling back. `getnodeaddresses` reports the stored time instead of `now`.
+  `addpeeraddress` stamps the node clock, as Core does.
+
+
+- **A `getcfilters` range past 4 MiB is sent whole.** A compact-filter
+  reply stopped at the 4 MiB per-peer send budget with no `notfound`, so
+  a request for 1,000 recent mainnet blocks got the first few hundred
+  filters and then nothing, and BIP157 clients such as Neutrino and Kyoto
+  waited until their timeout or dropped the peer. A request that arrived
+  while the writer was over the budget got no reply at all. The rest of a
+  range is now parked and sent in order once the writer drains, as a
+  paused `getdata` is, and a later compact-filter request waits its turn.
+  Only one range's filters are held per peer at a time.
+
+
+- **A peer that builds on a side block this node holds is no longer
+  disconnected.** A `submitblock` side block that lost a race was kept as
+  a body with no header row, while the node still counted it as a known
+  header. When the network built on it, the child's header was refused
+  as "header parent unknown", or the child was judged hopeless at height
+  1, and its sender was discouraged and disconnected, so a solo or SV2
+  miner could lose every peer announcing the chain it should reorg to.
+  A held body whose parent has a header row now gets its own row, as Core
+  stores a side block's header. A held orphan has none and no longer
+  counts as a known header, so a header built on it is answered with
+  `getheaders` instead of a penalty.
+
+
+- **A header-walk rewind gives back the lead bytes its dropped plan reserved.**
+  `ConfirmFeed::drop_plan` keeps a height's reservation while the in-channel
+  write may still commit, but a stale batch that drops before writing sends no
+  Accepted event to release it. Those bytes stayed charged to the unproven
+  lead, so a later body at the same height skipped the byte charge even with
+  the lead spent. Dropping a stale claim now returns its reservation, both
+  when load drops the plan and when write drops it.
+
+
+- **One kept peer's mutated copies no longer retire a block for every
+  peer in IBD.** After three mutated copies from a `--connect` or noban
+  peer, IBD abandons that header so catch-up can end (#1811). It then
+  refused the hash from every peer, even one that announced it later
+  with the honest body. A peer that sent none of those copies now puts
+  the header back by announcing it, alone or at the start of a heavier
+  fork, and IBD asks that peer for it. The peers that sent the copies (by
+  address, so onion peers stay apart; kept or dropped) are kept off it for
+  one stall window, even when
+  they announce it again or reconnect, the next mutated copy abandons it
+  again, and a header reopens at most three times.
+
+
+- **Peers from an operator's own Tor hidden service that connect during
+  startup are no longer capped as one loopback source.** The P2P
+  listeners accepted before the node had installed its permission table,
+  its `=onion` bind and its forwarding setting, so peers forwarded from
+  loopback in that window (which includes the mempool load) counted
+  against the 8 unfinished handshakes allowed per address. Listeners now
+  bind at start but accept once that state, the asmap and the prune flag
+  are in place. Connections that arrive earlier wait in the listen
+  backlog (128); past that, new connection attempts are dropped and
+  retried by the peer.
+
+
+- **A filter or tweak index whose files cannot be checked is kept.** On
+  open, a block-filter or silent-payment tweak index is started again only
+  when its files are confirmed missing. Any other error while checking
+  `meta` or the index directories (an I/O error, a permission error, a
+  symlink loop) now stops the open with that error, and nothing is deleted.
+  Before, that error was read as a missing index and every stored row was
+  removed.
+
+
+- **The open-time input backfill syncs its rows before their lengths.**
+  Upgrading a store with legacy inline prevouts rebuilds the `input.*`
+  edges at open. Each append wrote its header length right after its rows,
+  with no sync between them, and these creates are already synced Class A,
+  so no later open cuts them. A crash could leave a length naming rows that
+  never landed: zero bytes read as coinbase edges, or a zero locator
+  refused open. The backfill now stages its rows in RAM lengths only. It
+  syncs them, then publishes the body, checkpoint, and locator lengths.
+
+
+- **A corrupt saved mempool no longer stops the node from starting.** A
+  persisted record whose witness item count ran past its bytes sized an
+  allocation from that count and aborted startup with a capacity overflow.
+  Input, output and witness counts are now checked against the bytes left
+  in the record (this replaces the fixed 100,000 input and output cap). An
+  upgrade from an older mempool file no longer overflows on a slot whose
+  offset is near `u64::MAX`, and a `meta` slot capacity above the growth
+  limit no longer sizes a new slot table. Either way the files are moved to
+  `torn-*`, the node logs it, and it starts with an empty pool (#2116).
+
+
+- **A recomputed mempool sigop cost no longer tears into a wrong value.**
+  After a schema 2 migrate, open recomputes each unknown sigop cost and
+  writes it back in place. A cost whose 8 bytes crossed a 512-byte sector
+  could tear on power loss into a value under the block limit, which the
+  next open trusted. Such a cost is now written in two parts: the lower
+  sector first, synced, then the upper one. A crash between them leaves a
+  value above the limit, which reads as unknown and is recomputed.
+
+
+- **Esplora `GET /tx/:txid/merkleblock-proof` builds its header and its
+  txids from one block.** It read the txids at the transaction's height and
+  then the header at that height. A reorg between the two reads answered
+  `200` with the new block's header over the old block's txids, a proof
+  that does not verify. The route now reads the block at that height once
+  and takes both from it.
+
+
+- **Esplora outspends no longer call a coin unspent when a block spends
+  it mid-request.** The outspends routes read the pool's settle generation
+  after pinning the chain view. When a block that spent the coin connected
+  and the pool settled in between, the spender was above the view and gone
+  from the mempool, so `/tx/:txid/outspend/:vout`, `/tx/:txid/outspends`,
+  `/txs/outspends` and the internal outspends routes answered
+  `{"spent":false}`. The generation is now read before the pin, and that
+  case answers 503 `chain view moved` (#2082).
+
+
+- **Esplora answers a failed txid lookup as a store error, not as an
+  unknown or unspent tx.** Bulk `/txs/outspends` and the internal
+  outspends-by-txid route wrote `[]` for it, `/tx/:txid/merkle-proof` and
+  `/merkleblock-proof` answered 404, an `after_txid` cursor got 422 `after_txid
+  not found`, a confirmed cursor past the mempool page restarted the
+  page, a script's mempool rows dropped or misdated a tx whose lookup
+  failed, and `POST /internal/txs` left out a confirmed row it could not
+  build. They now answer the store error. A confirmed tx whose wire body
+  is pruned is still included, as the pruned partial `GET /tx/:txid`
+  returns. A txid that is neither confirmed nor in the mempool is omitted.
+
+
+- **The tor restart journey no longer caches a dead onion descriptor.**
+  After the client tor comes back, `tor_onion_comes_back_after_tor_restarts`
+  waits for `HS_DESC UPLOADED` before it SOCKS-connects. The node's control
+  reconnect waits until that subscription is on the new process. Tor does
+  not replay the event, and the local descriptor cache is filled before a
+  directory stores the upload. A connect in the gap stores the previous
+  descriptor, whose introduction points are gone, and the connect keeps
+  failing for the rest of the refetch wait.
+
+- **Neutrino docs name the private v1 listener.** The public P2P listener
+  stays BIP324. `--net-permission-bind v1@` is a separate bind on its own
+  port, loopback or a private address, and it is not advertised. Neutrino
+  can use that bind. It still cannot use the public listener.
+
+
+- **A built REST reply waits for its share of the byte budget instead of
+  being refused at once.** A built reply that did not fit the 64 MiB REST
+  reply budget was answered 503 at once, so a reply over 64 MiB (such as
+  `/rest/mempool/contents.json` on a full mempool) failed whenever any
+  other REST reply was still unwritten. A built reply now waits up to 30
+  seconds for its bytes, and takes them ahead of later requests, which
+  are 503 before anything is built while it waits. After 30 seconds it is
+  dropped and answered 503 as before (#2088).
+
+
+- A confirm that rolls a filter or tweak segment syncs the earlier
+  segment's index length before it writes the next segment's index
+  length. A crash cannot publish the new segment's rows under the old
+  segment's slot count.
+- A confirm that seals filters and tweaks on different segment ids
+  still publishes both index lengths in one wait when neither table
+  rolls.
+- A tweak plan that rolls a segment and then does not commit rebases
+  that empty segment before the next plan. The next heights stay on the
+  slots just written.
+
+
+- **A crash during a scripthash append no longer serves another key's
+  creates.** An append wrote a free-list link over a slab the durable head
+  still named, and wrote a new slab over a free offset the durable alloc
+  header still named, then synced both before the heads moved. After a
+  power cut the index could read as valid and answer address and
+  scripthash queries with the wrong transactions. An append now syncs a
+  header that stops naming a reused offset before it writes there, and
+  frees a replaced slab only after the head that named it is synced
+  (#2145).
+
+
+- **A crash during the scripthash cold build no longer seals a shard whose
+  body never reached the disk.** Sealing a packed shard wrote its
+  `scripthash.head/NN.packed` mark before the shard body, its length, or
+  its alloc header were synced. After a power cut the next start could
+  trust chains whose bytes were lost, and a later append could reuse space
+  those chains still occupy. The seal now syncs the shard body first.
+
+
+- **A scripthash index rebuild no longer serves a short history for a
+  moment.** A rebuild let Electrum and Esplora readers back in before it
+  re-queued the blocks that connected while it collected, so a
+  subscribed wallet could be sent a status, and `get_history` a list,
+  missing payments confirmed during the rebuild until the next write
+  caught up. Readers are now admitted only after those blocks are
+  queued.
+
+
+- **A failed step at shutdown no longer leaves `scripthash.dirty` behind.**
+  With `--sh-index`, an error in an earlier store flush step (headers, the
+  tip seal, a failed IBD tip flush or a missing keep-window file) returned
+  before the scripthash sync. So did a failed node task after start, which
+  skipped the whole shutdown tail. The next start then refused until a full
+  index rebuild. Every shutdown step now runs, costliest first: the
+  scripthash index, the chain tip, Class A writeback, the `tx.head`
+  snapshot, the mempool, then the address book (`peers`). A failed step is
+  logged and the next one still runs. The tip is still not sealed over a
+  failed header sync, a failed IBD tip flush or a missing keep-window file.
+  A disconnect whose tip shrink did not reach the disk keeps the mark, since
+  the index then no longer matches the disk tip.
+- **A store flush that fails at shutdown now exits non-zero.** It used to
+  log a warning and exit 0. A task that fails after start no longer binds
+  the SV2 listener on its way out.
+
+
+- **A schema-30 datadir that lost `spent.delta/` refuses to open instead
+  of forgetting spends.** Open refused a populated `spent.body` with no
+  delta only when the file was shorter than its published end. A sparse
+  body whose last written page reached that end passed as a 0.9.x body
+  and was adopted, leaving every spend the delta held unspent. Open now
+  decides by the schema `meta` held when it started: only a datadir from
+  before schema 30 adopts its body. An upgrade moves `meta` to 30 only
+  after that adoption is durable, so one killed partway adopts again.
+
+
+- **The operator schema table names schema 31.** It said this binary opens
+  meta 30 and rewrites older meta to 30. Open rewrites 22–30 to 31, and a
+  30 binary then refuses the directory. `SCHEMA.md` open steps that still
+  named 30 as the final stamp now name 31.
+
+
+- **A vanished SV2 client frees its session in about a minute.** A client
+  that dropped without closing its connection kept its slot and netgroup
+  share until a template write failed in the kernel, about 15 minutes, so
+  four such drops locked its netgroup out that long. Sessions now use TCP
+  keepalive and, on Linux, a 60 s TCP user timeout for unacknowledged
+  data. These are best effort: if the system refuses an option, the
+  session is still served and the failure is logged at debug.
+
+
+- **`testmempoolaccept` reports Core's reject reasons.** RPC
+  `testmempoolaccept` and Esplora `POST /txs/test` now give
+  `package-too-large` for a package over 404,000 weight units, and
+  `package-not-sorted` before `conflict-in-package` when both apply, as
+  Core checks order first. A package member already in the mempool is
+  `txn-already-in-mempool` (or `txn-same-nonwitness-data-in-mempool`), not
+  `bip125-replacement-disallowed`, with Core's `reject-details`. RPC `testmempoolaccept` refuses an empty
+  array or more than 25 transactions with Core's `Array must contain between
+  1 and 25 transactions.`, and checks that before `maxfeerate`, as Core
+  does.
+  An input repeated inside one member is that member's
+  `bad-txns-inputs-duplicate`, not `conflict-in-package`, here and in
+  `submitpackage`. In `submitpackage` a child of a member that fails
+  `CheckTransaction`, or that spends an output found in neither the chain,
+  the mempool nor the package, is `bad-txns-inputs-missingorspent`, as in
+  Core, not `max feerate exceeded` priced from that member's outputs.
+  A transaction the active chain already holds is `txn-already-known` on
+  every admit: a package member now says so, as a single transaction did,
+  and so do `submitpackage`, P2P, Esplora and Electrum, where it was
+  `missing-inputs` or `bad-txns-inputs-missingorspent`. `sendrawtransaction`
+  of one with every output spent is `-26 txn-already-known`, not `-25`.
+  A package member that clashes with a pool tx and also fails
+  `CheckTransaction`, such as a repeated input, reports the
+  `CheckTransaction` reason, not `bip125-replacement-disallowed`.
+  A package with a member that has no inputs is `conflict-in-package`, as
+  Core `IsConsistentPackage` refuses it, here and in `submitpackage`, which
+  admitted the other members.
+  The cluster cap holds for each cluster a package would make with the
+  mempool, and only that cluster's members are refused, with
+  `reject-reason` `too-large-cluster` as a single transaction over the cap
+  gets, once that member passes its checks before scripts. As in Core, the
+  cluster comes before scripts and `maxfeerate`, so a member that fails
+  its scripts or is over `maxfeerate` still counts, and its over-cap
+  cluster is `too-large-cluster`. A member that fails earlier is not
+  counted, and a member already in the mempool brings its pool cluster to
+  a later member that spends it.
+  It used to add every member onto every pool parent's cluster and
+  give every row `package-error`, so a member that touches none of them
+  failed too. Core gives every row `package-error`.
+  Unlike Core, a multi-transaction call does not stop at the first failed
+  member: every member still gets its own row.
+
+
+- **A multi-transaction `testmempoolaccept` no longer touches the
+  mempool.** Each member was admitted for real so the next one could spend
+  it, then taken back. Before pool maintenance starts (IBD, relay off) the
+  take-back did nothing, so the members stayed in the pool and later
+  relayed. With maintenance on, it dropped the members'
+  `prioritisetransaction` deltas, fed them to the fee estimator as confirmed
+  samples, and could leave behind an orphan the parent had promoted. Peers
+  and Electrum subscribers could also see a member while the rest were
+  checked. A later member now sees the earlier ones as unconfirmed parents
+  without any of them entering the pool. A member refused by its own
+  checks does not count: a child of a member over `maxfeerate` is
+  `missing-inputs`, not allowed beside a parent that is not.
+
+
+- **Concurrent block reads no longer overwrite each other's fee stamps.**
+  Esplora `/block/:hash` routes (including `/txs/summary`), `getblock`
+  at verbosity 1 and `getblockstats` stamp an unstamped block's fee and
+  size overflow on first read, as the archive writer does during sync.
+  Two stamps at once could write their overflow at the same offset of
+  `txstat.ovf`, so one block decoded as corrupt and was stamped again,
+  or, with equal-length overflows, served another block's fee or size.
+  Appends are now serialised (#2093).
+
+
+- **Confirm asks a second peer to extend the unproven lead, and says when
+  it is still waiting.**
+  Once the tip is three quarters of the way through the current 65,536-block
+  lead, or the next block does not fit in the remaining byte lead, one other
+  peer is asked for a
+  checkpoint a full headers reply ahead. A full matching reply moves the
+  lead forward by another 65,536 blocks. The header walk is not that reply.
+  A restart under the floor asks for the header 2,000 below the first
+  checkpoint when that header is still inside the lead. About every 30
+  seconds while confirm is still held, the status line names the cap, the
+  matched height, and the header height. It names the byte lead when that
+  is what stopped confirm, and it names a refused clock or a missing anchor
+  instead of calling the work finished.
+
+
+- **A coin is not called unspent while its spend re-enters the mempool.**
+  After a block is disconnected, its transactions are briefly neither
+  confirmed nor back in the mempool. In that window Esplora
+  `/tx/:txid/outspend/:vout`, `/outspends`, `/txs/outspends` and the
+  internal outspends routes answered `{"spent":false}`; `/utxo`, address
+  and scripthash stats, and Electrum `blockchain.scripthash.listunspent`
+  and `get_balance` counted the coin again; and Electrum
+  `blockchain.outpoint.get_status` and `subscribe` called it unspent. A
+  client could sign a conflicting spend. Those answers now wait for the
+  pool to settle, as the tx routes already did: Esplora answers 503
+  `chain view moved` and Electrum that error. An empty UTXO list, a zero
+  balance, and a spent answer are unchanged.
+
+
+### Security
+
+- **One sender can no longer replace the whole address book.** In a full
+  book, a source netgroup (IPv4 /16, IPv6 /32, or ASN with `--asmap`) that
+  already taught 512 of the 8,192 rows cannot evict another row. Before,
+  one IP could replace every untried row in about six minutes. A book with
+  room still takes every address from one peer, so a seed or addr-fetch
+  reply can fill an empty book. Sources are kept in memory only; rows
+  loaded from `peers` after a restart start uncharged.
+- **Automatic outbound peers take one netgroup each, grouped as Core's
+  `GetGroup`.** Refill, stale-tip replacement, and IBD dials open at most
+  one automatic outbound connection per IPv4 `/16`, IPv6 `/32`, or asmap
+  ASN, and leave a slot empty rather than reuse a group. Inbound peers no
+  longer hold a group. Manual peers are exempt from the rule, though a live
+  manual peer still holds its group for automatic dials; Tor, I2P, CJDNS,
+  and unroutable peers are exempt. IPv6 addresses that embed an IPv4
+  (mapped, NAT64, 6to4) group as that IPv4, Hurricane Electric
+  `2001:470::/32` groups by `/36`,
+  and an address the asmap does not cover keeps its prefix group. After an
+  outage, a paced refill pass redials one clearnet peer and may add one Tor
+  or I2P row.
+- **A peer's parked headers are walked once per message.** An `inv` or
+  `headers` message used to walk the peer's unconnected header chain once
+  per item, so one 50,000-item `inv` cost about 17 s of CPU and thirty
+  peers could stall the node for half a minute. A message now costs its
+  items plus the parked headers.
+- **One group of peers can no longer stop the node from requesting other
+  peers' transactions.** The process-wide cap of 200,000 announcements is
+  gone. Each peer has its own cap of 5,000 (Core
+  `MAX_PEER_TX_ANNOUNCEMENTS`), and its rows go when it disconnects.
+- **A `getdata` of many announced wtxids reads the tip once.** Block,
+  compact block, and `getblocktxn` requests for a stored side block 30 days
+  or more behind the best header return before the body is read.
+- **A wide Esplora history page stays inside `--max-sh-creates`.** A
+  `from_height` window, and a newest-first page of a script with more
+  creates than the page limit at any cursor (including a bound inside the
+  8,064-block history window), take the same cap and heavy-join turn as an
+  unpaged read. A script above the cap gets Esplora 503 on every such
+  page, including the first. A newest-first page of a script with no more
+  creates than the limit is still served. Electrum
+  `blockchain.scripthash.subscribe` records a hash only after its status is
+  computed, so a refused status is not left watched.
+- **API transaction tests and broadcasts can no longer fill the script
+  pool.** Esplora, Electrum, BlindBit and RPC transaction tests,
+  broadcasts and packages ran their script checks on the pool block
+  validation uses, with no limit beyond the listeners' request caps. They
+  now share one lane of half the script workers, at least one, so on a
+  pool of two or more workers block validation keeps the rest.
+  Peer-relayed transactions are not affected.
+- **A peer that sends invalid headers is disconnected.** A `headers`
+  message whose headers connect to our chain but fail the header checks
+  (proof of work, difficulty bits, or a time at or below the median) was
+  dropped without scoring the peer, so it could resend such batches
+  forever and keep its slot. As in Core, that peer is now disconnected
+  and discouraged; manual and `noban` peers stay. A time too far in the
+  future is still not the peer's fault.
+- **Esplora `/block-template` builds are shared and reused.** The cached
+  template was dropped on every mempool change, and concurrent requests
+  that missed it each built their own, so a few hundred parallel requests
+  could keep every core busy. As in Core's `getblocktemplate`, a template
+  is reused for a mempool change until it is 5 seconds old, and a request
+  that finds a build running waits for it, holding no store-read permit,
+  and shares its result.
+- **Compact filter requests are served off the network threads.**
+  `getcfilters`, `getcfheaders` and `getcfcheckpt` read up to 1,000
+  filters (or 2,000 filter headers) from disk on the async worker that runs
+  every peer session, so a few peers asking for large ranges could stall
+  all P2P traffic. With `--block-filter-index`, those reads now run on the
+  blocking pool under the header-work permit, and a peer past its send
+  budget is not served.
+- **An Electrum idle deadline survives a passive push.** A client that
+  subscribed to one scripthash and then sent nothing was never closed: the
+  50 ms scripthash tick and every tip or mempool push ended a select pass, and
+  the next pass rebuilt the read timeout. One deadline now covers the
+  connection; only a complete request line or a silent-payments history step
+  clears it, so a slow scan is not cut mid-history.
+- **An Esplora response has a minimum drain rate.** The no-progress deadline
+  reset on any accepted write, so a reader that took a few bytes before each
+  deadline held its socket and accept slot for as long as it chose. A response
+  write may now spend at most the request-timeout grace plus
+  `bytes-written / --esplora-min-drain-rate` (default 16 KiB/s; NixOS
+  `services.rbitcoin.esplora.minDrainRate`) in stalled time. Server compute
+  between writes is not counted.
+- **The discourage list keeps recording when full.** Misbehaving
+  addresses, rate-limit strikes and paused netgroups were kept in maps of
+  at most 10,000 entries that ignored new keys once full, so one IPv6
+  network could fill the list and nobody who misbehaved in the next day
+  was kept out. A new entry at the cap now evicts the oldest, as Core's
+  rolling filters do.
+- **An oversized Electrum batch is refused before it is parsed.** A batch
+  line was turned into a full JSON tree before the 345-item limit was
+  checked, so a 1 MiB line of tiny items took about 16 MiB per connection
+  before it was refused. The items are now counted without building
+  anything, and a batch past the limit gets `batch too large` at once.
+- **An Electrum batch holds at most 1 MiB of unwritten replies.** A batch
+  ran up to half the blocking pool's reads at once, and the replies that
+  finished waited in memory while the first one was written. A client that
+  asked for a large transaction several times in one batch and read
+  slowly held several copies of it per connection, which across many
+  connections could take gigabytes. A finished reply that would take a
+  connection past 1 MiB beside the others is now dropped and read again
+  when its turn to be written comes.
+- **A new block checks Electrum scripthash subscriptions with a set lookup.**
+  Each block loaded the full history list of every subscribed script that
+  had any history, to see whether the block touched it. One connection
+  could hold 10,000 busy public scripts, and many connections could do the
+  same, so every block cost millions of list entries. Each block's script
+  hashes are now read once, shared by every connection, and a subscription
+  is checked against that set without loading its history.
+- **A new block restatuses only the Electrum outpoint subscriptions it
+  touches.** Every block looked up and pushed every outpoint subscription
+  of every connection, up to 10,000 each, so a few clients could turn each
+  block into millions of store reads. Each block's created transactions
+  and spent outpoints are now read from the store and cached for every
+  connection, and only the subscriptions they touch are looked up and
+  notified, with those whose mempool spender changed since the last
+  notification (a pool lookup, no store read). A reorg, a skipped or
+  missed tip, or a block that cannot be read still restatuses every
+  subscription, and so does the tip after a status that could not be read.
+- **An Electrum outpoint's confirmed-spent status reports the spending
+  block's height.** It reported the current tip, so the status changed on
+  every block without anything happening to the outpoint.
+- **One Electrum connection runs at most 3 silent-payment history scans at
+  once.** The process runs 32 scans, and each connection could subscribe
+  16 addresses that scanned at the same time, so two connections could
+  take every slot for hours and refuse everyone else. A connection's
+  fourth and later subscribes are now accepted and scanned in turn with
+  the slots its own scans finish with. Filling every slot takes 11
+  connections instead of 2.
+- **An empty `headers` message no longer runs a header job.** Each one
+  cloned the peer's map of up to 8,000 parked headers twice, cloned its
+  requested-block set, and waited for a header-pool permit that honest
+  header sync shares. A peer could send empty `headers` in a loop to burn
+  about a core. An empty reply now just answers the getheaders.
+- **Slow Esplora uploads no longer hold request slots.** A `POST` took one
+  of the `--esplora-max-inflight` slots before its body arrived, so clients
+  that sent their bodies very slowly could hold every slot for the
+  two-minute request timeout and lock everyone else out of Esplora. The
+  body is now read first, under its own permit and a 30-second deadline,
+  and only then does the request take a slot.
+- **Esplora outspends look up a transaction once, not once per output.**
+  `GET /tx/:txid/outspends`, and each transaction of `/txs/outspends`,
+  resolved the transaction id again for every output before reading its
+  spend. A transaction with tens of thousands of outputs made each request
+  repeat that lookup per output. It is now resolved once and each output
+  reads only its own spend.
+- **An Esplora response write has a timeout.** A client that stops reading
+  can no longer hold the connection and its accept slot. A write that makes
+  no progress is cancelled at the request timeout, the same bound the
+  internal history body uses. Electrum's writer uses its idle deadline over
+  the whole write.
+- **Messages sent during the handshake get the same size checks as after
+  it.** Before `verack`, frames were decoded without the checks that
+  refuse an oversized `headers`, inventory or transaction count before
+  allocating, so a peer could make the node allocate for counts its
+  payload could never hold. Such a frame now closes the connection, as it
+  does after the handshake.
+- **A history window reads spends per create, not per block.** An Electrum
+  `get_history` with a `from_height`, or an Esplora newest page whose page
+  bound fell within 8,064 blocks, read the inputs of every block in that
+  window to find spends. A script with one output made every such request
+  cost up to 8,064 blocks of reads. Those spends now come from the spend
+  slots of the script's own outputs, so the work follows the script's
+  create count, which `--max-sh-creates` already bounds.
+- **Inbound eviction follows Core's `SelectNodeToEvict`.** When inbound
+  slots were full, the peer to drop was predictable. Among equal netgroups
+  the one with the lowest network prefix lost, and the netgroup protection
+  favoured the lowest prefixes. A peer connecting from chosen networks
+  could push out honest peers one by one. Netgroups are now ordered by a
+  secret per-process key. A tie goes to the group with the newest member.
+  Half of the remaining peers are kept by uptime, with a share reserved
+  for onion, local, I2P and CJDNS peers, and up to 8 block-relay-only peers
+  that send blocks are kept. The 10-minute refill wait for an evicted
+  netgroup is unchanged.
+- **More P2P item counts are checked against the frame before decode.**
+  An `addr`, `addrv2`, `inv`, `getdata`, `notfound`, `getheaders`,
+  `getblocks`, `cfheaders`, `cfcheckpt` or `getblocktxn` whose
+  count needs more bytes than the frame has left is now refused before the
+  decoder reserves memory for that count, as `tx`, `block`,
+  `cmpctblock` and `blocktxn` already were. The peer is disconnected
+  like for any oversize message. Core decodes the frame, fails at the end
+  of the data, and keeps the peer (#1988).
+- **A headers message no longer copies the peer's pending headers.** Each
+  non-empty `headers` message cloned the sender's parked headers (up to
+  8,000) several times, and each compact block once more. A peer that kept
+  that map full and then sent one-header messages made every message cost
+  those copies. The map now moves into the header job and back, and the
+  batch is staged in place and undone. A message that evicts nothing costs
+  its own headers. One that must make room in a full map still scans the
+  parked headers once, as before.
+- **Repeated handshake messages no longer flood the log.** A redundant
+  `version` or `verack`, and every received `addrv2`, each wrote an INFO
+  line, so peers could make the node log at their message rate. As in
+  Core, these are now `p2p` debug lines, and an oversized `addrv2` is
+  refused before it is serialized to count its bytes.
+- **Replacement and cluster checks run before script checks.** A
+  transaction that conflicts with the mempool but pays too little to
+  replace it, or that would overfill its cluster, used to be refused only
+  after its signatures and scripts were verified. A peer could resend such
+  a transaction and make the node verify it again each time. Both checks
+  now run first, as in Core, so the refusal costs no script work. A
+  transaction that fails both is now reported with the replacement or
+  cluster error, as in Core.
+- **The recent-rejects filter no longer fills up.** It stopped recording
+  after 4,096 rejected transactions until the next block, so a peer could
+  fill it with cheap junk and make the node download and check every later
+  rejected transaction again. It now holds up to 120,000 entries, as Core
+  does, and drops the oldest when full.
+- **A peer can no longer grow `bytesrecv_per_msg` without limit.** Every
+  received command name got its own key, kept for the life of the
+  connection, so a peer that sent made-up commands grew the node's memory
+  by about a gigabyte an hour. A command outside Core's message list now
+  counts as `*other*`, as in Core.
+- **One replacement may conflict with at most 100 clusters, as in Core.**
+  There was no limit, so one transaction could evict any number of cheap
+  transactions it conflicted with, along with all their descendants, under
+  the mempool write lock. A replacement whose conflicts sit in more than
+  100 distinct clusters is now refused with `too many potential
+  replacements` (Core `MAX_REPLACEMENT_CANDIDATES`).
+- **REST can no longer take every store-read permit.** With `--rest`,
+  each REST request held a permit from the store-read budget that
+  Electrum, Esplora and RPC share while it built its reply, so a few large
+  requests such as `/rest/mempool/contents.json` could stall every other
+  store read. REST's reads now count against its own limit of that budget,
+  as every API surface's do (see the store-read budget entry), and a
+  budget of one still gives REST the only permit in turn.
+- **TCP RPC clients can no longer lock out the local RPC socket.** The TCP
+  listener and the unix socket shared one 256-connection cap, taken when a
+  connection was accepted and before authentication, and a `401` kept its
+  connection open. Anyone who could reach `--rpc-listen` could hold every
+  slot without a password, so `rbitcoin-cli` (including `stop`) on the unix
+  socket was refused. Each listener now has its own cap, and a `401` closes
+  its connection.
+- **RPC and REST replies have a write deadline.** A client that asked for
+  a large reply (for example `/rest/block/<hash>.bin` with `--rest`) and
+  then stopped reading kept the reply in memory and its connection slot
+  for as long as it liked. As on Esplora, a reply write that makes no
+  progress for 30 seconds now closes the connection, and so does a reply
+  whose writes spend longer blocked, in total, than 30 seconds plus one
+  second per 16 KiB written.
+- **Transaction announcements share one global rate limit.** A burst of
+  accepted transactions no longer queues one INV per peer. A count bucket
+  (14 tx/s, 420 capacity) and a size bucket (20 kB/s, 50 MB capacity) release
+  wtxids once for every peer; outbound peers refill both buckets at 2.5x.
+  Excess transactions wait in one backlog per direction (inbound and
+  outbound) instead of a per-peer queue, so a
+  flood cannot multiply INV work by the peer count. A full bucket may
+  overdraw to Core's -70 count / -50 kB size floor. Incoming INVs still
+  handle each txid and wtxid once per message.
+- **Inbound peers no longer win every transaction request.** The node
+  asked the first peer to announce a transaction for it at once and waited
+  up to a minute before asking anyone else, so an inbound peer that
+  announced first and never answered could delay most new transactions by
+  about a minute. As in Core, an inbound peer without `noban` is now asked
+  only 2 seconds after its announcement, so an outbound peer that
+  announces in that time is asked instead.
+- **Block size and weight on an unstamped range are rebuilt once.**
+  Esplora's block summaries fell back to rebuilding the whole block when a
+  block's `txstat` rows were not stamped (ranges left by an older store),
+  and nothing stamped them, so every request rebuilt it again. The rebuild
+  now stamps the rows of an active-chain block, as `getblockstats` does.
+
+
+- **One API surface can no longer take every store-read permit.** RPC,
+  Electrum, Esplora, and BlindBit drew from `--store-read-budget` with only
+  their request caps, so on a 4-core node three concurrent RPC calls, or a
+  burst of Electrum or Esplora reads, held all three permits and every
+  other API read waited. REST was already held to half the budget.
+  JSON-RPC (long-polls and templates included), REST, Electrum, and the
+  Esplora listener with BlindBit are now each sure of an even split of the
+  budget among the surfaces the node serves (at least one permit, when the
+  budget has one for each), and a busy surface borrows idle permits up to
+  one short of the budget, or all of it when it is the only surface on. A
+  freed permit goes first to a surface below its split, in turn when
+  several are; running reads are not taken back, so a surface whose
+  permits are lent out waits for them to finish. A surface that is off
+  reserves nothing. With a budget of 1 (`--datadir-hdd`) the surfaces that
+  wait take turns at the one permit.
+
+
+- **Forwarded I2P and unmarked onion peers no longer lock each other out.**
+  With `--i2p-accept-incoming`, `--listen-onion` without its own bind, or
+  an onion `--external-ip` served by an operator's own Tor,
+  every overlay peer reaches the P2P listener from the forwarder's
+  loopback address. Eight unfinished handshakes there refused every later
+  I2P or onion inbound, and one evicted overlay peer refused all of them
+  for ten minutes. Loopback inbound on that listener now uses the shared
+  `--max-inbound` limit and skips the netgroup wait, as the marked onion
+  listener already did.
+
+
+- **Non-handshake P2P frames are ignored before `verack` without
+  decoding.** Before `version`, only `version` and `verack` are decoded.
+  Before `verack`, only `version`, `verack`, `wtxidrelay`, `sendaddrv2`,
+  `sendtxrcncl`, and `ping` are decoded (and feeler connections decode only
+  `version`). Other frames are dropped by command without decoding their
+  payloads; the version and verack waits log them at debug level, and the
+  feeler does not (#1988).
+
+
+- **A heavy address history no longer freezes every API read while it
+  waits.** A request for a script above `--heavy-sh-creates` waited for
+  the node's one heavy turn on a blocking-pool thread while holding a
+  store-read permit. The pool is the core count and the budget one less,
+  so a few concurrent big-address requests (the documented explorer
+  setup with `--max-sh-creates 0`) stalled Electrum, Esplora, and every
+  other API read. The wait now happens on the request's task with no
+  thread and no permit held. Heavy joins still run one at a time.
+
+
+- **A parked header chain is not walked again on the next message.** A peer
+  could send 8,000 headers that do not connect, then one more header on
+  that chain. Each later message walked every parked header and allocated
+  a path through them. A header parked off any header this node has is
+  remembered with that distance. The next message stops there, so it costs
+  the headers it brought. Supplying the missing parent, while that parent
+  is still unresolved, leaves marks already parked on it alone. A later
+  page that reaches a header this node has drops those marks, including
+  marks parked on a header in that page.
+
+
+- **Built REST replies share a byte budget until they are written.** With
+  `--rest`, slow readers could each hold a full verbose
+  `/rest/mempool/contents.json` reply in memory, up to the 256-connection
+  cap. A built reply now holds its bytes of a 64 MiB budget until it is
+  written or its connection closes. A reply larger than the budget takes all
+  of it, so one still goes out at a time. While the budget is spent, a new
+  REST request is HTTP 503 `Work queue depth exceeded` before anything is
+  built. Core has no such budget.
+
+
+- **One network can no longer fill the SV2 template provider.** Eight
+  silent clients used to hold every session, and since SRI pools are
+  silent between shares no idle deadline can tell them apart. A netgroup
+  (IPv4 `/16`, IPv6 `/32`) now holds at most 4 of the 8 sessions; the
+  next connection from it is closed before the handshake and existing
+  sessions are not touched, and the refusal logs at most once a second.
+  A fifth client from one `/16`, such as miners behind one NAT or one
+  tunnel endpoint on IPv4 loopback, is refused too.
+- **An SV2 session gets a template's transactions at most twice.**
+  Each `RequestTransactionData` reply serializes every template
+  transaction. A third request for the same template is answered
+  `RequestTransactionData.Error` `stale-template-id`, and the session
+  stays open. The bound is per template and per session: a client that
+  reconnects gets new templates, and asking for those serializes the
+  same transactions again. The netgroup share above limits how many
+  such sessions run at once.
+
+
+- **`GET /tx/:txid/outspends` no longer costs several random reads per output, without limit.** It resolved the txid again and read each output's spender, spender txid and block status separately, for up to ~111,000 outputs in one request. It now resolves the txid once, reads the spent slots in one batch, and reads each spending tx's txid and each block's status once. Unpaged, it still answers every output, as Esplora does. An outspends reply over 10,000 entries, from this route or the bulk outspends routes, is built under the node's single heavy turn (the one heavy unpaged scripthash joins take), so only one such reply is built at a time and the others wait. `?start_index=N` (dialect) answers the 10,000 outputs from `N` without the turn. The bulk outspends routes take the same batched read. ([#1953](https://github.com/rbitcoin-org/rbitcoin/issues/1953))
+
+
+- **A flooded or txid-only peer is now asked for a transaction later.** The
+  node asked a peer for a new transaction at once, even when that peer
+  already had 100 requests waiting for an answer, or announced it by txid
+  while peers that relay by wtxid were connected. A peer that never
+  answered could still hold a transaction back for up to a minute. As in
+  Core, each of these adds 2 seconds to the wait before the node asks: a
+  peer with 100 or more requests outstanding and no relay permission, and a
+  txid announcement while a wtxid-relay peer is connected. They add to each
+  other and to the 2 seconds a non-preferred peer already waits.
 
 ## [0.9.2] — 2026-11-12
 

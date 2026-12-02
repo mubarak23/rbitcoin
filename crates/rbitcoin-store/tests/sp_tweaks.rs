@@ -265,6 +265,40 @@ fn put_blocks_rolls_mid_batch_when_next_start_exceeds_u32() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A plan that rolls and then is dropped gives those slots back. The empty
+/// pair must not keep a `first_slot` that still counts them, or the next
+/// plan stores height R where locate reads height R plus that gap.
+#[test]
+fn a_dropped_roll_rebases_the_empty_pair_before_the_next_plan() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    t.put_block(Height(0), &[None]).unwrap();
+    t.flush().unwrap();
+    drop(t);
+
+    let body = SpTweaksTable::seg_dirs(&dir).body_path(0);
+    set_file_hwm(&body, u64::from(u32::MAX - 4));
+    let t = SpTweaksTable::open(&dir).unwrap();
+    let fat: Vec<Option<[u8; 33]>> = vec![None; 20];
+    let staged = t
+        .stage_blocks(&[
+            (Height(1), fat.as_slice()),
+            (Height(2), &[None] as &[Option<[u8; 33]>]),
+        ])
+        .unwrap();
+    drop(staged);
+    t.put_blocks(&[
+        (Height(1), fat.as_slice()),
+        (Height(2), &[None] as &[Option<[u8; 33]>]),
+    ])
+    .unwrap();
+    // Height 0's body length is the stretched file, so this pin reads only
+    // the heights the dropped roll wrote.
+    assert_eq!(t.get_block(Height(1), 20).unwrap().unwrap(), fat);
+    assert_eq!(t.get_block(Height(2), 1).unwrap().unwrap(), vec![None]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reorg_truncates_and_regenerates_tip_height() {
     let dir = tmp_dir();
@@ -420,7 +454,7 @@ fn open_or_create_discards_legacy_files() {
     assert!(SpTweaksTable::legacy_files_present(&dir));
     let t = SpTweaksTable::open_or_create(&dir, Height(0)).unwrap();
     assert!(!SpTweaksTable::legacy_files_present(&dir));
-    assert!(SpTweaksTable::files_present(&dir));
+    assert!(SpTweaksTable::files_present(&dir).unwrap());
     t.put_block(Height(0), &[None]).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -543,4 +577,214 @@ fn read_offs_run_reads_the_next_slot() {
         matches!(err, StoreError::Corrupt(m) if m.contains("run past segment")),
         "{err:?}"
     );
+}
+
+/// A failed put publishes nothing to readers, and readers keep the old
+/// prefix. Truncate and trim wait for reopen too, as the next put does: one
+/// length may be durable and the other not.
+#[test]
+#[cfg(debug_assertions)]
+fn a_failed_put_stays_out_of_reads_and_blocks_cuts() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    t.put_block(Height(0), &[Some(tweak)]).unwrap();
+    {
+        let inner = t.inner.lock().unwrap();
+        let idx = &inner.segs.last().unwrap().idx;
+        rbitcoin_store::io_handle::arm_fail_sync(idx.io_handle(), 1);
+    }
+    assert!(t.put_block(Height(1), &[Some(tweak)]).is_err());
+    assert_eq!(t.next_height(), Height(1));
+    assert!(t.get_block(Height(1), 1).unwrap().is_none());
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
+    assert!(matches!(
+        t.truncate_keep_slots(0),
+        Err(rbitcoin_store::StoreError::Rejected(_))
+    ));
+    assert!(matches!(
+        t.trim_last_record(1),
+        Err(rbitcoin_store::StoreError::Rejected(_))
+    ));
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
+}
+
+/// A crash can leave the body length durable and the idx length old. The
+/// last-record fit cuts the body back, and the next put lands after it.
+#[test]
+fn the_fit_cuts_a_body_length_published_before_its_idx() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    t.put_block(Height(0), &[Some(tweak)]).unwrap();
+    let idx_path = t
+        .inner
+        .lock()
+        .unwrap()
+        .segs
+        .last()
+        .unwrap()
+        .idx
+        .path()
+        .to_path_buf();
+    let mut old_header = [0u8; FILE_HEADER_LEN];
+    fs::File::open(&idx_path)
+        .unwrap()
+        .read_exact(&mut old_header)
+        .unwrap();
+    t.put_block(Height(1), &[Some(tweak)]).unwrap();
+    drop(t);
+    // The crash came after the body length and before the idx length.
+    let mut idx = fs::OpenOptions::new().write(true).open(&idx_path).unwrap();
+    idx.write_all(&old_header).unwrap();
+    drop(idx);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    // Query open fits the last record to its block's `n_tx` before any use.
+    assert_eq!(t.trim_last_record(1).unwrap(), TrimLast::Cut);
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
+    let mut other = tweak;
+    other[1] = 0x77;
+    t.put_block(Height(1), &[Some(other)]).unwrap();
+    drop(t);
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert_eq!(t.get_block(Height(1), 1).unwrap(), Some(vec![Some(other)]));
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
+}
+
+/// A put that fails after its body length is published still leaves the old
+/// last record readable: its end is the body length.
+#[test]
+#[cfg(debug_assertions)]
+fn a_put_failing_after_the_body_length_keeps_the_old_tip_readable() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    t.put_block(Height(0), &[Some(tweak)]).unwrap();
+    let old_len = t.body_logical_len();
+    {
+        let inner = t.inner.lock().unwrap();
+        let idx = &inner.segs.last().unwrap().idx;
+        rbitcoin_store::io_handle::arm_fail_flush(idx.io_handle(), 1);
+    }
+    assert!(t.put_block(Height(1), &[Some(tweak)]).is_err());
+    assert_eq!(t.next_height(), Height(1));
+    assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
+    // The rollback is RAM-only. The body header keeps the length the commit
+    // published, so it cannot fall below an idx length that landed.
+    t.flush().unwrap();
+    let raw = std::fs::read(SpTweaksTable::body_dir(&dir).join("000000")).unwrap();
+    let on_disk = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    assert!(on_disk > old_len, "the rollback shortened the body header");
+}
+
+/// A new table's `meta` and its two directories are durable before the
+/// first put can return. A put syncs only the segment files and their own
+/// directories.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn create_syncs_the_new_table_directories() {
+    let dir = tmp_dir();
+    rbitcoin_store::file::arm_fsync_dir_trace();
+    let _t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let synced = rbitcoin_store::file::take_fsynced_dirs();
+    for want in [
+        dir.to_path_buf(),
+        SpTweaksTable::idx_dir(&dir),
+        SpTweaksTable::body_dir(&dir),
+    ] {
+        assert!(
+            synced.contains(&want),
+            "{} was not synced, got {synced:?}",
+            want.display()
+        );
+    }
+}
+
+/// A tweak put is an append under the sector rule. It arms no mark.
+#[test]
+fn a_tweak_put_arms_no_mark() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    t.put_block(Height(0), &[Some(tweak)]).unwrap();
+    t.put_block(Height(1), &[None, Some(tweak)]).unwrap();
+    assert!(!dir.join("guard").exists(), "a tweak put armed a mark");
+    assert_eq!(
+        t.get_block(Height(1), 2).unwrap(),
+        Some(vec![None, Some(tweak)])
+    );
+}
+
+/// A first create that fails after its directories exist leaves no `meta`,
+/// so the next `open_or_create` starts the table again instead of refusing a
+/// table with no pairs.
+#[test]
+fn a_failed_first_create_is_retried_by_open_or_create() {
+    let dir = tmp_dir();
+    let dirs = SpTweaksTable::seg_dirs(&dir);
+    // A directory where body 000000 goes: pair 000000 cannot be made.
+    fs::create_dir_all(dirs.body_path(0)).unwrap();
+    assert!(SpTweaksTable::create(&dir, Height(5)).is_err());
+    assert!(
+        !SpTweaksTable::files_present(&dir).unwrap(),
+        "a failed create left meta"
+    );
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).expect("the retried create");
+    t.put_block(Height(5), &[None]).unwrap();
+    drop(t);
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    assert_eq!(t.next_height(), Height(6));
+}
+
+/// A path open cannot stat is not a missing path. With `meta` or the body
+/// unreadable, open refuses and unlinks nothing: not the index, not a
+/// leftover single-file body. With both back the index opens whole.
+#[cfg(unix)]
+#[test]
+fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
+    let dir = tmp_dir();
+    let mut tweak = [0u8; 33];
+    tweak[0] = 0x02;
+    tweak[32] = 0xab;
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    t.put_block(Height(5), &[Some(tweak)]).unwrap();
+    drop(t);
+    let refused = |want: &Path| match SpTweaksTable::open_or_create(&dir, Height(5)) {
+        Err(StoreError::Io { path, .. }) => assert_eq!(path, want),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("open_or_create replaced an index it could not stat"),
+    };
+    // A link to itself: every stat of it fails with ELOOP.
+    let self_link = |p: &Path| std::os::unix::fs::symlink(p, p).unwrap();
+    let meta = SpTweaksTable::meta_path(&dir);
+    let meta_aside = dir.join("meta.aside");
+    fs::rename(&meta, &meta_aside).unwrap();
+    self_link(&meta);
+    refused(&meta);
+
+    let body = SpTweaksTable::body_dir(&dir);
+    let body_aside = dir.join("body.aside");
+    fs::rename(&body, &body_aside).unwrap();
+    refused(&meta);
+    fs::write(&body, b"leftover").unwrap();
+    refused(&meta);
+    assert!(body.is_file(), "a refused open dropped the leftover body");
+    fs::remove_file(&body).unwrap();
+
+    fs::remove_file(&meta).unwrap();
+    self_link(&body);
+    refused(&body);
+    assert!(SpTweaksTable::seg_dirs(&dir).idx_path(0).is_file());
+    fs::remove_file(&body).unwrap();
+
+    fs::rename(&body_aside, &body).unwrap();
+    fs::rename(&meta_aside, &meta).unwrap();
+    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
+    assert_eq!(t.next_height(), Height(6));
+    assert_eq!(t.get_block(Height(5), 1).unwrap(), Some(vec![Some(tweak)]));
 }

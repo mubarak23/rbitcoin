@@ -1,5 +1,6 @@
 //! Domain query layer over [`rbitcoin_store::Store`].
 
+pub mod api_read_budget;
 #[doc(hidden)]
 pub mod archive;
 #[doc(hidden)]
@@ -59,6 +60,7 @@ pub mod confirm_run;
 pub mod connect_facade;
 #[doc(hidden)]
 pub mod convert;
+mod disconnect_log;
 #[doc(hidden)]
 pub mod header_read;
 
@@ -119,6 +121,21 @@ fn note_spill_file_read() {
         }
     });
 }
+
+/// One-shot hook in [`Query::take_disconnect`] after it reads the disconnect
+/// record, on this thread. Tests note another disconnect in that window.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_take_disconnect_hook_for_test(hook: Option<fn(&Query)>) {
+    TAKE_DISCONNECT_HOOK.with(|slot| slot.set(hook));
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TAKE_DISCONNECT_HOOK: std::cell::Cell<Option<fn(&Query)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
     OutPointSet, TxConnectPrecompute, TxPrecompute, TxScriptPrecompute, TxidHasher, TxidMap,
@@ -454,6 +471,8 @@ pub use stamp::{
 };
 pub use wave_prevout::SpendEdge;
 
+pub use api_read_budget::{ApiReadBudget, ApiSurface, StorePermit, ALL_API_SURFACES};
+
 /// One transaction to apply when connecting a block.
 #[derive(Clone, Debug)]
 pub struct TxApply {
@@ -688,6 +707,9 @@ pub struct Query {
     /// One header read returns [`StoreError::Cancelled`]. Tests only.
     #[cfg(debug_assertions)]
     pub header_read_cancel: std::sync::atomic::AtomicBool,
+    /// Opt-in: the next [`Self::lookup_tx_fk`] fails. Debug builds only.
+    #[cfg(debug_assertions)]
+    txid_lookup_fail: std::sync::Mutex<Option<[u8; 32]>>,
     /// Confirmed best-chain `hash → height` (kept for process life; ~74 MiB at a ~962k tip).
     ///
     /// Avoids O(tip) header walks on Esplora/P2P `height_of_hash`.
@@ -696,6 +718,15 @@ pub struct Query {
     /// Debug builds only.
     #[cfg(debug_assertions)]
     pub reconstruct_archived: AtomicU64,
+    /// [`Self::block_touch`] sets of the last few blocks, keyed by height and
+    /// hash, shared by every subscriber. Each is built under this lock, once.
+    pub block_touch_cache: Mutex<VecDeque<scripthash::CachedTouch>>,
+    /// Scripthash posting-list loads. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub sh_posting_loads: AtomicU64,
+    /// [`Self::block_touch`] sets built from the store. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub block_touch_builds: AtomicU64,
     /// Network genesis coinbase txid ([`Self::set_genesis_coinbase_txid`]).
     pub genesis_coinbase_txid: std::sync::OnceLock<[u8; 32]>,
     /// That tx's fk once the genesis block is stored. Genesis never reorgs.
@@ -705,12 +736,21 @@ pub struct Query {
     /// 0 = off. An unpaged SH join above this create count holds
     /// [`Self::heavy_sh_join`] for its whole walk.
     pub heavy_sh_creates: AtomicU32,
-    /// Shared API store-read slots. Tests leave this at `tokio::sync::Semaphore::MAX_PERMITS`.
-    /// The node replaces it once at listen from `--store-read-budget`.
-    pub api_read_budget: std::sync::Mutex<Arc<tokio::sync::Semaphore>>,
+    /// Shared API store-read slots ([`ApiReadBudget`]). Tests leave this at
+    /// `tokio::sync::Semaphore::MAX_PERMITS`. The node replaces it once
+    /// before listen from `--store-read-budget` and the surfaces it serves.
+    api_read_budget: std::sync::Mutex<Arc<ApiReadBudget>>,
+    /// The surfaces the node serves; the budget is split among them.
+    api_surfaces: std::sync::Mutex<Vec<ApiSurface>>,
     /// One heavy unpaged SH join at a time across every Electrum and Esplora
-    /// client: one near the cap can peak above 2 GiB.
-    pub heavy_sh_join: Mutex<()>,
+    /// client: one near the cap can peak above 2 GiB. One permit. A join
+    /// takes it without waiting; a caller waits for it on its task
+    /// ([`scripthash::heavy_turn_job`]).
+    pub heavy_sh_join: Arc<tokio::sync::Semaphore>,
+    /// Heavy joins that found the turn taken and refused. Debug builds only:
+    /// tests wait on it.
+    #[cfg(debug_assertions)]
+    pub heavy_turn_refusals: AtomicU64,
     /// Unpaged SH join overlap by kind. Tests only.
     #[cfg(debug_assertions)]
     pub sh_join_probe: crate::scripthash::ShJoinProbe,
@@ -720,10 +760,11 @@ pub struct Query {
     /// Max fk `head_insert_many` has published (0 = never). Load polls this
     /// with the fence to prune in-flight **after** bind.
     pub head_drain_fk: AtomicU64,
-    /// Disconnect height (valid when [`Self::disconnect_gen`] > 0).
-    pub disconnect_height: AtomicU32,
-    /// Bumped on each [`Self::disconnect_tip`]. Load drops in-flight layers.
+    /// Bumped on each [`Self::disconnect_tip`], with `disconnect_log` held.
+    /// Load drops in-flight layers.
     pub disconnect_gen: AtomicU64,
+    /// Heights [`Self::take_disconnect`] reports for each generation range.
+    disconnect_log: Mutex<disconnect_log::DisconnectLog>,
     /// Confirmed tip hash published by the write that advanced `confirmed[]`.
     /// The IBD orchestration loop loads this instead of reading the header store.
     pub published_tip: arc_swap::ArcSwapOption<PublishedTip>,
@@ -983,7 +1024,14 @@ impl Query {
     ) -> Result<Self, QueryError> {
         write_create_loc::clear();
         let store = Store::open_or_create_layout(layout)?;
-        // Core checkblocks-style tip window first so repair sees the final fence.
+        // Set fence strong bits before revalidation: a torn in-window bit must
+        // not shrink a good tip. The post-revalidation repair below handles a
+        // fence the window shrank.
+        let cleared = store.repair_class_c_above_tip()?;
+        let restored = store.restore_strong_from_fence()?;
+        if cleared > 0 || restored > 0 {
+            let _ = store.strong_tx.flush();
+        }
         let reval = store.revalidate_tip_window_n(n)?;
         if !reval.is_clean() {
             eprintln!(
@@ -997,26 +1045,27 @@ impl Query {
                 reval.tip_shrunk
             );
         }
-        // One complement repair (holes + short suffix). Do not walk every strong bit.
-        let repaired = store.repair_class_c_above_tip()?;
-        if repaired > 0 {
+        // Revalidation may have shrunk the tip: clear bits off the final
+        // fence, then restore any surviving fence bit.
+        let cleared = store.repair_class_c_above_tip()?;
+        let restored = store.restore_strong_from_fence()?;
+        if cleared > 0 || restored > 0 {
             let _ = store.strong_tx.flush();
         }
         let store_path = store.path().to_path_buf();
         let index_dir = store.cold_files_dir().to_path_buf();
-        let (sp_tweaks, sptweaks_origin) = if SpTweaksTable::files_present(&index_dir) {
-            match SpTweaksTable::open(&index_dir) {
-                Ok(t) => {
-                    let origin = t.origin_height().0;
-                    (Some(t), origin)
-                }
-                Err(e) => {
-                    eprintln!("rbitcoin: sp_tweaks open failed ({e}); treating as empty");
-                    (None, 0)
-                }
+        let opened = SpTweaksTable::files_present(&index_dir)
+            .and_then(|on| on.then(|| SpTweaksTable::open(&index_dir)).transpose());
+        let (sp_tweaks, sptweaks_origin) = match opened {
+            Ok(Some(t)) => {
+                let origin = t.origin_height().0;
+                (Some(t), origin)
             }
-        } else {
-            (None, 0)
+            Ok(None) => (None, 0),
+            Err(e) => {
+                eprintln!("rbitcoin: sp_tweaks open failed ({e}); treating as empty");
+                (None, 0)
+            }
         };
         let (ph, prune_on) = Self::load_pruneheight(&store_path)?;
         let sealed_tip = connect::SealedTip::at_open(store.confirmed.tip_height());
@@ -1061,24 +1110,35 @@ impl Query {
             trust_peer: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
             header_read_cancel: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            txid_lookup_fail: std::sync::Mutex::new(None),
             height_by_hash: std::sync::RwLock::new(HeightByHashIndex::default()),
             #[cfg(debug_assertions)]
             reconstruct_archived: AtomicU64::new(0),
+            block_touch_cache: Mutex::new(VecDeque::new()),
+            #[cfg(debug_assertions)]
+            sh_posting_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            block_touch_builds: AtomicU64::new(0),
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
-            api_read_budget: std::sync::Mutex::new(Arc::new(tokio::sync::Semaphore::new(
+            api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
-            ))),
-            heavy_sh_join: Mutex::new(()),
+                &ALL_API_SURFACES,
+            )),
+            api_surfaces: std::sync::Mutex::new(ALL_API_SURFACES.to_vec()),
+            heavy_sh_join: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(debug_assertions)]
+            heavy_turn_refusals: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_join_probe: crate::scripthash::ShJoinProbe::default(),
             #[cfg(debug_assertions)]
             thin_tweak_body_bytes: AtomicU64::new(0),
             head_drain_fk: AtomicU64::new(head_drained),
-            disconnect_height: AtomicU32::new(0),
             disconnect_gen: AtomicU64::new(0),
+            disconnect_log: Mutex::default(),
             published_tip: arc_swap::ArcSwapOption::empty(),
             sh_runs_published: AtomicUsize::new(0),
             owned_sizes_published: arc_swap::ArcSwap::from_pointee(ProcessOwnedSizes::default()),
@@ -1371,7 +1431,7 @@ impl Query {
         if on
             && !was_on
             && (self.sptweaks_enabled()
-                || rbitcoin_store::SpTweaksTable::files_present(self.store.cold_files_dir()))
+                || rbitcoin_store::SpTweaksTable::files_present(self.store.cold_files_dir())?)
         {
             self.refuse_adding_prune_with_tweaks(self.sptweaks_origin())?;
         }
@@ -2061,9 +2121,15 @@ impl Query {
 
     /// Record a tip shrink so load can drop in-flight layers for that height.
     pub fn note_disconnect_height(&self, height: u32) {
-        self.disconnect_height
-            .store(height, AtomicOrdering::Release);
-        self.disconnect_gen.fetch_add(1, AtomicOrdering::Release);
+        {
+            let mut log = self
+                .disconnect_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let gen = self.disconnect_gen.load(AtomicOrdering::Relaxed) + 1;
+            log.note(gen, height);
+            self.disconnect_gen.store(gen, AtomicOrdering::Release);
+        }
         let rewind = if height == 0 {
             None
         } else {
@@ -2076,14 +2142,23 @@ impl Query {
         self.block_queue_drop_resolved_from(height);
     }
 
-    /// If `seen_gen` is stale, update it and return the disconnect height.
+    /// If `seen_gen` is stale, update it and return the lowest height
+    /// disconnected since, or 0 when that is no longer known.
     pub fn take_disconnect(&self, seen_gen: &mut u64) -> Option<u32> {
-        let g = self.disconnect_gen.load(AtomicOrdering::Acquire);
-        if g <= *seen_gen {
+        if self.disconnect_gen.load(AtomicOrdering::Acquire) <= *seen_gen {
             return None;
         }
-        *seen_gen = g;
-        Some(self.disconnect_height.load(AtomicOrdering::Acquire))
+        let (gen, low) = self
+            .disconnect_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(*seen_gen)?;
+        #[cfg(debug_assertions)]
+        if let Some(hook) = TAKE_DISCONNECT_HOOK.with(std::cell::Cell::take) {
+            hook(self);
+        }
+        *seen_gen = gen;
+        Some(low)
     }
 
     /// Every load pack: GC header plans and milestone hashes to the store tip.
@@ -2122,6 +2197,17 @@ impl Query {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The next [`Self::lookup_tx_fk`] of `txid` returns
+    /// [`StoreError::Corrupt`]; lookups of other txids are untouched.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fail_next_txid_lookup(&self, txid: [u8; 32]) {
+        *self
+            .txid_lookup_fail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(txid);
+    }
+
     /// Last height with SH creates applied (after tip). `None` if empty chain.
     pub fn sh_indexed_through_height(&self) -> Option<u32> {
         let v = self.sh.indexed_through.load(AtomicOrdering::Acquire);
@@ -2136,6 +2222,17 @@ impl Query {
     /// A leftover watermark from a previous run does not turn them on.
     pub fn sh_history_available(&self) -> bool {
         self.sh_index_enabled() && !self.sh_degraded() && !self.sh_frozen()
+    }
+
+    /// The height a history read admitted by `guard` sees (the height Electrum
+    /// and Esplora pin), and whether that height is the tip. `None` when
+    /// nothing is indexed or the index changed since `guard` was taken.
+    pub fn sh_served_through(&self, guard: &ShReadGuard) -> Option<(u32, bool)> {
+        let through = self.sh_visible_through_height()?;
+        let at_tip = self.tip_height() == Some(Height(through));
+        // A disconnect bumps the generation before the tip shrinks, and so does
+        // a degrade, so a valid guard means the tip only grew since `through`.
+        guard.still_valid().then_some((through, at_tip))
     }
 
     /// Advance SH watermark only after Class C tip commit.
@@ -2155,6 +2252,17 @@ impl Query {
     /// IBD thin edges carry stamped create_fk; cold/soft paths use durable head.
     #[doc(hidden)]
     pub fn lookup_tx_fk(&self, txid: &[u8; 32]) -> Result<Option<Fk>, QueryError> {
+        #[cfg(debug_assertions)]
+        {
+            let mut armed = self
+                .txid_lookup_fail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if armed.as_ref() == Some(txid) {
+                *armed = None;
+                return Err(StoreError::Corrupt("injected txid lookup failure"));
+            }
+        }
         if !self.tx_index_enabled() {
             return Ok(None);
         }
@@ -2218,6 +2326,18 @@ impl Query {
         self.reconstruct_archived.swap(0, AtomicOrdering::Relaxed)
     }
 
+    /// Sample-and-reset scripthash posting-list loads.
+    #[cfg(debug_assertions)]
+    pub fn sample_reset_sh_posting_loads(&self) -> u64 {
+        self.sh_posting_loads.swap(0, AtomicOrdering::Relaxed)
+    }
+
+    /// Sample-and-reset [`Self::block_touch`] sets built from the store.
+    #[cfg(debug_assertions)]
+    pub fn sample_reset_block_touch_builds(&self) -> u64 {
+        self.block_touch_builds.swap(0, AtomicOrdering::Relaxed)
+    }
+
     /// [`StoreError::Rejected`] payload from [`Self::block_queue_offer`] for
     /// wire that does not decode. Only this refusal is the sender's fault.
     pub const UNDECODABLE_WIRE_MSG: &'static str = "block wire does not decode";
@@ -2245,9 +2365,9 @@ impl Query {
         self.heavy_sh_creates.load(AtomicOrdering::Relaxed)
     }
 
-    /// The process API store-read semaphore. Callers acquire on the async
-    /// task and move the permit into the blocking read.
-    pub fn api_read_budget(&self) -> Arc<tokio::sync::Semaphore> {
+    /// The process API store-read budget. Callers take a permit on the
+    /// async task and move it into the blocking read.
+    pub fn api_read_budget(&self) -> Arc<ApiReadBudget> {
         Arc::clone(
             &self
                 .api_read_budget
@@ -2256,13 +2376,37 @@ impl Query {
         )
     }
 
-    /// Replace the API store-read semaphore. `0` waits forever. The node
+    /// Replace the API store-read budget with `n` permits split across the
+    /// surfaces from [`Self::set_api_surfaces`]. `0` waits forever. The node
     /// passes a count of at least 1.
     pub fn set_api_read_budget(&self, n: usize) {
+        let enabled = self
+            .api_surfaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         *self
             .api_read_budget
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(tokio::sync::Semaphore::new(n));
+            .unwrap_or_else(|e| e.into_inner()) = ApiReadBudget::new(n, &enabled);
+    }
+
+    /// The API surfaces the node serves, before any of them binds. The
+    /// budget is split among these ([`ApiReadBudget::new`]). All four until
+    /// set.
+    pub fn set_api_surfaces(&self, enabled: &[ApiSurface]) {
+        *self.api_surfaces.lock().unwrap_or_else(|e| e.into_inner()) = enabled.to_vec();
+        self.set_api_read_budget(self.api_read_budget_size());
+    }
+
+    /// A store-read permit for `surface`, waited for on this task.
+    pub async fn acquire_api_read(&self, surface: ApiSurface) -> StorePermit {
+        self.api_read_budget().acquire(surface).await
+    }
+
+    /// The configured store-read permit count, held or not.
+    pub fn api_read_budget_size(&self) -> usize {
+        self.api_read_budget().size()
     }
 
     #[cfg(debug_assertions)]
@@ -2315,12 +2459,21 @@ impl Query {
 
     /// Host-friendly process-exit flush (durability for open tables).
     ///
-    /// See [`rbitcoin_store::Store::flush_for_shutdown`].
+    /// See [`rbitcoin_store::Store::flush_for_shutdown`]. A failed IBD tip
+    /// flush, or a tip whose keep-window file is missing, must not become the
+    /// disk tip. Either one skips only the seal: the other steps still run,
+    /// and the first error is returned.
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
-        let _commit = self.lock_tip_commit()?;
-        // A tip whose keep-window file is missing must not become the disk tip.
-        self.require_pruned_keep_spills()?;
-        self.store.flush_for_shutdown()
+        let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
+        let sealable = self
+            .join_tip_flush()
+            .and_then(|()| self.require_pruned_keep_spills());
+        if let Err(e) = &sealable {
+            rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
+        }
+        let flushed = self.store.flush_for_shutdown(sealable.is_ok());
+        sealable?;
+        flushed
     }
 }
 
@@ -2367,6 +2520,34 @@ impl Query {
         vouts: &[u32],
     ) -> Result<Vec<u32>, QueryError> {
         self.store.unspent_create_vouts(create_fk, vouts, None)
+    }
+
+    /// Core `BroadcastTransaction`'s `-27` test: a spendable output of `tx` is
+    /// an unspent coin of a best-chain block. The genesis coinbase never is
+    /// one, as ConnectBlock never adds it.
+    pub fn outputs_already_in_utxo_set(&self, tx: &Transaction) -> Result<bool, QueryError> {
+        let Some(fk) = self.tx_fk_by_txid_tip(&tx.compute_txid().to_byte_array())? else {
+            return Ok(false);
+        };
+        if !self.store.is_confirmed_strong(fk)? {
+            return Ok(false);
+        }
+        if self.store.tx_height_get(fk)? == Some(0) && self.is_coinbase_create(fk, 0)? {
+            return Ok(false);
+        }
+        let vouts: Vec<u32> = tx
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(_, out)| {
+                !rbitcoin_consensus::policy::is_unspendable(out.script_pubkey.as_bytes())
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        if vouts.is_empty() {
+            return Ok(false);
+        }
+        Ok(!self.unspent_create_vouts(fk, &vouts)?.is_empty())
     }
 
     /// Batch [`Self::unspent_create_vouts`]: one spent-range walk across creates.
@@ -3223,6 +3404,30 @@ impl Query {
         tip: Option<u32>,
     ) -> Result<Vec<PointRecord>, QueryError> {
         self.store.spenders_at(out_txid, out_index, tip)
+    }
+
+    /// [`Self::spenders_at`] for a create the caller already resolved.
+    pub fn spenders_at_fk(
+        &self,
+        out_txid: &[u8; 32],
+        create_fk: Fk,
+        out_index: u32,
+        tip: Option<u32>,
+    ) -> Result<Vec<PointRecord>, QueryError> {
+        self.store
+            .spenders_at_fk(out_txid, create_fk, out_index, tip)
+    }
+
+    /// See [`rbitcoin_store::Store::first_strong_spenders_at_range`].
+    pub fn first_strong_spenders_at_range(
+        &self,
+        out_txid: &[u8; 32],
+        start: u32,
+        end: u32,
+        tip: Option<u32>,
+    ) -> Result<Vec<Option<(PointRecord, u32)>>, QueryError> {
+        self.store
+            .first_strong_spenders_at_range(out_txid, start, end, tip)
     }
 
     pub fn spenders_raw(

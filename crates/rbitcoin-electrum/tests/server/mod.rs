@@ -51,12 +51,46 @@ async fn config_helpers_and_param_parsers() {
     assert!(param_i64(&json!([true]), 0).is_err());
     assert!(param_str(&json!([false]), 0).is_err());
     assert!(param_str(&json!({}), 0).is_err());
-    assert!(parse_electrum_request_line("{").is_none());
-    assert!(parse_electrum_request_line("").is_none());
-    assert!(parse_electrum_request_line("not-json").is_none());
-    let ping_line = parse_electrum_request_line(r#"{"id":1,"method":"server.ping"}"#).unwrap();
+    for bad in ["{", "", "not-json"] {
+        assert!(matches!(
+            parse_electrum_request_line(bad),
+            RequestLine::Invalid
+        ));
+    }
+    let RequestLine::Value(ping_line) =
+        parse_electrum_request_line(r#"{"id":1,"method":"server.ping"}"#)
+    else {
+        panic!("ping parses");
+    };
     assert_eq!(ping_line["method"], "server.ping");
-    assert!(parse_electrum_request_line("[1]").unwrap().is_array());
+    assert!(matches!(
+        parse_electrum_request_line("[1]"),
+        RequestLine::Value(v) if v.is_array()
+    ));
+    // A batch past the cap is refused from a count of its items, before any
+    // item becomes a `Value` (a 1 MiB line of `0,` is ~500k of them).
+    let at_cap = format!("[{}]", vec!["0"; MAX_BATCH_ITEMS].join(","));
+    assert!(matches!(
+        parse_electrum_request_line(&at_cap),
+        RequestLine::Value(v) if v.as_array().map(Vec::len) == Some(MAX_BATCH_ITEMS)
+    ));
+    let past_cap = format!(" [{}]", vec!["0"; MAX_BATCH_ITEMS + 1].join(","));
+    assert!(matches!(
+        parse_electrum_request_line(&past_cap),
+        RequestLine::BatchTooLarge
+    ));
+    // Counted before parsing: a past-cap line with a malformed tail is still
+    // too large. A parse-then-count would call it a parse error.
+    let cut = format!("[{},", vec!["0"; MAX_BATCH_ITEMS + 1].join(","));
+    assert!(matches!(
+        parse_electrum_request_line(&cut),
+        RequestLine::BatchTooLarge
+    ));
+    let short_cut = "[0,0,0,";
+    assert!(matches!(
+        parse_electrum_request_line(short_cut),
+        RequestLine::Invalid
+    ));
     assert_eq!(param_i64(&json!([-1]), 0).unwrap(), -1);
     assert_eq!(param_i64(&json!(["10"]), 0).unwrap(), 10);
     assert_eq!(param_str(&json!(["hi"]), 0).unwrap(), "hi");
@@ -331,13 +365,42 @@ fn restatus_notes_scans_intermediate_tick_heights() {
     .unwrap();
     q.apply_sh_pending().unwrap();
     let sh = rbitcoin_store::script_hash(&[0x51]);
+    // The load and build meters are debug-only; release builds check the
+    // answers alone.
+    #[cfg(debug_assertions)]
+    {
+        let _ = q.sample_reset_sh_posting_loads();
+        let _ = q.sample_reset_block_touch_builds();
+    }
     let only_tip = restatus_notes(&q, None, &[sh], Some(&[1]));
     assert!(
         only_tip.is_empty(),
         "height 1 does not touch the OP_TRUE script"
     );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.sample_reset_sh_posting_loads(),
+        0,
+        "an untouched subscription loads no posting list"
+    );
+    let again = restatus_notes(&q, None, &[sh], Some(&[1]));
+    assert!(again.is_empty());
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.sample_reset_block_touch_builds(),
+        1,
+        "every connection shares one touch set per block"
+    );
     let range = restatus_notes(&q, None, &[sh], Some(&[1, 0]));
     assert_eq!(range.len(), 1, "range must include the height-0 create");
+    // A height whose touch set cannot be read (no block at 7) could have
+    // touched any script, so every subscription is read again.
+    let unreadable = restatus_notes(&q, None, &[sh], Some(&[1, 7]));
+    assert_eq!(
+        unreadable.len(),
+        1,
+        "an unreadable touch set counted as untouched"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -903,7 +966,11 @@ async fn read_only_batch_completes_when_the_store_budget_is_one() {
     .clone();
     assert_eq!(reply.len(), 3, "{reply:?}");
 
-    let hold = q.api_read_budget().acquire_owned().await.expect("permit");
+    // Another surface holds the one permit.
+    let hold = q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
     let mut stalled = TcpStream::connect(handle.local_addr).await.unwrap();
     let mut line = serde_json::to_string(&items).unwrap();
     line.push('\n');
@@ -935,7 +1002,11 @@ fn subscription_restatus_waits_without_a_pool_thread() {
         let (dir, q) = tmp_store();
         q.set_api_read_budget(1);
         let q = Arc::new(q);
-        let hold = q.api_read_budget().acquire_owned().await.expect("permit");
+        // Another surface holds the one permit.
+        let hold = q
+            .api_read_budget()
+            .acquire(rbitcoin_query::ApiSurface::Rpc)
+            .await;
         let (_read, write) = tokio::io::duplex(256);
         let mut writer = ConnWrite::new(write, Duration::from_secs(2));
         let subs = HashSet::new();
@@ -1002,6 +1073,166 @@ fn at(trace: &[BatchStep], step: BatchStep) -> usize {
         .iter()
         .position(|s| *s == step)
         .unwrap_or_else(|| panic!("{step:?} missing from {trace:?}"))
+}
+
+/// A connection over a 64 KiB duplex to a store holding one transaction
+/// whose output script is `script` bytes, batched `window` reads at a time.
+/// Returns the client, the store dir, the transaction's id hex, and the
+/// tip sender, which keeps the connection open.
+#[cfg(debug_assertions)]
+fn big_tx_conn(
+    script: usize,
+    window: usize,
+) -> (
+    BufReader<tokio::io::DuplexStream>,
+    rbitcoin_query::testutil::TempDir,
+    String,
+    broadcast::Sender<TipNotify>,
+) {
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = tmp_store();
+    let mut hash = [0u8; 32];
+    hash[0] = 0x46;
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: hash,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let mut txid = [0u8; 32];
+    txid[31] = 0xbb;
+    let ta = TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![0],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(1, vec![0x6a; script])],
+    };
+    q.connect_block(Height(0), &header, &[ta]).unwrap();
+    let params = ChainParams::regtest();
+    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    cfg.batch_window = window;
+    let (tip_tx, tip_rx) = broadcast::channel(4);
+    let (client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(handle_client(
+        server,
+        "127.0.0.1:9".parse().unwrap(),
+        Arc::new(q),
+        Arc::new(cfg),
+        Arc::new(params),
+        tip_rx,
+        None,
+        ElectrumStop::new(false),
+    ));
+    let mut shown = txid;
+    shown.reverse();
+    (
+        BufReader::new(client),
+        dir,
+        rbitcoin_primitives::hex_encode(shown),
+        tip_tx,
+    )
+}
+
+/// `n` `transaction.get` items for `txid_hex` as one batch line.
+fn tx_get_batch(txid_hex: &str, n: usize) -> String {
+    let items: Vec<Value> = (0..n)
+        .map(|id| json!({"jsonrpc":"2.0","id":id,"method":"blockchain.transaction.get","params":[txid_hex]}))
+        .collect();
+    let mut line = serde_json::to_string(&items).unwrap();
+    line.push('\n');
+    line
+}
+
+/// A batch whose client stops reading holds a bounded amount of finished
+/// replies. Four `transaction.get` reads of a transaction whose hex is
+/// larger than `BATCH_HELD_BYTES` run in a window of four while the client
+/// reads nothing: one reply is held, the others run again at their slots,
+/// and every slot still arrives, in order.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn stalled_batch_holds_bounded_reply_bytes() {
+    let (mut client, dir, txid_hex, _tip_tx) = big_tx_conn(600_000, 4);
+    let line = tx_get_batch(&txid_hex, 4);
+    let _ = take_batch_held_peak();
+    batch_trace_arm();
+    client.get_mut().write_all(line.as_bytes()).await.unwrap();
+    // Read nothing while the reads finish: the first slot's write stalls.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut reply))
+        .await
+        .expect("the batch reply")
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let ids: Vec<Value> = reply
+        .as_array()
+        .expect("one array")
+        .iter()
+        .map(|v| v["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(0), json!(1), json!(2), json!(3)]);
+    for slot in reply.as_array().unwrap() {
+        assert!(
+            slot["result"]
+                .as_str()
+                .is_some_and(|hex| hex.len() > BATCH_HELD_BYTES),
+            "each slot is the transaction"
+        );
+    }
+    let one = reply[0]["result"].as_str().unwrap().len() + 2;
+    let peak = take_batch_held_peak();
+    assert_eq!(peak, one, "one reply held at a time");
+    // The first reply to finish is held alone, so at most three run again.
+    let trace = batch_trace_snapshot();
+    let again = trace
+        .iter()
+        .filter(|s| matches!(s, BatchStep::Again(_)))
+        .count();
+    assert!((1..=3).contains(&again), "{trace:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Held reply bytes go down as slots are written: eight ~300 KB replies in a
+/// window of three, read as they come, never hold past `BATCH_HELD_BYTES`,
+/// so no read runs again.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn read_batch_releases_held_bytes_as_slots_are_written() {
+    let (mut client, dir, txid_hex, _tip_tx) = big_tx_conn(150_000, 3);
+    let line = tx_get_batch(&txid_hex, 8);
+    batch_trace_arm();
+    client.get_mut().write_all(line.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut reply))
+        .await
+        .expect("the batch reply")
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply.as_array().map(Vec::len), Some(8));
+    let trace = batch_trace_snapshot();
+    assert!(
+        !trace.iter().any(|s| matches!(s, BatchStep::Again(_))),
+        "three replies fit, so none ran again: {trace:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1826,6 +2057,11 @@ impl PoolPad {
 
 /// A one-block store and a pool, served on a connection with no subscription.
 async fn pool_pad() -> PoolPad {
+    pool_pad_with_idle(None).await
+}
+
+/// [`pool_pad`] with an optional idle read timeout.
+async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
@@ -1867,7 +2103,10 @@ async fn pool_pad() -> PoolPad {
     let q = Arc::new(q);
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
     let (tip_tx, tip_rx) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    if let Some(idle) = idle {
+        cfg.limits.idle_timeout = idle;
+    }
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(handle_client(
         server,
@@ -1898,6 +2137,68 @@ async fn held_pool_pad() -> PoolPad {
         .await;
     assert!(!first["result"].as_str().unwrap().is_empty(), "{first}");
     pad
+}
+
+/// A silent client that holds one scripthash subscription is closed at the
+/// idle timeout. The scripthash tick ends every select pass while the
+/// subscription exists; a fresh timeout per pass would restart the window
+/// forever.
+#[tokio::test]
+async fn silent_subscribed_client_is_closed_at_the_idle_timeout() {
+    let mut pad = pool_pad_with_idle(Some(Duration::from_millis(200))).await;
+    let sh = pad.sh.clone();
+    let first = pad
+        .call(1, "blockchain.scripthash.subscribe", json!([sh]))
+        .await;
+    assert!(first["result"].is_string(), "{first}");
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), pad.client.read_line(&mut line))
+        .await
+        .expect("a subscribed idle session must close within the idle timeout")
+        .unwrap();
+    assert_eq!(n, 0, "unexpected line: {line}");
+}
+
+/// A tip event half-way through the idle window does not restart it.
+#[tokio::test(start_paused = true)]
+async fn tip_event_keeps_the_idle_read_deadline() {
+    let (_dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let peer = "127.0.0.1:1".parse().unwrap();
+    let mut cfg = ElectrumConfig::for_params(peer, &params);
+    cfg.limits.idle_timeout = Duration::from_millis(100);
+    let (_client, server) = tokio::io::duplex(64);
+    let (tip_tx, tip_rx) = broadcast::channel(1);
+    let session = handle_client(
+        server,
+        peer,
+        Arc::new(q),
+        Arc::new(cfg),
+        Arc::new(params),
+        tip_rx,
+        None,
+        ElectrumStop::new(false),
+    );
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(125), session),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tip_tx
+                .send(TipNotify {
+                    height: 0,
+                    header_hex: "00".repeat(80),
+                    reorg_from_height: None,
+                })
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        result
+            .expect("the session outlived its idle deadline")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut,
+    );
 }
 
 /// Replace block 0 with one paying `0x00`, so the scripthash watermark ends
@@ -1957,6 +2258,233 @@ async fn ping_then_null_push(pad: &mut PoolPad, hold: rbitcoin_net::tx_relay::Te
     assert_eq!(push["method"], "blockchain.scripthash.subscribe", "{push}");
     assert_eq!(push["params"][0], json!(pad.sh), "{push}");
     assert_eq!(push["params"][1], Value::Null, "{push}");
+}
+
+fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 3] {
+    let mut txid = [0u8; 32];
+    txid[31] = 0xce;
+    let op = json!([rbitcoin_primitives::display_hash_hex(txid), 0]);
+    [
+        ("blockchain.scripthash.listunspent", json!([sh])),
+        ("blockchain.scripthash.get_balance", json!([sh])),
+        ("blockchain.outpoint.get_status", op),
+    ]
+}
+
+/// Every block connect holds the pool for a moment. A coin read that arrives
+/// then waits for the hold to end and answers, instead of failing about once
+/// per block (#2139).
+#[tokio::test]
+async fn coin_reads_wait_out_a_short_connect_hold() {
+    let mut pad = pool_pad().await;
+    let calls = coin_read_calls(&json!(pad.sh.clone()));
+    for (i, (method, params)) in calls.iter().enumerate() {
+        let mp = Arc::clone(&pad.mp);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let hold = mp.template_hold();
+            held_tx.send(()).unwrap();
+            // Until the read parks in its wait. A read that does not wait
+            // answers while the pool is held.
+            let t0 = std::time::Instant::now();
+            while mp.settle_waiters() == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(hold);
+        });
+        held_rx.recv().unwrap();
+        let r = pad.call(i as u32, method, params.clone()).await;
+        holder.join().unwrap();
+        assert!(r["error"].is_null(), "{method} across a hold: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A coin read with a trailing `asof:` answers from the block it names and
+/// never meets the pool, so a connect hold does not make it wait.
+#[tokio::test]
+async fn coin_reads_at_a_named_block_do_not_wait_out_a_hold() {
+    let mut pad = pool_pad().await;
+    pad.mp.set_settle_wait_max(Duration::from_secs(3));
+    let mut tip = [0u8; 32];
+    tip[0] = 0x44;
+    let asof = format!("asof:{}", rbitcoin_primitives::display_hash_hex(tip));
+    let sh = pad.sh.clone();
+    let mp = Arc::clone(&pad.mp);
+    for (i, method) in [
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_balance",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hold = mp.template_hold();
+        let t0 = std::time::Instant::now();
+        let r = pad.call(i as u32, method, json!([sh, asof])).await;
+        let took = t0.elapsed();
+        drop(hold);
+        assert!(r["error"].is_null(), "{method} asof across a hold: {r}");
+        assert!(
+            took < Duration::from_millis(1500),
+            "{method} asof waited out the hold: {took:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// While a connect, disconnect or reorg holds the pool, a coin whose spend
+/// is re-entering it would read unspent. A hold that outlasts the wait bound
+/// (zero here) refuses listunspent, balance and outpoint status until the
+/// pool settles, then they answer.
+#[tokio::test]
+async fn coin_reads_refuse_while_the_pool_is_held() {
+    let mut pad = pool_pad().await;
+    let calls = coin_read_calls(&json!(pad.sh.clone()));
+    let mp = Arc::clone(&pad.mp);
+    mp.set_settle_wait_max(std::time::Duration::ZERO);
+    let hold = mp.template_hold();
+    for (i, (method, params)) in calls.iter().enumerate() {
+        let r = pad.call(i as u32, method, params.clone()).await;
+        assert_eq!(
+            r["error"]["message"], "chain view moved",
+            "{method} while held: {r}"
+        );
+    }
+    drop(hold);
+    let unspent = pad.call(10, calls[0].0, calls[0].1.clone()).await;
+    assert_eq!(unspent["result"][0]["value"], 1, "{unspent}");
+    let bal = pad.call(11, calls[1].0, calls[1].1.clone()).await;
+    assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
+    let status = pad.call(12, calls[2].0, calls[2].1.clone()).await;
+    assert_eq!(status["result"]["spent"], false, "{status}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A block that connects while a balance read runs moves the settle
+/// generation, so that read is refused. The read samples again, pins the
+/// tip the connect left, and answers (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_across_a_connect_answers_at_the_new_tip() {
+    let mut pad = pool_pad().await;
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
+        drop(hold);
+        Ok(())
+    });
+    let sh = pad.sh.clone();
+    let bal = pad
+        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
+        .await;
+    assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
+    assert_eq!(bal["chain_tip_height"], 1, "{bal}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A reorg during a balance read kills its view and moves the settle
+/// generation. The read pins again only on a new sample: one more read, not
+/// first a re-read the stale sample refuses. A read with no tip move reads
+/// once (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
+    let mut pad = pool_pad().await;
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
+    let (_, original) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        let replaced = replace_block_1(q);
+        drop(hold);
+        replaced
+    });
+    let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    for _ in 0..2 {
+        let reads = Arc::clone(&reads);
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    let sh = pad.sh.clone();
+    for (id, reads_after) in [(1, 1), (2, 2)] {
+        let bal = pad
+            .call(id, "blockchain.scripthash.get_balance", json!([sh]))
+            .await;
+        assert_eq!(bal["result"]["confirmed"], 2, "{bal}");
+        let (_, replaced) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
+        assert_ne!(replaced.hash, original.hash, "block 1 was not replaced");
+        assert_eq!(
+            bal["chain_tip"],
+            rbitcoin_primitives::display_hash_hex(replaced.hash),
+            "{bal}"
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            reads_after,
+            "balance reads after the reorg"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A balance read that fails for another reason is not read again, even
+/// when a block connected during it moved the settle generation. Only a
+/// settle refusal earns the one retry (#2160).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn balance_read_error_across_a_connect_is_not_retried() {
+    let mut pad = pool_pad().await;
+    let mp = Arc::clone(&pad.mp);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        let hold = mp.template_hold();
+        pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
+        drop(hold);
+        Err("balance read failed".into())
+    });
+    let sh = pad.sh.clone();
+    let bal = pad
+        .call(1, "blockchain.scripthash.get_balance", json!([sh]))
+        .await;
+    assert_eq!(bal["error"]["message"], "balance read failed", "{bal}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// Electrum reads count against Electrum's ceiling of the store-read
+/// budget. With a budget of two and the other surfaces on, Electrum may hold
+/// one permit: with it held, a read waits although the budget has room, so
+/// Electrum clients alone never hold every permit; it answers once the
+/// permit is free.
+#[tokio::test]
+async fn electrum_reads_wait_at_their_ceiling_of_the_store_budget() {
+    use rbitcoin_query::ApiSurface::Electrum;
+
+    let mut pad = pool_pad().await;
+    pad.q.set_api_read_budget(2);
+    let budget = pad.q.api_read_budget();
+    assert_eq!(budget.ceil(Electrum), 1, "one short of a budget of two");
+    let held = budget.acquire(Electrum).await;
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"blockchain.scripthash.get_balance",
+        "params":[pad.sh.clone()]});
+    let mut line = serde_json::to_string(&req).unwrap();
+    line.push('\n');
+    pad.client
+        .get_mut()
+        .write_all(line.as_bytes())
+        .await
+        .unwrap();
+    let mut early = String::new();
+    let waited =
+        tokio::time::timeout(Duration::from_millis(300), pad.client.read_line(&mut early)).await;
+    assert!(waited.is_err(), "answered at the ceiling: {early}");
+    assert_eq!(budget.available(), 1, "the budget has room");
+    assert_eq!(budget.waiting(Electrum), 1);
+    drop(held);
+    let bal = pad.read().await;
+    assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
 /// A reorg holds the template mark until its disconnected txs are back in
@@ -2097,6 +2625,338 @@ async fn announce_pushes_only_subscribed_outpoints() {
     );
     let ping = pad.call(3, "server.ping", json!([])).await;
     assert_eq!(ping["id"], 3, "one push per subscribed outpoint: {ping}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+/// A new block restatuses only the subscribed outpoints it creates or
+/// spends. An outpoint the block does not touch gets no lookup and no push.
+#[tokio::test]
+async fn tip_pushes_only_outpoints_the_block_touches() {
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let mut pad = pool_pad().await;
+    let untouched = "11".repeat(32);
+    let mut cb1 = [0u8; 32];
+    cb1[0] = 0x71;
+    cb1[31] = 0xd1;
+    let created = {
+        let mut r = cb1;
+        r.reverse();
+        rbitcoin_primitives::hex_encode(r)
+    };
+    for (id, (hex, vout)) in [(untouched.clone(), 1), (created.clone(), 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let sub = pad
+            .call(
+                id as u32 + 1,
+                "blockchain.outpoint.subscribe",
+                json!([hex, vout]),
+            )
+            .await;
+        assert_eq!(sub["result"]["spent"], false, "{sub}");
+    }
+    let (fk0, rec0) = pad.q.header_at_height(Height(0)).unwrap().unwrap();
+    let merkle = rbitcoin_store::merkle_root_from_txids(&[cb1]);
+    let hash = rbitcoin_store::block_header_hash(1, &rec0.hash, &merkle, 2, 0x207fffff, 0);
+    let header = HeaderRecord {
+        prev_fk: fk0,
+        version: 1,
+        timestamp: 2,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let ta = TxApply {
+        tx: TxRecord {
+            txid: cb1,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![1, 1],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(1, vec![0x51])],
+    };
+    pad.q.connect_block(Height(1), &header, &[ta]).unwrap();
+    pad.tip_tx
+        .send(TipNotify {
+            height: 1,
+            header_hex: "00".repeat(80),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    let push = pad.read().await;
+    assert_eq!(push["method"], "blockchain.outpoint.subscribe", "{push}");
+    assert_eq!(push["params"][0], created, "{push}");
+    let ping = pad.call(9, "server.ping", json!([])).await;
+    assert_eq!(
+        ping["id"], 9,
+        "pushed an outpoint the block did not touch: {ping}"
+    );
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+#[cfg(debug_assertions)]
+/// The pool pad's block-0 coinbase txid, display hex, and fk.
+fn pad_genesis(q: &Query) -> ([u8; 32], String, Fk) {
+    let mut txid = [0u8; 32];
+    txid[31] = 0xce;
+    let mut r = txid;
+    r.reverse();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    (txid, rbitcoin_primitives::hex_encode(r), fk)
+}
+
+/// A coinbase tagged by `height` and `tag`, paying `0x51`.
+fn pad_coinbase(height: u32, tag: u8) -> rbitcoin_query::TxApply {
+    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&height.to_le_bytes());
+    txid[30] = tag;
+    txid[31] = 0xcb;
+    rbitcoin_query::TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![1, tag],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(1, vec![0x51])],
+    }
+}
+
+#[cfg(debug_assertions)]
+/// A spend of the pad's block-0 coinbase output 0.
+fn pad_genesis_spend(q: &Query) -> rbitcoin_query::TxApply {
+    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
+    let (prev_txid, _, create_fk) = pad_genesis(q);
+    let mut txid = [0u8; 32];
+    txid[0] = 0x5e;
+    rbitcoin_query::TxApply {
+        tx: TxRecord {
+            txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid,
+            parent: rbitcoin_store::InputParent::Prevout { create_fk, vout: 0 },
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(1, vec![0x52])],
+    }
+}
+
+/// Connect `txs` at `height` on the current tip. `tag` sets the nonce, so
+/// two blocks at one height differ.
+fn pad_block(q: &Query, height: u32, tag: u8, txs: &[rbitcoin_query::TxApply]) {
+    let (prev_fk, prev) = q.header_at_height(Height(height - 1)).unwrap().unwrap();
+    let txids: Vec<[u8; 32]> = txs.iter().map(|t| t.tx.txid).collect();
+    let merkle = rbitcoin_store::merkle_root_from_txids(&txids);
+    let nonce = u32::from(tag);
+    let ts = height + 1;
+    let hash = rbitcoin_store::block_header_hash(1, &prev.hash, &merkle, ts, 0x207fffff, nonce);
+    let header = rbitcoin_store::HeaderRecord {
+        prev_fk,
+        version: 1,
+        timestamp: ts,
+        bits: 0x207fffff,
+        nonce,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    q.connect_block(Height(height), &header, txs).unwrap();
+}
+
+fn pad_tip(pad: &PoolPad, height: u32, reorg_from_height: Option<u32>) {
+    pad.tip_tx
+        .send(TipNotify {
+            height,
+            header_hex: "00".repeat(80),
+            reorg_from_height,
+        })
+        .unwrap();
+}
+
+/// A lagged tip channel can hide a same-height reorg, so the lag itself
+/// restatuses every subscription before the queued tips push their headers.
+#[tokio::test]
+async fn tip_after_a_lag_restatuses_every_outpoint() {
+    let mut pad = pool_pad().await;
+    let untouched = "11".repeat(32);
+    let sub = pad
+        .call(1, "blockchain.outpoint.subscribe", json!([untouched, 1]))
+        .await;
+    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    pad.call(2, "blockchain.headers.subscribe", json!([])).await;
+    for h in 1..=5 {
+        pad_block(&pad.q, h, 0, &[pad_coinbase(h, 0)]);
+    }
+    pad.q.set_api_read_budget(1);
+    let held = pad
+        .q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
+    pad_tip(&pad, 1, None);
+    // The header push comes first; the touch read then waits on the permit.
+    let push = pad.read().await;
+    assert_eq!(push["params"][0]["height"], 1, "{push}");
+    // Five more than the handler has read: the lost one is the reorg.
+    pad_tip(&pad, 1, Some(1));
+    for h in 2..=5 {
+        pad_tip(&pad, h, None);
+    }
+    drop(held);
+    let push = pad.read().await;
+    assert_eq!(
+        push["method"], "blockchain.outpoint.subscribe",
+        "the lag skipped an untouched outpoint: {push}"
+    );
+    let push = pad.read().await;
+    assert_eq!(push["params"][0]["height"], 2, "{push}");
+    // The queued events are below the tip the lag restatused at: they push
+    // their headers and nothing else.
+    for h in 3..=5 {
+        let push = pad.read().await;
+        assert_eq!(push["params"][0]["height"], h, "{push}");
+    }
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+#[cfg(debug_assertions)]
+fn fail_read(_: &Query) -> Result<(), String> {
+    Err("armed".into())
+}
+
+/// A status read that fails at one tip is read again at the next, though
+/// the next block does not touch the outpoint and another outpoint was
+/// subscribed in between.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn failed_outpoint_read_is_retried_at_the_next_tip() {
+    let mut pad = pool_pad().await;
+    let (_, genesis, _) = pad_genesis(&pad.q);
+    let sub = pad
+        .call(
+            1,
+            "blockchain.outpoint.subscribe",
+            json!([genesis.clone(), 0]),
+        )
+        .await;
+    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    let spend = pad_genesis_spend(&pad.q);
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusStart, fail_read);
+    pad_tip(&pad, 1, None);
+    let ping = pad.call(2, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 2, "the failed read pushed: {ping}");
+    let other = pad
+        .call(
+            3,
+            "blockchain.outpoint.subscribe",
+            json!(["11".repeat(32), 1]),
+        )
+        .await;
+    assert_eq!(other["result"]["spent"], false, "{other}");
+    pad_block(&pad.q, 2, 0, &[pad_coinbase(2, 0)]);
+    pad_tip(&pad, 2, None);
+    // Both subscriptions are restatused, in no fixed order.
+    let mut lines = vec![pad.call(4, "server.ping", json!([])).await];
+    while lines.last().is_some_and(|l| l["id"] != 4) {
+        lines.push(pad.read().await);
+    }
+    let push = lines
+        .iter()
+        .find(|l| l["params"][0] == genesis)
+        .unwrap_or_else(|| panic!("no push for the failed read: {lines:?}"));
+    assert_eq!(push["method"], "blockchain.outpoint.subscribe", "{push}");
+    assert_eq!(push["params"][2]["spent"], true, "{push}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+#[cfg(debug_assertions)]
+fn replace_block_1(q: &Query) -> Result<(), String> {
+    q.disconnect_tip().map_err(|e| e.to_string())?;
+    pad_block(q, 1, 0xb0, &[pad_coinbase(1, 0xb0)]);
+    Ok(())
+}
+
+/// A touch set is the block whose header was read: its spends, not those of
+/// a block that replaced it before the set was built.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn touch_set_is_the_block_whose_header_was_read() {
+    let mut pad = pool_pad().await;
+    let (_, genesis, _) = pad_genesis(&pad.q);
+    let sub = pad
+        .call(
+            1,
+            "blockchain.outpoint.subscribe",
+            json!([genesis.clone(), 0]),
+        )
+        .await;
+    assert_eq!(sub["result"]["spent"], false, "{sub}");
+    let spend = pad_genesis_spend(&pad.q);
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::TouchHeader, replace_block_1);
+    pad_tip(&pad, 1, None);
+    let push = pad.call(2, "server.ping", json!([])).await;
+    assert_eq!(
+        push["method"], "blockchain.outpoint.subscribe",
+        "the block that spent the outpoint did not touch it: {push}"
+    );
+    assert_eq!(push["params"][0], genesis, "{push}");
+    let _ = std::fs::remove_dir_all(&pad.dir);
+}
+
+#[cfg(debug_assertions)]
+fn disconnect_spender(q: &Query) -> Result<(), String> {
+    q.disconnect_tip().map_err(|e| e.to_string())
+}
+
+/// A confirmed spender disconnected between the spender and height reads
+/// is not reported as a spend at height 0.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn spender_disconnected_mid_read_is_not_a_height_0_spend() {
+    let pad = pool_pad().await;
+    let (_, genesis, _) = pad_genesis(&pad.q);
+    let spend = pad_genesis_spend(&pad.q);
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0), spend]);
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusSpender, disconnect_spender);
+    let status = outpoint_status(&pad.q, None, &json!([genesis.clone(), 0])).unwrap();
+    assert_eq!(
+        status,
+        json!({"txid": genesis, "vout": 0, "spent": false}),
+        "a spend the chain no longer has"
+    );
     let _ = std::fs::remove_dir_all(&pad.dir);
 }
 
@@ -2456,6 +3316,63 @@ async fn broadcast_hex_cap_enforced() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Twenty-six members is over the package count. The refusal is the package
+/// error, with no mempool open.
+#[tokio::test]
+async fn package_over_the_count_is_refused_before_the_fee_walk() {
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    let tx = Transaction {
+        version: Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let hex = rbitcoin_primitives::hex_encode(serialize(&tx));
+    let members: Vec<_> = (0..26).map(|_| json!(hex.clone())).collect();
+    let (dir, q) = tmp_store();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &ChainParams::regtest());
+    let (handle, mut stream) = electrum_tcp_client(&Arc::new(q), cfg, None).await;
+    let err = electrum_tcp_call(
+        &mut stream,
+        "blockchain.transaction.broadcast_package",
+        json!([members]),
+    )
+    .await
+    .expect_err("26 members are over the package count");
+    assert!(err.contains("package too large"), "{err}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `blockchain.tweaks.subscribe` stream waits for its next wave as long
+/// as the read idle window, not the shorter write stall bound.
+#[tokio::test]
+async fn tweaks_wave_wait_uses_the_read_idle_window() {
+    let (_client, server) = tokio::io::duplex(1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let mut reader = LineReader::new(server_r, DEFAULT_MAX_LINE_BYTES);
+    let mut writer = rbitcoin_electrum::server::ConnWrite::new(server_w, Duration::from_millis(20))
+        .with_read_idle(Duration::from_secs(10));
+    let mut wave = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Err("slow wave".to_string())
+    });
+    let got = tweaks_wait_wave_or_ping(&mut reader, &mut writer, &mut wave)
+        .await
+        .expect("the wave is waited for, not timed out");
+    assert!(matches!(got, TweaksWait::Wave(Err(_))));
+}
+
 #[test]
 fn serve_limits_public_proxy_defaults() {
     let lim = ServeLimits::for_public_proxy();
@@ -2467,7 +3384,17 @@ fn serve_limits_public_proxy_defaults() {
     );
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("0.0.0.0:50001".parse().unwrap(), &params);
-    assert_eq!(cfg.limits, lim);
+    assert_eq!(
+        cfg.limits,
+        ServeLimits {
+            idle_timeout: Duration::from_secs(DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS),
+            ..lim
+        }
+    );
+    assert_eq!(
+        cfg.write_stall,
+        Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+    );
     assert_eq!(cfg.max_connections(), DEFAULT_MAX_CONNECTIONS);
     assert_eq!(cfg.max_line_bytes(), DEFAULT_MAX_LINE_BYTES);
 }
@@ -3211,6 +4138,57 @@ async fn sp_timestamp_start_finds_a_payment_older_than_one_chunk() {
     );
 }
 
+/// A scan that keeps producing steps past one idle window is not closed
+/// mid-history: each step is the subscribe's response, so it restarts the
+/// window. A deadline armed once for the request would cut the history.
+#[tokio::test(start_paused = true)]
+async fn sp_scan_steps_outlive_the_idle_window() {
+    use crate::silent_scan::SpChain;
+    use rbitcoin_query::ApiSurface::{Electrum, Rest, Rpc};
+
+    let chain = SpChain::new("el-sp-idle", 3, &[]);
+    // Two permits: the subscribe's start read and one scan step at a time.
+    // The test holds both after the reply, so each release runs one step.
+    chain.q.set_api_read_budget(2);
+    let budget = chain.q.api_read_budget();
+    let mut held = budget.acquire(Rpc).await;
+    let mut cfg = sp_cfg();
+    cfg.sp_scan_chunk = 1;
+    cfg.limits.idle_timeout = Duration::from_millis(800);
+    let mut s = sp_session_with(&chain.q, cfg, SP_STALL_BUF);
+    s.send
+        .write_all(sp_subscribe_line(1, chain.sub(json!(0))).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), s.client.fill_buf())
+        .await
+        .unwrap()
+        .unwrap();
+    let other = budget.try_acquire(Rest).unwrap();
+    let reply = sp_next_line(&mut s.client).await;
+    sp_accepted(&reply);
+    // Every release lets one step through well inside the idle window, but
+    // the four together outlast it.
+    let pace_steps = async {
+        let queued_by = Instant::now() + Duration::from_secs(20);
+        for _ in 0..4 {
+            while budget.waiting(Electrum) == 0 {
+                assert!(Instant::now() < queued_by);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(held);
+            held = budget.acquire(Rpc).await;
+        }
+        drop((held, other));
+    };
+    let ((), (history, progress)) =
+        tokio::join!(pace_steps, sp_read_history(&mut s.client, &reply["result"]));
+    assert!(history.is_empty(), "{history:?}");
+    assert_eq!(progress.last().copied(), Some(1.0), "{progress:?}");
+    s.assert_quiet(2).await;
+}
+
 /// A block connected while the history is scanned is part of the history.
 /// Its tip event reached a session that had no live subscription yet.
 #[tokio::test]
@@ -3249,6 +4227,106 @@ async fn sp_scan_stops_when_the_session_drops_it() {
             .ask(&[sp_subscribe_line(2, chain.sub_for(1, json!(0)))])
             .await[0],
     );
+}
+
+/// One connection runs at most `MAX_SP_SCANS_PER_CONN` history scans; its
+/// other subscribes are accepted and wait for one of its slots. Two stalled
+/// clients with five and three addresses fit in six slots, where the first
+/// alone used to take five.
+#[tokio::test]
+async fn sp_scans_per_connection_leave_slots_for_others() {
+    let chain = sp_chain_paying_every_height("el-sp-per-conn", 15);
+    let cfg = sp_cfg_slots(6);
+    let mut one = sp_session_with(&chain.q, cfg.clone(), SP_STALL_BUF);
+    let lines: Vec<String> = (0..5u8)
+        .map(|w| sp_subscribe_line(u32::from(w) + 1, chain.sub_for(w, json!(0))))
+        .collect();
+    for reply in one.ask(&lines).await {
+        sp_accepted(&reply);
+    }
+    let mut two = sp_session_with(&chain.q, cfg, SP_STALL_BUF);
+    let lines: Vec<String> = (5..8u8)
+        .map(|w| sp_subscribe_line(u32::from(w) + 1, chain.sub_for(w, json!(0))))
+        .collect();
+    for reply in two.ask(&lines).await {
+        sp_accepted(&reply);
+    }
+}
+
+/// Subscribes that wait for a slot are scanned when the connection's
+/// earlier scans finish: five addresses on one reading client each get a
+/// whole history. Wallet 0, the one the chain pays, subscribes last, so its
+/// scan waits, and its history still holds every paid height.
+#[tokio::test]
+async fn sp_waiting_subscribes_scan_in_turn() {
+    let chain = sp_chain_paying_every_height("el-sp-turns", 15);
+    let mut s = sp_session_with(&chain.q, sp_cfg_slots(32), 1 << 16);
+    let lines: Vec<String> = [1u8, 2, 3, 4, 0]
+        .iter()
+        .enumerate()
+        .map(|(i, w)| sp_subscribe_line(i as u32 + 1, chain.sub_for(*w, json!(0))))
+        .collect();
+    let replies = s.ask(&lines).await;
+    let paid_sub = replies[4]["result"].clone();
+    let mut open: Vec<Value> = replies
+        .iter()
+        .map(|r| {
+            sp_accepted(r);
+            r["result"].clone()
+        })
+        .collect();
+    let mut paid = Vec::new();
+    while !open.is_empty() {
+        let note = sp_next_line(&mut s.client).await;
+        let params = note["params"].as_array().expect("positional note");
+        let history = params[2].as_array().expect("history");
+        if params[0] == paid_sub {
+            paid.extend(history.iter().cloned());
+        } else {
+            assert!(history.is_empty(), "only wallet 0 is paid: {note}");
+        }
+        if params[1].as_f64() == Some(1.0) {
+            open.retain(|sub| sub != &params[0]);
+        }
+    }
+    assert_eq!(sp_heights(&paid), (0..=15).collect::<Vec<u64>>());
+}
+
+/// A waiting subscribe is a subscription: subscribing its address again
+/// keeps the earlier start, and unsubscribing it means it is never scanned.
+#[tokio::test]
+async fn sp_waiting_subscribe_keeps_its_start_and_can_be_dropped() {
+    let chain = sp_chain_paying_every_height("el-sp-wait-edit", 15);
+    let mut s = sp_session_with(&chain.q, sp_cfg_slots(32), 1 << 16);
+    let mut lines: Vec<String> = (0..5u8)
+        .map(|w| sp_subscribe_line(u32::from(w) + 1, chain.sub_for(w, json!(0))))
+        .collect();
+    // Wallets 3 and 4 wait. Wallet 3 again with a later start; wallet 4 gone.
+    lines.push(sp_subscribe_line(6, chain.sub_for(3, json!(5))));
+    lines.push(sp_unsubscribe_line(7, chain.sub_for(4, json!(0))));
+    let replies = s.ask(&lines).await;
+    assert_eq!(
+        replies[5]["result"]["start_height"], 0,
+        "the waiting subscription keeps its start: {}",
+        replies[5]
+    );
+    let dropped = replies[4]["result"].clone();
+    let mut open: Vec<Value> = replies[..4].iter().map(|r| r["result"].clone()).collect();
+    while !open.is_empty() {
+        let note = sp_next_line(&mut s.client).await;
+        let params = note["params"].as_array().expect("positional note");
+        assert_ne!(
+            params[0], dropped,
+            "an unsubscribed waiting address scanned"
+        );
+        if params[1].as_f64() == Some(1.0) {
+            open.retain(|sub| sub != &params[0]);
+        }
+    }
+    // Wallet 4 has no payments: its only note would be its last.
+    let mut line = String::new();
+    let late = tokio::time::timeout(Duration::from_secs(3), s.client.read_line(&mut line)).await;
+    assert!(late.is_err(), "a note after the histories: {line}");
 }
 
 /// History scans are capped across connections. A subscribe past the cap is
@@ -3979,6 +5057,212 @@ async fn sp_reorg_to_a_lower_tip_rewinds_the_scan() {
     s.assert_quiet(3).await;
 }
 
+/// A lagged tip channel can drop a reorg. The last tip the session handled
+/// is no longer on the chain, so the session treats the lag as a reorg below
+/// its live subscriptions and scans again: height 9's payment, already sent,
+/// is sent again from the new chain.
+#[tokio::test]
+async fn sp_lagged_tip_events_rescan_below_a_replaced_tip() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-lag", 10, &[9]);
+    let mut s = sp_session(&chain.q);
+    let reply = s.ask(&[sp_subscribe_line(1, chain.sub(json!(0)))]).await;
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(sp_heights(&history), [9]);
+
+    // A tip at 10 whose block the chain no longer holds.
+    let mut gone = chain.q.wire_header_at_height(Height(10)).unwrap();
+    gone.nonce = gone.nonce.wrapping_add(1);
+    s.tip_tx
+        .send(TipNotify {
+            height: 10,
+            header_hex: header_hex(&gone),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    s.assert_quiet(2).await;
+
+    // More events than the channel holds, all at the real tip. The session
+    // only sees the lag, and its last tip is no longer on the chain.
+    let tip = TipNotify {
+        height: 10,
+        header_hex: header_hex(&chain.q.wire_header_at_height(Height(10)).unwrap()),
+        reorg_from_height: None,
+    };
+    for _ in 0..12 {
+        s.tip_tx.send(tip.clone()).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [9],
+        "the lag rescans below the lost tip"
+    );
+    s.assert_quiet(2).await;
+
+    // The last tip handled is the real one now: another lag only extended
+    // it, and nothing is scanned again.
+    for _ in 0..12 {
+        s.tip_tx.send(tip.clone()).unwrap();
+    }
+    s.assert_quiet(3).await;
+
+    // An older event does not lower the mark. The tip at 10 is replaced
+    // again, then a late event for 5 (still on the chain) arrives: the next
+    // lag still tests 10 and rescans.
+    s.tip_tx
+        .send(TipNotify {
+            height: 10,
+            header_hex: header_hex(&gone),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    s.assert_quiet(4).await;
+    let mut lower = tip.clone();
+    lower.height = 5;
+    lower.header_hex = header_hex(&chain.q.wire_header_at_height(Height(5)).unwrap());
+    s.tip_tx.send(lower).unwrap();
+    s.assert_quiet(5).await;
+    for _ in 0..12 {
+        s.tip_tx.send(tip.clone()).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [9],
+        "a lag after an older event rescans"
+    );
+}
+
+/// When the replaced tip's header is still stored, a lag rescans from its
+/// real fork, not from a guess six blocks down: the payment at 5, below
+/// the fork at 7, is not sent again.
+#[tokio::test]
+async fn sp_lag_rescans_from_the_stored_fork_of_a_replaced_tip() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-lag-fork", 10, &[5, 9]);
+    let mut s = sp_session(&chain.q);
+    let reply = s.ask(&[sp_subscribe_line(1, chain.sub(json!(0)))]).await;
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(sp_heights(&history), [5, 9]);
+
+    // A stale tip at 8 on top of 7, stored as a disconnected block's header.
+    use bitcoin::hashes::Hash;
+    let (fk7, _) = chain.q.header_at_height(Height(7)).unwrap().unwrap();
+    let mut stale = chain.q.wire_header_at_height(Height(8)).unwrap();
+    stale.nonce = stale.nonce.wrapping_add(1);
+    chain
+        .q
+        .put_header(&rbitcoin_store::HeaderRecord {
+            prev_fk: fk7,
+            version: stale.version.to_consensus(),
+            timestamp: stale.time,
+            bits: stale.bits.to_consensus(),
+            nonce: stale.nonce,
+            merkle_root: stale.merkle_root.to_byte_array(),
+            hash: stale.block_hash().to_byte_array(),
+            size: 0,
+            weight: 0,
+        })
+        .unwrap();
+    s.tip_tx
+        .send(TipNotify {
+            height: 8,
+            header_hex: header_hex(&stale),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    s.assert_quiet(2).await;
+    let tip = TipNotify {
+        height: 10,
+        header_hex: header_hex(&chain.q.wire_header_at_height(Height(10)).unwrap()),
+        reorg_from_height: None,
+    };
+    for _ in 0..12 {
+        s.tip_tx.send(tip.clone()).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [9],
+        "the rescan starts above the fork at 7"
+    );
+    s.assert_quiet(3).await;
+}
+
+/// A live subscription can scan past the last tip event the session handled
+/// (its history scan reads the store's tip). A lag whose last handled tip is
+/// still on the chain did not check the heights above it, so those are
+/// scanned again: a reorg there may be among the lost events.
+#[tokio::test]
+async fn sp_lag_rescans_above_the_last_handled_tip() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-lag-above", 10, &[9]);
+    let mut s = sp_session(&chain.q);
+    let reply = s.ask(&[sp_subscribe_line(1, chain.sub(json!(0)))]).await;
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(sp_heights(&history), [9]);
+
+    // The session handles a tip event for 5, below what the scan reached.
+    let at = |h: u32| TipNotify {
+        height: h,
+        header_hex: header_hex(&chain.q.wire_header_at_height(Height(h)).unwrap()),
+        reorg_from_height: None,
+    };
+    s.tip_tx.send(at(5)).unwrap();
+    s.assert_quiet(2).await;
+    for _ in 0..12 {
+        s.tip_tx.send(at(5)).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [9],
+        "heights above the last tip are scanned again"
+    );
+    s.assert_quiet(3).await;
+}
+
+/// A running scan reads ahead of the steps the session has taken, past the
+/// last tip event it handled. A lag can hide a reorg of those heights while
+/// that tip stays on the chain, so the scan reads them again: height 9's
+/// payment, which only the new chain has, is sent.
+#[tokio::test]
+async fn sp_lag_restarts_a_scan_that_read_past_the_last_handled_tip() {
+    let paid: Vec<u32> = (0..=8).collect();
+    let mut chain = crate::silent_scan::SpChain::new("el-sp-lag-scan", 10, &paid);
+    let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), SP_STALL_BUF);
+    let at = |q: &Query, h: u32| TipNotify {
+        height: h,
+        header_hex: header_hex(&q.wire_header_at_height(Height(h)).unwrap()),
+        reorg_from_height: None,
+    };
+    s.tip_tx.send(at(&chain.q, 5)).unwrap();
+    s.assert_quiet(2).await;
+
+    let reply = s
+        .ask(&[sp_subscribe_line(1, chain.sub(json!("0-10")))])
+        .await;
+    // The session stalls writing the first step's note. The scan has the
+    // next step queued and has read heights 8 to 10 from the old chain.
+    s.stall_in_first_note().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    chain.rewind(9);
+    chain.extend(10, &[9]);
+    for _ in 0..12 {
+        s.tip_tx.send(at(&chain.q, 10)).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        (0..=9).collect::<Vec<u64>>(),
+        "the scan reads heights 9 and 10 again from the new chain"
+    );
+}
+
 /// A range scan cut short by a reorg ends at the new tip. Blocks that
 /// connect inside the range before that scan finishes had no live
 /// subscription to notify, so the finishing step reads them.
@@ -4189,7 +5473,7 @@ async fn stalled_scripthash_push_ends_the_connection() {
         },
     };
     let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    cfg.limits.idle_timeout = std::time::Duration::from_millis(80);
+    cfg.write_stall = std::time::Duration::from_millis(80);
     let (tip_tx, tip_rx) = tokio::sync::broadcast::channel(1);
     let stop = ElectrumStop::new(false);
     let task = tokio::spawn(handle_client(
@@ -4433,4 +5717,30 @@ async fn panicked_electrum_disconnect_logs_at_warn() {
         .collect();
     rbitcoin_log::capture_logs(false);
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
+}
+
+#[tokio::test]
+async fn transaction_get_unknown_txid_reports_core_not_found() {
+    let (dir, q) = tmp_store();
+    let q = Arc::new(q);
+    let params = ChainParams::regtest();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let (handle, mut stream) = electrum_tcp_client(&q, cfg, None).await;
+    let missing = "2222222222222222222222222222222222222222222222222222222222222222";
+    let reply = electrum_tcp_rpc(
+        &mut stream,
+        1,
+        "blockchain.transaction.get",
+        json!([missing, true]),
+    )
+    .await;
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["code"], 2);
+    assert_eq!(
+        reply["error"]["message"],
+        "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

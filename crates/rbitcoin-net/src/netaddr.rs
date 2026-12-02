@@ -1,8 +1,8 @@
 //! BIP155-capable peer identity: clearnet [`SocketAddr`] and Tor v3 onion.
 
 use crate::error::NetError;
+use crate::sha3_256::sha3_256;
 use bitcoin::p2p::address::{AddrV2, AddrV2Message};
-use sha3::{Digest, Sha3_256};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -609,11 +609,11 @@ pub fn strip_onion_suffix(host: &str) -> Option<&str> {
 
 #[doc(hidden)]
 pub fn onion_checksum(pk: &[u8; 32]) -> [u8; 2] {
-    let mut h = Sha3_256::new();
-    h.update(b".onion checksum");
-    h.update(pk);
-    h.update([ONION_VERSION]);
-    let d = h.finalize();
+    let mut msg = [0u8; 15 + 32 + 1];
+    msg[..15].copy_from_slice(b".onion checksum");
+    msg[15..47].copy_from_slice(pk);
+    msg[47] = ONION_VERSION;
+    let d = sha3_256(&msg);
     [d[0], d[1]]
 }
 

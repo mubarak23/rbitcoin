@@ -1,12 +1,18 @@
 //! TCP listen sockets for every server (P2P, RPC, Electrum, Esplora, health, SV2).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 
 use tokio::net::{TcpListener, TcpSocket};
 
 /// `listen(2)` backlog: what `tokio::net::TcpListener::bind` passed.
 const BACKLOG: u32 = 128;
+
+/// Whether an IPv6 wildcard TCP listener also covers IPv4 addresses.
+pub fn ipv6_wildcard_accepts_ipv4() -> io::Result<bool> {
+    let socket = listener_socket(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+    Ok(!socket2::SockRef::from(&socket).only_v6()?)
+}
 
 /// Bind and listen on `addr`. Must run inside a tokio runtime.
 pub fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -25,20 +31,24 @@ pub enum ListenStep {
 /// [`bind_tcp`], with the call that failed.
 pub fn bind_tcp_step(addr: SocketAddr) -> Result<TcpListener, (ListenStep, io::Error)> {
     let at = |step| move |e| (step, e);
+    let socket = listener_socket(addr).map_err(at(ListenStep::Socket))?;
+    socket.bind(addr).map_err(at(ListenStep::Bind))?;
+    socket.listen(BACKLOG).map_err(at(ListenStep::Listen))
+}
+
+fn listener_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
-    }
-    .map_err(at(ListenStep::Socket))?;
+    }?;
     // Windows SO_REUSEADDR lets another process bind the port and take its
     // connections; claim it outright (Core #36169, #36305).
     #[cfg(windows)]
-    set_exclusive_addr_use(&socket).map_err(at(ListenStep::Socket))?;
+    set_exclusive_addr_use(&socket)?;
     // Rebind a port still in TIME_WAIT after a restart.
     #[cfg(not(windows))]
-    socket.set_reuseaddr(true).map_err(at(ListenStep::Socket))?;
-    socket.bind(addr).map_err(at(ListenStep::Bind))?;
-    socket.listen(BACKLOG).map_err(at(ListenStep::Listen))
+    socket.set_reuseaddr(true)?;
+    Ok(socket)
 }
 
 // WinSock SO_EXCLUSIVEADDRUSE; the Linux suite never compiles this call.

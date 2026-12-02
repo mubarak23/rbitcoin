@@ -19,15 +19,20 @@ Do not copy those facts here.
 
 ## Session worktree
 
-One `/tmp/rbtc-<session>` for the session. The next PR is `git switch -C`
-from current `origin/master`, not another worktree. Never commit the plan
-onto `master`. Worktrees share `origin`. Never `git remote set-url origin`.
+Work in the checkout you were given. Use `$PWD/target/dev` and push the
+topic branch with ordinary `git push`. The next PR is `git switch -C`
+from current `origin/master` in that tree, not a second worktree. Never
+commit the plan onto `master`. Worktrees share `origin`. Never
+`git remote set-url origin`.
 
-`rearden-grok[bot]`: per-session cargo target, identity, HTTPS
-`HEAD:<branch>` push, and session end are
-[`rearden-vm-HOST.md`](../../../rearden-vm-HOST.md). If you are not that
-identity, ignore that file. Use `$PWD/target/dev` and push the topic branch
-with ordinary `git push`.
+On the operator VM, disk limits and `rearden-grok[bot]` push are
+`~/.config/rbitcoin-grok/HOST.md` (not in this repo). That identity uses
+one `/tmp/rbtc-<session>` worktree and does not cargo in the Cursor
+checkout. If that file is absent, you are not on that VM.
+
+On a tight machine ([`TESTING.md`](../../../TESTING.md) Tight machines),
+local proof is targeted `cargo test -p` plus clippy, and CI runs the
+workspace suite.
 
 After merge, delete the topic branch only. Keep the session worktree until
 the session ends. Do not delete a branch that still has an open PR. Do not
@@ -43,7 +48,7 @@ worktree. Same **commands** as the required jobs, not the GitHub Actions
 | When | Run |
 |------|-----|
 | Inner loop (Red / Green) | Targeted `cargo test -p <crate> --test suite … -- --quiet`. `cargo check -p <crate>`. Not a workspace `--tests` after every edit |
-| After Green | `cargo test --workspace --quiet` |
+| After Green | `cargo test --workspace --quiet`. On a tight machine, targeted `-p` tests plus clippy; CI runs the workspace suite |
 | After Refactor, before commit | Local CI except coverage (below) |
 | Docs, comments, formatting only | Skip the suite. `cargo fmt` if rustfmt would touch the tree |
 | Core functional CI red | [core-functional skill](../core-functional/SKILL.md) |
@@ -65,9 +70,12 @@ cargo deny check
 ./scripts/hex-ratchet.sh
 ./scripts/src-test-modules.sh
 ./scripts/doc-attach.sh --base origin/master
+./scripts/unused-pub.sh
 cargo test --workspace --quiet
 ./scripts/ci-os-smoke.sh
 ```
+
+On a tight machine, drop the workspace-suite line. CI runs it.
 
 On macOS add `--features skip-flushes` to the workspace test, or flush
 contention times suites out ([`TESTING.md`](../../../TESTING.md)).
@@ -82,18 +90,18 @@ Coverage and native `windows` / `macos` stay GitHub Actions;
 
 ## Push and poll
 
-Required jobs: `qc`, `test`, `windows`, `macos`, `coverage`, `pread`, and
-`rust-forward`. `qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, deny, the
-script self-tests, then clippy, on one runner. `nixos-module-eval` waits for `qc` and `test` and runs beside `pread` and
-`rust-forward`. It does not gate `coverage`. It is not a Protected status
+Required jobs: `qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, and
+`toolchains`. `qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, unused-pub, deny, the
+script self-tests, then clippy, on one runner. `nixos-module-eval` waits for `qc` and runs beside `pread-release` and
+`toolchains`. It does not gate `coverage`. It is not a Protected status
 check until the ruleset names it. Poll with `--interest nixos-module-eval`.
 `macos-test` (the workspace suite on `macos-26` with `--features skip-flushes`)
 starts with the other jobs and is not a required check either. Poll with
 `--interest macos-test`.
-`pread` is GitHub Actions only:
-`RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query` after
-`qc` and `test`, in parallel with `coverage`. `rust-forward` is the same
-wait: `cargo check --workspace --all-targets` on the channel in
+`pread-release` is GitHub Actions only:
+`RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query`, then
+`cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,
+then `cargo check --workspace --all-targets` on the channel in
 `rust-forward.toml`. Do not run either in the local gate list. The `test`
 job leaves `RBITCOIN_IO` unset and stays on rustc 1.95. Mutants run nightly
 with workspace tests (`mutants.yml`); they are not a required check.
@@ -112,7 +120,7 @@ Label `nixos-module-runtime` when the NixOS module VM test should run (not
 eval). Poll with `--interest nixos-module-runtime`. It is not a required
 check.
 
-Bot fetch and push: [`rearden-vm-HOST.md`](../../../rearden-vm-HOST.md).
+Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 
 Pull-request and review text follows
 [`CONTRIBUTING.md`](../../../CONTRIBUTING.md#issues-and-reviews).
@@ -146,8 +154,8 @@ gh run view <run-id> --repo rbitcoin-org/rbitcoin --job <job-id> --log-failed
 `mergeStateStatus` is `DIRTY` (or `BEHIND` when the branch is not on current
 `origin/master`), required `test` CI does not start. Rebase onto
 `origin/master`, lease-force the topic branch, then poll. Do not `gh run rerun`
-to wake jobs that never queued. Bot lease-force:
-[`rearden-vm-HOST.md`](../../../rearden-vm-HOST.md).
+to wake jobs that never queued. Bot lease-force is
+`~/.config/rbitcoin-grok/HOST.md` on the operator VM.
 
 | Rule | Detail |
 |------|--------|
@@ -174,7 +182,7 @@ gh run rerun <run-id> --failed
 
 If the API rejects, amend the tip (no empty commit) and lease-force the
 topic branch only. Bot lease-force is
-[`rearden-vm-HOST.md`](../../../rearden-vm-HOST.md).
+`~/.config/rbitcoin-grok/HOST.md` on the operator VM.
 
 If CI `coverage` fails, add a pin and push. Floor: [`TESTING.md`](../../../TESTING.md).
 

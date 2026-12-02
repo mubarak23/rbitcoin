@@ -10,6 +10,8 @@ mod flush;
 #[cfg(loom)]
 mod seq;
 #[cfg(loom)]
+mod sh_dirty;
+#[cfg(loom)]
 mod utxo;
 
 #[cfg(not(loom))]

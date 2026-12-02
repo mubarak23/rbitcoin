@@ -7,9 +7,21 @@ use crate::array_table::{
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::hashhead::HeadScale;
+use crate::page_guard;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use rbitcoin_primitives::{Fk, Height, TableKind};
+use std::fs::File;
 use std::path::Path;
+use std::sync::Mutex;
+
+const CONFIRMED_BODY_AHEAD: &str =
+    "confirmed.body.ahead is a legacy page image; this open does not restore it";
+const HEADER_TXS_FIRST_AHEAD: &str =
+    "header_txs_first.body.ahead is a legacy page image; this open does not restore it";
+const HEADER_TXS_COUNT_AHEAD: &str =
+    "header_txs_count.body.ahead is a legacy page image; this open does not restore it";
+const HEADER_TXS_SPLIT_TIERS: &str =
+    "header_txs_first and header_txs_count lengths straddle the in-RAM cap; reindex";
 
 /// Best-chain height → header fk. Length = tip_height + 1 when non-empty.
 pub struct ConfirmedTable {
@@ -24,8 +36,13 @@ impl ConfirmedTable {
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        let path = dir.join("confirmed.body");
+        crate::file::refuse_if_present(&dir.join("confirmed.body.ahead"), CONFIRMED_BODY_AHEAD)?;
+        // Every flush rewrites page 0 (the length) and the block that holds
+        // the previous tip. A torn one comes back from the synced image.
+        page_guard::restore_store_group(dir, page_guard::CLASS_C_MARK)?;
         Ok(Self {
-            arr: ArrayTable::open(dir.join("confirmed.body"), TableKind::Confirmed)?,
+            arr: ArrayTable::open(path, TableKind::Confirmed)?,
         })
     }
 
@@ -103,8 +120,9 @@ impl ConfirmedTable {
 
     /// Drop a trailing run of null header fks (HWM ahead of last real tip).
     ///
-    /// Returns how many slots were removed. Mid-array holes are left for
-    /// [`Store::revalidate_tip_window_n`] to shrink to last good.
+    /// Returns how many slots were removed. Store open already cut a hole in
+    /// the block that holds the sealed tip and refused any other mid-array
+    /// hole (`integrity::cut_or_refuse_confirmed_hole`).
     pub fn trim_trailing_nulls(&self, write: &ClassCWrite) -> Result<u64, StoreError> {
         let n = self.arr.len();
         if n == 0 {
@@ -137,12 +155,10 @@ impl ConfirmedTable {
         }
     }
 
+    /// Write the synced image of the pages this flush rewrites, then the
+    /// payload, then drop the image.
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.arr.flush()
-    }
-
-    pub fn flush_async(&self) -> Result<(), StoreError> {
-        self.arr.flush_async()
+        flush_class_c_tables(&[&self.arr])
     }
 }
 
@@ -207,6 +223,7 @@ impl StrongTxTable {
                 "strong_tx open chunk is not whole words",
             ));
         }
+        page_guard::restore_store_group(dir, page_guard::CLASS_C_MARK)?;
         let bits = TableFile::open(dir.join("strong_tx.body"), TableKind::StrongTx)?;
         let body = bits.logical_len().saturating_sub(FILE_HEADER_LEN as u64);
         let table = ArrayTable::bit_image(bits, body, strong_bit_reserve_bytes(scale))?;
@@ -292,7 +309,7 @@ impl StrongTxTable {
 
     #[doc(hidden)]
     pub fn mark_dirty_bit(&self, bit: u64) {
-        let _ = self.table.unstored_from.fetch_min(bit, Ordering::AcqRel);
+        self.table.note_unstored(bit);
     }
 
     #[doc(hidden)]
@@ -500,10 +517,10 @@ impl StrongTxTable {
         Ok(ones == u64::from(count))
     }
 
-    /// Persist dirty L2 bit image by reading live bytes. The unstored mark
-    /// clears only after the length publish succeeds.
+    /// Persist the dirty L2 bit image the grouped flush read while stores
+    /// were excluded. The unstored mark clears only after the group mark is gone.
     pub fn flush_dirty(&self) -> Result<(), StoreError> {
-        self.table.flush_dirty()
+        flush_class_c_tables(&[&self.table])
     }
 
     /// Same flush as [`ArrayTable::flush_dirty_between`]. The hook sees this
@@ -521,11 +538,7 @@ impl StrongTxTable {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.table.flush()
-    }
-
-    pub fn flush_async(&self) -> Result<(), StoreError> {
-        self.table.flush_async()
+        flush_class_c_tables(&[&self.table])
     }
 }
 
@@ -535,7 +548,9 @@ impl StrongTxTable {
 /// `count.body[header_fk-1]` is the tx count (0 = no body).
 ///
 /// `put_range`, `put_lists_batch`, `put_ranges_batch`, and `clear_body` store
-/// the first column, then the count, under one pair counter. If the count
+/// the first column, then the count, under one pair counter. An fd-only pair
+/// is durable when the put returns, so a range that names new creates goes
+/// through [`crate::store::Store::put_header_ranges`], which syncs Class A first. If the count
 /// store returns an error, `get_range` can accept the new first with the
 /// previous count once the call returns.
 pub struct HeaderTxsTable {
@@ -543,6 +558,97 @@ pub struct HeaderTxsTable {
     pub count: ArrayTable,
     /// One counter for a header's `(first, count)` pair.
     seq: AtomicU64,
+    /// Serializes a write with the sidecar+flush pair. A sidecar must describe
+    /// exactly the slots the following flush writes.
+    write: Mutex<()>,
+}
+
+#[cfg(debug_assertions)]
+static FAIL_AHEAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[cfg(debug_assertions)]
+static FAIL_AFTER_FIRST: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[cfg(debug_assertions)]
+static FAIL_AFTER_PAYLOAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Leave the next Class C group mark for `path` behind and fail before the
+/// payload flush, as a power cut would.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_array_flush_after_ahead(path: &Path) {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+/// Fail after `first` is durable and before `count` is written.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_header_txs_flush_after_first(path: &Path) {
+    FAIL_AFTER_FIRST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+static FAIL_FD_BEFORE_LIVE: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Fail the next fd-only write of `path` after its mark is armed and just
+/// before its live bytes, as a power cut would.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_fd_write_before_live(path: &Path) {
+    FAIL_FD_BEFORE_LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn take_fail_fd_before_live(path: &Path) -> bool {
+    FAIL_FD_BEFORE_LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+/// Fail after the payload flush of `path`, before the sidecars are removed.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_array_flush_after_payload(path: &Path) {
+    FAIL_AFTER_PAYLOAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_ahead(path: &Path) -> bool {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_after_first(path: &Path) -> bool {
+    FAIL_AFTER_FIRST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_after_payload(path: &Path) -> bool {
+    FAIL_AFTER_PAYLOAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
 }
 
 impl HeaderTxsTable {
@@ -551,14 +657,34 @@ impl HeaderTxsTable {
             first: ArrayTable::create(dir.join("header_txs_first.body"), TableKind::ArrayLink)?,
             count: ArrayTable::create(dir.join("header_txs_count.body"), TableKind::ArrayLink)?,
             seq: AtomicU64::new(0),
+            write: Mutex::new(()),
         })
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        crate::file::refuse_if_present(
+            &dir.join("header_txs_first.body.ahead"),
+            HEADER_TXS_FIRST_AHEAD,
+        )?;
+        crate::file::refuse_if_present(
+            &dir.join("header_txs_count.body.ahead"),
+            HEADER_TXS_COUNT_AHEAD,
+        )?;
+        // One mark images first and count together, so a crash cannot leave
+        // the pair split. Restore before any slot read.
+        page_guard::restore_store_group(dir, page_guard::CLASS_C_MARK)?;
+        let first = ArrayTable::open(dir.join("header_txs_first.body"), TableKind::ArrayLink)?;
+        let count = ArrayTable::open(dir.join("header_txs_count.body"), TableKind::ArrayLink)?;
+        // Each column picks its tier from its own length. Only a both-fd pair
+        // writes under one mark, so a pair on two tiers could tear a row.
+        if first.is_fd_only() != count.is_fd_only() {
+            return Err(StoreError::Corrupt(HEADER_TXS_SPLIT_TIERS));
+        }
         Ok(Self {
-            first: ArrayTable::open(dir.join("header_txs_first.body"), TableKind::ArrayLink)?,
-            count: ArrayTable::open(dir.join("header_txs_count.body"), TableKind::ArrayLink)?,
+            first,
+            count,
             seq: AtomicU64::new(0),
+            write: Mutex::new(()),
         })
     }
 
@@ -603,7 +729,17 @@ impl HeaderTxsTable {
         if first_tx_fk.is_null() || n == 0 {
             return Err(StoreError::InvalidFk);
         }
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _pair = seq_odd(&self.seq);
+        if self.fd_pair() {
+            return ArrayTable::write_fd_pair(
+                &self.first,
+                &[(id - 1, first_tx_fk.0)],
+                &self.count,
+                &[(id - 1, u64::from(n))],
+                true,
+            );
+        }
         self.first.set_zero_gap(write, id - 1, first_tx_fk.0)?;
         self.count.set_zero_gap(write, id - 1, u64::from(n))?;
         Ok(())
@@ -626,7 +762,17 @@ impl HeaderTxsTable {
             first_pairs.push((id - 1, first.0));
             count_pairs.push((id - 1, u64::from(n)));
         }
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _pair = seq_odd(&self.seq);
+        if self.fd_pair() {
+            return ArrayTable::write_fd_pair(
+                &self.first,
+                &first_pairs,
+                &self.count,
+                &count_pairs,
+                true,
+            );
+        }
         self.first.set_many_zero_gap(write, &first_pairs)?;
         self.count.set_many_zero_gap(write, &count_pairs)?;
         Ok(())
@@ -651,10 +797,33 @@ impl HeaderTxsTable {
             first_pairs.push((id - 1, first_tx_fk.0));
             count_pairs.push((id - 1, u64::from(n)));
         }
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _pair = seq_odd(&self.seq);
+        if self.fd_pair() {
+            return ArrayTable::write_fd_pair(
+                &self.first,
+                &first_pairs,
+                &self.count,
+                &count_pairs,
+                true,
+            );
+        }
         self.first.set_many_zero_gap(write, &first_pairs)?;
         self.count.set_many_zero_gap(write, &count_pairs)?;
         Ok(())
+    }
+
+    /// A failed fd pair write can leave `first` new and `count` old until
+    /// reopen restores its mark, so reads refuse until then.
+    fn refuse_failed_pair(&self) -> Result<(), StoreError> {
+        self.first.refuse_failed_class_c()?;
+        self.count.refuse_failed_class_c()
+    }
+
+    /// Both columns are fd-only, so a pair write needs one mark for both,
+    /// and the pair is durable when the write returns.
+    pub(crate) fn fd_pair(&self) -> bool {
+        self.first.is_fd_only() && self.count.is_fd_only()
     }
 
     pub fn get_range(&self, header_fk: Fk) -> Result<Option<(Fk, u32)>, StoreError> {
@@ -662,6 +831,12 @@ impl HeaderTxsTable {
         let mut failed = None;
         let pair = seq_read(&self.seq, || {
             failed = None;
+            // In the sample: a read waiting out a pair write that then
+            // failed must not accept the torn pair it left.
+            if let Err(e) = self.refuse_failed_pair() {
+                failed = Some(e);
+                return Some(None);
+            }
             if id > self.first.len() {
                 return Some(None);
             }
@@ -736,7 +911,12 @@ impl HeaderTxsTable {
         if idx >= self.first.len() {
             return Ok(false);
         }
+        let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _pair = seq_odd(&self.seq);
+        if self.fd_pair() {
+            ArrayTable::write_fd_pair(&self.first, &[(idx, 0)], &self.count, &[(idx, 0)], false)?;
+            return Ok(true);
+        }
         self.first.set(write, idx, 0)?;
         self.count.set(write, idx, 0)?;
         Ok(true)
@@ -745,20 +925,255 @@ impl HeaderTxsTable {
     /// Headers with a Class A body (`count > 0`). Full scan for status and startup
     /// (`archived_block_count`) only. Not a plan hot path: Class A never leads tip.
     pub fn count_bodies(&self) -> Result<u64, StoreError> {
+        self.refuse_failed_pair()?;
         (0..self.count.len()).try_fold(0u64, |total, i| {
             Ok(total + u64::from(self.count.get(i)? > 0))
         })
     }
 
-    pub fn flush(&self) -> Result<(), StoreError> {
-        self.first.flush()?;
-        self.count.flush()?;
-        Ok(())
+    /// Held across a grouped flush of `first` and `count`. Not reentrant.
+    pub(crate) fn write_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn flush_async(&self) -> Result<(), StoreError> {
-        self.first.flush_async()?;
-        self.count.flush_async()?;
-        Ok(())
+    /// True while another holder has the write lock. A test probe.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn write_lock_held(&self) -> bool {
+        matches!(
+            self.write.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
+
+    /// Watch this table's pair counter: [`Self::pair_read_saw_odd`] turns
+    /// true once a pair read waits on an odd generation. A test probe.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn watch_pair_reads(&self) {
+        crate::array_table::odd_read::watch(&self.seq);
+    }
+
+    /// True once a pair read saw the watched counter odd. A test probe.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn pair_read_saw_odd(&self) -> bool {
+        crate::array_table::odd_read::seen()
+    }
+
+    pub fn flush(&self) -> Result<(), StoreError> {
+        let _write = self.write_guard();
+        flush_class_c_tables(&[&self.first, &self.count])
+    }
+}
+
+/// Test pause inside a Class C group flush, at one armed [`class_c_pause::Point`].
+///
+/// Armed for one store directory. A flush of another directory does not wait.
+#[cfg(debug_assertions)]
+mod class_c_pause {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Point {
+        /// Before the mark lock and the failed-write check under it.
+        BeforeHold,
+        /// After the first table's page images, before the next table's.
+        Between,
+    }
+
+    struct Inner {
+        armed: Option<(PathBuf, Point)>,
+        entered: bool,
+    }
+
+    struct Pause {
+        inner: Mutex<Inner>,
+        cv: Condvar,
+    }
+
+    fn pause() -> &'static Pause {
+        static PAUSE: OnceLock<Pause> = OnceLock::new();
+        PAUSE.get_or_init(|| Pause {
+            inner: Mutex::new(Inner {
+                armed: None,
+                entered: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn is_armed(inner: &Inner, dir: &Path, at: Point) -> bool {
+        inner
+            .armed
+            .as_ref()
+            .is_some_and(|(d, p)| d.as_path() == dir && *p == at)
+    }
+
+    pub(super) fn at(dir: &Path, point: Point) {
+        let pause = pause();
+        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_armed(&inner, dir, point) {
+            return;
+        }
+        inner.entered = true;
+        pause.cv.notify_all();
+        while is_armed(&inner, dir, point) {
+            inner = pause.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(super) fn arm(dir: &Path, point: Point) {
+        let pause = pause();
+        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.armed = Some((dir.to_path_buf(), point));
+        inner.entered = false;
+    }
+
+    pub(super) fn wait_until_entered(limit: Duration) -> bool {
+        let pause = pause();
+        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + limit;
+        while !inner.entered {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, timeout) = pause
+                .cv
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            inner = next;
+            if timeout.timed_out() && !inner.entered {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn release() {
+        let pause = pause();
+        let mut inner = pause.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.armed = None;
+        inner.entered = false;
+        pause.cv.notify_all();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_class_c_group_pause(dir: &Path) {
+    class_c_pause::arm(dir, class_c_pause::Point::Between);
+}
+
+/// Pause the next group flush of `dir` before it takes the mark lock.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_class_c_hold_pause(dir: &Path) {
+    class_c_pause::arm(dir, class_c_pause::Point::BeforeHold);
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn wait_class_c_group_paused(limit: std::time::Duration) -> bool {
+    class_c_pause::wait_until_entered(limit)
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn release_class_c_group_pause() {
+    class_c_pause::release();
+}
+
+/// One `store/guard/class_c` mark for every table in the group, then those
+/// images written as the live pages, then the clear. Unstored stays set until
+/// the mark is gone so a retry re-images every column.
+pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreError> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = tables.first().and_then(|t| t.file.path().parent()) {
+        class_c_pause::at(dir, class_c_pause::Point::BeforeHold);
+    }
+    let _hold = page_guard::hold_marks();
+    // A barrier over a table whose fd write failed would report bytes that
+    // only reopen makes whole. An fd write latches under this lock, so the
+    // check sees every write that finished before the barrier.
+    for t in tables {
+        t.refuse_failed_class_c()?;
+    }
+    let mut dirty: Vec<(&ArrayTable, &str, crate::array_table::GuardSpan<'_>)> = Vec::new();
+    #[cfg(debug_assertions)]
+    let mut imaged = false;
+    for t in tables {
+        if !t.has_unstored() {
+            t.file.flush()?;
+            continue;
+        }
+        let name = t.guard_name()?;
+        let Some(span) = t.guard_pages()? else {
+            t.file.flush()?;
+            continue;
+        };
+        dirty.push((*t, name, span));
+        #[cfg(debug_assertions)]
+        if !imaged {
+            imaged = true;
+            if let Some(dir) = t.file.path().parent() {
+                class_c_pause::at(dir, class_c_pause::Point::Between);
+            }
+        }
+    }
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let dir = dirty[0].0.store_dir()?;
+    let refs: Vec<(&str, u64, &[u8])> = dirty
+        .iter()
+        .flat_map(|(_, name, span)| {
+            span.pages
+                .iter()
+                .map(move |(o, i)| (*name, *o, i.as_slice()))
+        })
+        .collect();
+    page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
+    #[cfg(debug_assertions)]
+    {
+        for t in tables {
+            if take_fail_ahead(t.file.path()) {
+                return Err(StoreError::io(
+                    t.file.path(),
+                    std::io::Error::other("injected array ahead failure"),
+                ));
+            }
+        }
+    }
+    let mut spans = Vec::with_capacity(dirty.len());
+    for (t, _, imaged) in &dirty {
+        spans.push((*t, t.persist_dirty(imaged)?));
+        #[cfg(debug_assertions)]
+        if take_fail_after_first(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected header_txs first-column failure"),
+            ));
+        }
+        t.file.flush()?;
+        #[cfg(debug_assertions)]
+        if take_fail_after_payload(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected array payload failure"),
+            ));
+        }
+    }
+    let files: Vec<(&File, &Path)> = dirty
+        .iter()
+        .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
+        .collect();
+    page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
+    for (t, (n, gen)) in spans {
+        t.publish_clean(n, gen);
+    }
+    Ok(())
 }

@@ -46,6 +46,74 @@ fn ensure_open_reuses_unsealed_tail_and_meta_decodes() {
 }
 
 #[test]
+fn old_segment_without_the_mlt_bit_loads_an_empty_map() {
+    let dir = tmp();
+    let layout = HeadLayout::new(8).unwrap();
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    let pairs = vec![(fuse_key_from_mixed(&mixed(1)), 1u32)];
+    let published = h.write_sealed_pairs(0, 1, 1, pairs).unwrap();
+    let base = segment_head_path(&dir, 0);
+    assert_eq!(
+        std::fs::read(rbitcoin_store::tx_head_mphf::mlt_path(&base)).unwrap(),
+        0u32.to_le_bytes(),
+        "an empty multi-list is a renamed file"
+    );
+    h.install_rebuild_sealed(vec![(1, 1, published)], 2)
+        .unwrap();
+    let (bits, descs) = read_meta(&dir).unwrap();
+    let sealed = descs.iter().find(|d| d.count == 1).unwrap();
+    assert_eq!(sealed.flags & 4, 4, "seal sets the mlt flag");
+    let cleared: Vec<(u64, u64, u32, u32)> = descs
+        .iter()
+        .map(|d| (d.first_fk, d.count, d.file_id, d.flags & !4))
+        .collect();
+    write_meta(&dir, bits, &cleared).unwrap();
+    std::fs::remove_file(rbitcoin_store::tx_head_mphf::mlt_path(&base)).unwrap();
+    drop(h);
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    let pack = h
+        .segments_snapshot()
+        .iter()
+        .find(|s| s.sealed)
+        .unwrap()
+        .pack
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(
+        pack.mlt.is_empty(),
+        "a missing file without the bit is empty"
+    );
+    assert_eq!(h.probe_candidates(&mixed(1)).unwrap(), vec![Fk(1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sealed_segment_missing_mlt_is_corrupt_not_a_refuse() {
+    let dir = tmp();
+    let layout = HeadLayout::new(8).unwrap();
+    let h = SegmentedTxHead::create(&dir, layout).unwrap();
+    let pairs = vec![(fuse_key_from_mixed(&mixed(1)), 1u32)];
+    let published = h.write_sealed_pairs(0, 1, 1, pairs).unwrap();
+    h.install_rebuild_sealed(vec![(1, 1, published)], 2)
+        .unwrap();
+    let base = segment_head_path(&dir, 0);
+    std::fs::remove_file(rbitcoin_store::tx_head_mphf::mlt_path(&base)).unwrap();
+    drop(h);
+    match SegmentedTxHead::open(&dir) {
+        Err(e) => {
+            assert!(!is_index_open_refuse(&e), "{e}");
+            match e {
+                StoreError::Corrupt(m) => assert!(m.contains("mlt"), "{m}"),
+                other => panic!("{other}"),
+            }
+        }
+        Ok(_) => panic!("a sealed segment with the bit and no .mlt opened"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn probe_candidates_batch_empty_is_empty() {
     let dir = tmp();
     let layout = HeadLayout::new(10).unwrap();
@@ -679,5 +747,54 @@ fn sealed_segment_probe_is_sized_by_active_keys() {
     assert_eq!(cands.len(), 1, "only key 4 is in segment 0: {cands:?}");
     assert_eq!(cands[0].0, 4);
     assert!(cands[0].1.contains(&Fk(5)), "{cands:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The open tail's snapshot footer is checked before its slots are read. A
+/// snapshot written with other bits is refused; one cut short is ignored
+/// and the tail is rebuilt.
+#[test]
+fn open_tail_snapshot_footer_decides_before_load() {
+    let dir = tmp();
+    let layout = HeadLayout::new(10).unwrap();
+    {
+        let h = SegmentedTxHead::create(&dir, layout).unwrap();
+        let mut entries: Vec<_> = (0..100u64).map(|i| (mixed(i + 1), Fk(i + 1))).collect();
+        h.insert_many(&mut entries).unwrap();
+        h.flush().unwrap();
+    }
+    let oa = dir.join("tx.head").join("000000");
+    let good = std::fs::read(&oa).unwrap();
+    {
+        let other = dir.join("other-bits");
+        let wide = rbitcoin_store::address_head::AddressHead::create_with_layout(
+            &other,
+            HeadLayout::new(11).unwrap(),
+        )
+        .unwrap();
+        wide.write_snapshot(&oa, 100).unwrap();
+    }
+    match SegmentedTxHead::open(&dir) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, "tx.head segment layout mismatch"),
+        Err(e) => panic!("expected layout mismatch, got {e}"),
+        Ok(_) => panic!("a snapshot with other bits must not open"),
+    }
+
+    std::fs::write(&oa, &good[..good.len() - 40]).unwrap();
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(
+        h.open_tail_rebuild_from().unwrap(),
+        Some(1),
+        "a short snapshot is not trusted"
+    );
+
+    drop(h);
+    std::fs::write(&oa, &good).unwrap();
+    let h = SegmentedTxHead::open(&dir).unwrap();
+    assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
+    for i in [1u64, 50, 100] {
+        let cands = h.probe_candidates(&mixed(i)).unwrap();
+        assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

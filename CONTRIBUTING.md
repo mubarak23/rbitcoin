@@ -6,7 +6,7 @@
 CI pins **rustc 1.95.0**; [`rust-toolchain.toml`](./rust-toolchain.toml) makes
 [rustup](https://rustup.rs) install that channel (plus `rustfmt` and `clippy`)
 the first time you run `cargo` in this tree. [`rust-forward.toml`](./rust-forward.toml)
-is the newer compiler the `rust-forward` job checks. It is not the compiler
+is the newer compiler the `toolchains` job checks. It is not the compiler
 you develop with. Later pulls move that channel forward.
 
 Operator Linux binaries stay the musl path in [`README.md`](./README.md) /
@@ -18,7 +18,7 @@ Operator Linux binaries stay the musl path in [`README.md`](./README.md) /
 |------|-----|-----------------|
 | **Git** | Clone this repo. Do **not** `git clone --recurse-submodules` — that would pull all of Bitcoin Core. Consensus tests sparse-clone ~16 MiB via [`scripts/core-functional/init-submodule.sh`](./scripts/core-functional/init-submodule.sh). | [git-scm.com](https://git-scm.com) (Windows: Git for Windows, includes Git Bash) |
 | **Rust 1.95** via rustup | Workspace `rust-version` / CI. Distro `apt install rustc` / Homebrew `rust` will **not** honor `rust-toolchain.toml`. | [rustup.rs](https://rustup.rs) — then `cd` into the clone; `rustc --version` should print `1.95.0` |
-| **C compiler** | `rbitcoin-node` / `rbitcoin-cli` link **mimalloc** (`cc` crate). rust-bitcoin's secp256k1 also compiles C. | Linux: `gcc` or `clang` (`build-essential` on Debian/Ubuntu). macOS: `xcode-select --install`. Windows: MSVC **Build Tools** ("Desktop development with C++"); rustup's default host is `x86_64-pc-windows-msvc` |
+| **C compiler and CMake** | `rbitcoin-node` / `rbitcoin-cli` link **mimalloc** (`libmimalloc-sys2` uses CMake on Unix and the `cc` crate on Windows). rust-bitcoin's secp256k1 also compiles C. | Linux: `gcc` or `clang`, and `cmake` (`build-essential` and `cmake` on Debian/Ubuntu). macOS: `xcode-select --install` and `cmake`. Windows: MSVC **Build Tools** ("Desktop development with C++"); rustup's default host is `x86_64-pc-windows-msvc` |
 | **Bash** | Helper `scripts/*.sh` and the Windows/macOS CI smoke. | Linux/macOS: `/bin/bash`. Windows: **Git Bash** (same shell CI uses). PowerShell can `cargo build` but not those scripts |
 
 First `cargo` also fetches crates.io deps. Keep several **GiB** free for `target/`.
@@ -72,7 +72,7 @@ IO on Windows and Darwin.
 | `rbitcoin-node --smoke` | yes | yes | yes |
 | `./scripts/ci-os-smoke.sh` (store platform + mmap fuse + query confirm + `--smoke`) | yes | yes — this **is** the required `macos` job | **Git Bash** — this **is** the required `windows` job |
 | `cargo fmt --all` / `cargo clippy --workspace --all-targets -- -D warnings` | yes | yes | yes |
-| `cargo test --workspace` (the required `test` job runs `cargo test --workspace --exclude rbitcoin-bench`) | yes | yes, with `--features skip-flushes` (TESTING.md). CI runs it in the optional `macos-test` job. Needs `flock` (below) | use **WSL2** (Ubuntu + rustup inside the distro). Native CI does **not** run the full workspace suite |
+| `cargo test --workspace` (the required `test` job runs that suite once via `./scripts/coverage.sh`; the `coverage` job checks the lcov) | yes | yes, with `--features skip-flushes` (TESTING.md). CI runs it in the optional `macos-test` job. Needs `flock` (below) | use **WSL2** (Ubuntu + rustup inside the distro). Native CI does **not** run the full workspace suite |
 | `./scripts/coverage.sh` / `cargo deny` / `./scripts/ast-grep.sh` | yes (install extras below, or Nix) | possible; not the CI host | not the supported path |
 | `nix develop` / `nix-shell` | optional pin (below) | optional pin (below) — `aarch64-darwin` | no |
 
@@ -163,17 +163,20 @@ engineering.
    [`docs/architecture.md`](./docs/architecture.md), [`SCHEMA.md`](./SCHEMA.md),
    and [`docs/crash-recovery.md`](./docs/crash-recovery.md) over inventing
    new design notes.
-2. Prefer **high-level functional/integration tests** over unit tests
-   ([`TESTING.md`](./TESTING.md)). A branch no peer, client, or operator can
-   trigger is removed rather than covered by a unit.
-3. Every PR must keep production line coverage **≥ 91%** (`LH*100 >= LF*91`).
+2. Follow the four layers in [`TESTING.md`](./TESTING.md). A journey is the
+   default for a session outcome. A unit owns the neighboring inputs once
+   a journey already reaches that function. A branch no peer, client, or
+   operator can trigger is removed rather than covered by a unit.
+3. Every PR must keep production line coverage **≥ 92%** (`LH*100 >= LF*92`).
    Nightly branch coverage stays ≥90% when measured. Same bar as CI via
    `./scripts/coverage.sh`. CRAP `--fail-above 30` with the allowlist in
    `.cargo-crap.toml`. Hold the floor by covering from the surface journey
    or by deleting unreachable lines, not by adding a private-helper test.
 4. Target is **production server-side** node software (wallet backends, etc.).
-   Tip-mode mempool + tx relay are **in scope**; no pruning/GUI/end-user wallet/
-   mining without an explicit plan change.
+   Tip-mode mempool and tx relay are **in scope**. `--prune-seqsigwit`
+   (a 288-block witness window, not Core `-prune`) and regtest `generate`
+   are in scope. Core `-prune`, a GUI, an end-user wallet, and pool mining
+   need an explicit plan change.
 5. Store durability / tip commit: [`docs/crash-recovery.md`](./docs/crash-recovery.md)
    and [`docs/concurrency.md`](./docs/concurrency.md).
 6. Security-sensitive reports go through [`SECURITY.md`](./SECURITY.md), not
@@ -200,10 +203,11 @@ engineering.
    call graphs. Fixture JSON/hex and tests that read **datadir** bytes are
    not this rule. Prefer **one** [true journey](./TESTING.md#true-journeys)
    over a twin unit for the same reject. A `#[test]` that only calls other
-   tests is not a journey. A small unit is only for a consensus or schema
-   result a real peer, client, or operator session cannot reach without an
-   absurd chain. Any other behavior no session can trigger is deleted, not
-   unit-tested. Core functional is nightly, not a substitute for that journey.
+   tests is not a journey. A unit owns the neighborhood of a shipped
+   function a journey already reaches, and the consensus or schema result
+   a session cannot reach without an absurd chain. Behavior no peer,
+   client, or operator can trigger is deleted, not unit-tested. Core
+   functional is nightly, not a substitute for that journey.
 9. **RAM and CPU are design inputs.** This node indexes chain-scale
    structures (tens of millions of keys, hundred-MiB arrays, GiB-class
    heads). Iterating those structures is expensive. Every algorithm should
@@ -243,7 +247,8 @@ engineering.
     `pub` on **that** surface is intentional. rustc does not report a dead
     hidden item, so a change that removes the last caller removes the
     callee in the same change (code-shape rule 9); `#[allow(dead_code)]`
-    is not a fix, in `src/` or in a suite root. Test hooks in production
+    is not a fix, in `src/` or in a suite root. `./scripts/unused-pub.sh`
+    fails `qc` on a `pub` item that no other code names. Test hooks in production
     files are `#[cfg(debug_assertions)]`, and every debug node runs that
     code, so a hook is either a bounded counter (`Cell` / atomic increment)
     or **opt-in**: off until the test arms it on its thread. Nothing
@@ -272,14 +277,16 @@ Do not edit [`CHANGELOG.md`](./CHANGELOG.md) on a feature branch. The release
 cut folds those files in. Owner: [`docs/releases.md`](./docs/releases.md).
 
 Required **jobs** match [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)
-(`qc`, `test`, `windows`, `macos`, `coverage`, `pread`, `rust-forward`).
-`qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, deny,
-the script self-tests, then clippy, on one runner. `pread` is the
+(`qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, `toolchains`).
+`qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, deny,
+the script self-tests, then clippy, on one runner. `pread-release` runs the
 Linux libc backend for `rbitcoin-store` and `rbitcoin-query`
-(`RBITCOIN_IO=pread`). `rust-forward` is `cargo check --workspace --all-targets`
-on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread`,
-`rust-forward`, and `nixos-module-eval` start with `coverage`, after `qc` and
-`test`. The module eval does not gate `coverage`. It is not a Protected
+(`RBITCOIN_IO=pread`), then `cargo check --release` and `cargo doc`.
+`toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`
+on the channel in [`rust-forward.toml`](./rust-forward.toml). `pread-release`,
+`toolchains`, and `nixos-module-eval` wait for `qc` only. They read no suite
+artifact. `coverage` still waits for `qc` and `test`. The module eval does
+not gate `coverage`. It is not a Protected
 status check until the ruleset names `nixos-module-eval`. `macos-test` runs
 the workspace suite on `macos-26` with `--features skip-flushes`. It starts
 with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names
@@ -370,10 +377,11 @@ The comment to post:
 
 ## Code review checklist
 
-- [ ] Behavior covered by a true journey (or a justified unit whose result
-      is consensus or schema math a real session cannot reach). A behavior
-      no session can trigger is deleted. No caller-of-tests, no twin
-      for the same reject. Core functional is not the PR pin
+- [ ] Behavior covered by a true journey, or by a unit that owns a
+      neighborhood that journey already reaches, or by consensus or schema
+      math a session cannot reach without an absurd chain. A behavior no
+      peer, client, or operator can trigger is deleted. No caller-of-tests,
+      no twin for the same reject. Core functional is not the PR pin
       ([`TESTING.md`](./TESTING.md#true-journeys)).
 - [ ] Core-facing RPC / P2P / Electrum / Esplora: [`COMPAT.md`](./COMPAT.md)
 - [ ] No new silent dead branches

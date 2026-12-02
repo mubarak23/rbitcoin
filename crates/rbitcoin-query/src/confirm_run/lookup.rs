@@ -624,6 +624,7 @@ fn load_from_plan_inner(
     let work_ns = t_work.elapsed().as_nanos() as u64;
     Ok(ConfirmLoadOutcome {
         batch: LoadedBatch {
+            epoch: 0,
             prepared,
             wire_bytes,
             wire_blocks,
@@ -750,17 +751,6 @@ fn resolve_carried_header_hash(
         proven: None,
         prev_fk: Some(prev.fk),
     })
-}
-
-/// Structure + prepare + plan_batch only (stamp create_fk). Shared by lookup stage.
-pub fn wire_lookup_phase(
-    query: &Query,
-    params: &ChainParams,
-    milestone: Milestone,
-    blocks: &[WireBlockIn],
-    pipeline: Option<&WireLoadPipeline>,
-) -> Result<LookupPhaseOut, ConfirmError> {
-    wire_lookup_phase_impl(query, params, milestone, blocks, pipeline, true)
 }
 
 #[doc(hidden)]

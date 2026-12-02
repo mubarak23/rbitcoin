@@ -39,7 +39,7 @@ into `AGENTS.md`.
 | [`architecture.md`](./architecture.md) | Why this node is different (Core / Fulcrum contrasts). No stage-IO table copy. |
 | [`concurrency.md`](./concurrency.md) | Writer roles, publish order, body-queue, pins. Links invariants for leftover union. |
 | [`invariants.md`](./invariants.md) | Confirm stage IO (the **only** copy), leftover union, store start states S0–S4, no silent fallbacks. |
-| [`crash-recovery.md`](./crash-recovery.md) | Tip-as-commit write order, kill-9, open repair, mempool sidecar 5 s lag. |
+| [`crash-recovery.md`](./crash-recovery.md) | Store integrity guarantee and its limits, tip-as-commit write order, kill-9, open repair, mempool sidecar 5 s lag. |
 | [`ibd-memory.md`](./ibd-memory.md) | Process RAM vs page cache; body-queue soft assign; production evict APIs. |
 | [`io-modality.md`](./io-modality.md) | `RBITCOIN_IO`, fd vs uring, TLS harvest, do-not-flatten machines, host A/B. |
 | [`heads.md`](./heads.md) | Which head file / module (tx / header / SH). |
@@ -74,7 +74,6 @@ into `AGENTS.md`.
 | [`OPERATOR.md`](../OPERATOR.md) | Task index into [`operator/`](./operator/). |
 | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (rustup; Linux / macOS / Windows) + human+agent principles + issue and review text + checklist. |
 | [`AGENTS.md`](../AGENTS.md) | Harness-injected agent contract (hard rules + pointers; not a second design book). |
-| [`rearden-vm-HOST.md`](../rearden-vm-HOST.md) | `rearden-grok[bot]` operator VM (per-session worktree and cargo target, bot push). Other identities ignore it. |
 | `crates/*/AGENTS.md` | Crate index: neighbors, read-first owners, verify command. Owns no facts. |
 | [`COMPAT.md`](../COMPAT.md) | Product surface. |
 | [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting. |

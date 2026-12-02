@@ -23,6 +23,7 @@ use rbitcoin_primitives::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Bytes before first body cell (TableFile header 16 + pad to 32).
 pub const TXSTAT_BODY_HEADER: u64 = 32;
@@ -202,9 +203,9 @@ pub fn decode_ovf_blob(raw: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, StoreError> {
 /// A stamped cell completed by its overflow tail, or `None` when the tail is
 /// missing or does not complete it.
 ///
-/// A stamp writes the cells, then the blob, then its `txstat.blk` slot, and
-/// none is synced until the next barrier. After a power cut a cell can name
-/// a tail that never landed. Stats are rebuilt from the block, so such a row
+/// The archive writes the cells, then the blobs, then their `txstat.blk`
+/// slots, and syncs only `txstat.ovf` before the next barrier. After a power
+/// cut a cell can name a tail that never landed. Stats are rebuilt from the block, so such a row
 /// is unstamped: readers fall back and `getblockstats` stamps it again.
 fn merge_tail(cell: [u8; 8], tails: &[(u16, Vec<u8>)], idx: u16) -> Option<TxStatRow> {
     let rest = tail_for_index(tails, idx).ok()?;
@@ -225,7 +226,26 @@ pub struct TxStat {
     pub ovf: TableFile,
     pub blk: TableFile,
     pub count: AtomicU64,
-    pub ovf_len: AtomicU64,
+    /// Serialises [`Self::put_header_blob`]'s read of the `ovf` end and its
+    /// append. Readers stamp blocks too, so appends run on several threads.
+    ovf_append: Mutex<()>,
+    /// One body writer at a time. The IBD append checks the count it extends,
+    /// and a read-side stamp must not race it.
+    journal: Mutex<()>,
+}
+
+/// Write stamp bytes in place, then sync them.
+///
+/// Cells are 8 bytes at 8-aligned offsets and block slots 16 bytes at
+/// 16-aligned offsets, so each sits inside one 512-byte sector. A tear
+/// leaves every cell or slot old or new, and an unstamped cell reads as the
+/// fallback (crash-recovery.md, the sector rule). No mark.
+fn stamp(file: &TableFile, start: u64, bytes: &[u8]) -> Result<(), StoreError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    file.write_at_pwrite(start, bytes)?;
+    file.sync_data_only()
 }
 
 impl TxStat {
@@ -260,11 +280,21 @@ impl TxStat {
             ovf,
             blk,
             count: AtomicU64::new(0),
-            ovf_len: AtomicU64::new(0),
+            ovf_append: Mutex::new(()),
+            journal: Mutex::new(()),
         })
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        // The page-guard mark replaced `*.ahead`. A journal left by the
+        // previous binary is not replayed, so opening would serve a torn page.
+        // Any entry at that name is refused, and so is one open cannot stat.
+        let ahead = dir.join("txstat.body.ahead");
+        match std::fs::symlink_metadata(&ahead) {
+            Ok(_) => return Err(StoreError::Corrupt("txstat.body.ahead")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::io(&ahead, e)),
+        }
         let leftover = dir.join("txfixed.body");
         if leftover.exists() {
             std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
@@ -296,7 +326,6 @@ impl TxStat {
             f.set_grow_policy(GrowPolicy::Tight1MiB);
             f
         };
-        let ovf_len = ovf.data_len();
         let blk_path = Self::blk_path(dir);
         let blk = if blk_path.exists() {
             let f = TableFile::open(blk_path, TableKind::TxStatBlk)?;
@@ -316,7 +345,8 @@ impl TxStat {
             ovf,
             blk,
             count: AtomicU64::new(count),
-            ovf_len: AtomicU64::new(ovf_len),
+            ovf_append: Mutex::new(()),
+            journal: Mutex::new(()),
         })
     }
 
@@ -462,6 +492,7 @@ impl TxStat {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
+        let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.count.load(Ordering::Acquire);
         if cur != base_count {
             return Err(StoreError::Corrupt("txstat.body count mismatch on append"));
@@ -476,6 +507,7 @@ impl TxStat {
                 tails.push((base_count + 1 + i as u64, t));
             }
         }
+        // Append-only: under the sector rule committed bytes land unchanged.
         self.body.write_at_pwrite(start, &blob)?;
         let new = base_count + rows.len() as u64;
         self.count.store(new, Ordering::Release);
@@ -483,6 +515,7 @@ impl TxStat {
     }
 
     pub fn write_row(&self, fk: Fk, row: &TxStatRow) -> Result<(), StoreError> {
+        let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let id = fk.get().ok_or(StoreError::InvalidFk)?;
         if id > self.count() {
             return Err(StoreError::NotFound);
@@ -492,7 +525,7 @@ impl TxStat {
             return Err(StoreError::Corrupt("txstat overflow needs header blob"));
         }
         let off = Self::entry_offset(id)?;
-        self.body.write_at_pwrite(off, &cell)?;
+        stamp(&self.body, off, &cell)?;
         Ok(())
     }
 
@@ -502,6 +535,7 @@ impl TxStat {
         first_fk: u64,
         rows: &[TxStatRow],
     ) -> Result<(), StoreError> {
+        let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         if rows.is_empty() {
             return self.put_header_blob(header_fk, &[]);
         }
@@ -523,7 +557,7 @@ impl TxStat {
                 tails.push((idx, t));
             }
         }
-        self.body.write_at_pwrite(start, &blob)?;
+        stamp(&self.body, start, &blob)?;
         let raw = encode_ovf_blob(&tails)?;
         self.put_header_blob(header_fk, &raw)
     }
@@ -539,6 +573,7 @@ impl TxStat {
             }
             return Ok(());
         }
+        let mut slots = Vec::new();
         for &(hfk, first, n) in ranges {
             let Some(first_id) = first.get() else {
                 continue;
@@ -557,34 +592,52 @@ impl TxStat {
                 continue;
             }
             let raw = encode_ovf_blob(&chunk)?;
-            self.put_header_blob(hfk, &raw)?;
+            let hfk = hfk.get().ok_or(StoreError::InvalidFk)?;
+            slots.push((hfk, self.append_ovf_blob(&raw)?));
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        // One overflow sync for the batch, before any slot names a blob. The
+        // Class A barrier syncs the slots before Class C names the block.
+        self.ovf.sync_data_only()?;
+        for (hfk, slot) in slots {
+            self.blk.write_at_pwrite(Self::slot_offset(hfk), &slot)?;
         }
         Ok(())
     }
 
     pub fn put_header_blob(&self, header_fk: Fk, blob: &[u8]) -> Result<(), StoreError> {
         let hfk = header_fk.get().ok_or(StoreError::InvalidFk)?;
-        let (off, len, n) = if blob.is_empty() {
-            (0u64, 0u32, 0u32)
+        let slot = if blob.is_empty() {
+            [0u8; 16]
         } else {
-            let at = FILE_HEADER_LEN as u64 + self.ovf_len.load(Ordering::Acquire);
-            self.ovf.write_at_pwrite(at, blob)?;
-            self.ovf_len.store(self.ovf.data_len(), Ordering::Release);
-            let nlen = blob.len() as u64;
-            let n_ovf = decode_ovf_blob(blob)?.len() as u32;
-            (
-                at,
-                u32::try_from(nlen).map_err(|_| StoreError::Corrupt("txstat ovf len"))?,
-                n_ovf,
-            )
+            let slot = self.append_ovf_blob(blob)?;
+            // The slot below is synced. The blob and the txstat.ovf length it
+            // names go first, as in `flush`.
+            self.ovf.sync_data_only()?;
+            slot
         };
-        let slot_off = BLK_HEADER + (hfk - 1) * BLK_SLOT;
+        stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
+        Ok(())
+    }
+
+    fn slot_offset(hfk: u64) -> u64 {
+        BLK_HEADER + (hfk - 1) * BLK_SLOT
+    }
+
+    /// Append `blob` to `txstat.ovf`, unsynced, and return the slot naming it.
+    fn append_ovf_blob(&self, blob: &[u8]) -> Result<[u8; 16], StoreError> {
+        let _append = self.ovf_append.lock().unwrap_or_else(|e| e.into_inner());
+        let at = FILE_HEADER_LEN as u64 + self.ovf.data_len();
+        self.ovf.write_at_pwrite(at, blob)?;
+        let len = u32::try_from(blob.len()).map_err(|_| StoreError::Corrupt("txstat ovf len"))?;
+        let n = decode_ovf_blob(blob)?.len() as u32;
         let mut slot = [0u8; 16];
-        slot[0..8].copy_from_slice(&off.to_le_bytes());
+        slot[0..8].copy_from_slice(&at.to_le_bytes());
         slot[8..12].copy_from_slice(&len.to_le_bytes());
         slot[12..16].copy_from_slice(&n.to_le_bytes());
-        self.blk.write_at_pwrite(slot_off, &slot)?;
-        Ok(())
+        Ok(slot)
     }
 
     /// [`Self::header_blob`] for a reader: a slot past the end of

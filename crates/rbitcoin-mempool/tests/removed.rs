@@ -2,12 +2,13 @@ use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-use rbitcoin_mempool::accept::{MapUtxoProvider, PrepareOpts};
+use rbitcoin_mempool::accept::{MapUtxoProvider, PrepareOpts, SiblingEviction};
 use rbitcoin_mempool::{
     ActiveMempool, ChainTipCtx, Coin, PoolSequence, Removal, RemovalReason, RemovedRow,
     REMOVED_ROWS,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
 
 const TIP_OK: ChainTipCtx = ChainTipCtx {
     height: 1_000_000,
@@ -90,6 +91,126 @@ fn a_compact_or_a_reopen_is_not_a_change() {
 
 const BLOCK: Removal = Removal::Committed(RemovalReason::Block);
 
+/// A compact that cannot install its packed images has to leave the slot
+/// table and the graph as they were. A swap without the install leaves the
+/// graph naming old slots, so a later removal misses the tx's compacted
+/// slot, and the next successful compact reloads the tx from it.
+#[test]
+fn a_failed_compact_does_not_bring_a_later_removal_back() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(4);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let txs: Vec<_> = ops.iter().map(|op| spend(*op, 99_000)).collect();
+    for tx in &txs {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    mp.flush().unwrap();
+
+    // A directory at the body tmp path makes the first image write fail
+    // before either rename, which is the read-only-directory failure.
+    let blocker = dir.path().join("tx.body.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let stripped = mp
+        .remove_live_txids(&[txs[0].compute_txid(), txs[1].compute_txid()], BLOCK)
+        .unwrap();
+    assert_eq!(stripped, 2);
+    assert!(mp.get_tx(&txs[2].compute_txid()).is_some());
+    assert!(mp.get_tx(&txs[3].compute_txid()).is_some());
+
+    // The strip's swallowed `maybe_compact` has already failed. A direct call
+    // still errors with the blocker in place, so the test cannot pass by
+    // skipping the failed install entirely.
+    assert!(mp.compact().is_err());
+
+    // D still sits in its original slot, so this removal marks it DEAD.
+    mp.remove_live_txids(&[txs[3].compute_txid()], BLOCK)
+        .unwrap();
+    assert!(mp.get_tx(&txs[3].compute_txid()).is_none());
+
+    fs::remove_dir(&blocker).unwrap();
+    mp.compact().unwrap();
+    assert!(
+        mp.get_tx(&txs[3].compute_txid()).is_none(),
+        "a DEAD slot in the old table became LIVE in the packed one"
+    );
+    mp.flush().unwrap();
+    drop(mp);
+
+    let mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    assert_eq!(mp.live_count(), 1);
+    assert!(mp.get_tx(&txs[2].compute_txid()).is_some());
+    assert!(mp.get_tx(&txs[3].compute_txid()).is_none());
+}
+
+/// A compact whose body rename lands but whose slots rename fails has already
+/// committed the packed body. The session must follow that body: later slot
+/// writes go to `slots.tmp`, and the next open links it. Keeping the old slot
+/// file would revert every removal made after the failure.
+#[test]
+fn a_failed_slots_rename_keeps_later_removals() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(4);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let txs: Vec<_> = ops.iter().map(|op| spend(*op, 99_000)).collect();
+    for tx in &txs {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    mp.flush().unwrap();
+
+    // A directory at `slots` makes the second rename fail with EISDIR after
+    // the body rename has already replaced `tx.body`.
+    let slots = dir.path().join("slots");
+    fs::remove_file(&slots).unwrap();
+    fs::create_dir(&slots).unwrap();
+    assert!(mp.compact().is_err());
+
+    mp.remove_live_txids(&[txs[3].compute_txid()], BLOCK)
+        .unwrap();
+    assert!(mp.get_tx(&txs[3].compute_txid()).is_none());
+
+    fs::remove_dir(&slots).unwrap();
+    drop(mp);
+
+    let mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    assert_eq!(mp.live_count(), 3);
+    assert!(mp.get_tx(&txs[1].compute_txid()).is_some());
+    assert!(mp.get_tx(&txs[3].compute_txid()).is_none());
+}
+
+/// After a failed slots rename, slot writes go to `slots.tmp`, so a flush
+/// mark armed then names `slots.tmp`. Open must apply that mark before it
+/// links `slots.tmp` into place, or the images land on a fresh file and the
+/// removal they publish is lost.
+#[cfg(debug_assertions)]
+#[test]
+fn open_applies_a_slots_tmp_mark_before_linking_it() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(4);
+    let mut mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    let txs: Vec<_> = ops.iter().map(|op| spend(*op, 99_000)).collect();
+    for tx in &txs {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    mp.flush().unwrap();
+    let slots = dir.path().join("slots");
+    fs::remove_file(&slots).unwrap();
+    fs::create_dir(&slots).unwrap();
+    assert!(mp.compact().is_err());
+    // The removal's death mark is armed and then its pages are never written.
+    rbitcoin_mempool::store::fail_next_mempool_guard_before_write(dir.path());
+    assert!(mp.remove_txid(&txs[3].compute_txid(), BLOCK).is_err());
+    assert!(dir.path().join("guard/flush").is_file());
+    fs::remove_dir(&slots).unwrap();
+    // The process dies here: nothing flushes on the way out.
+    std::mem::forget(mp);
+    let mp = ActiveMempool::open_or_create(dir.path()).unwrap();
+    assert!(
+        mp.get_tx(&txs[3].compute_txid()).is_none(),
+        "the removal in the slots.tmp mark was lost"
+    );
+    assert_eq!(mp.live_count(), 3);
+}
+
 fn out0(tx: &Transaction) -> OutPoint {
     OutPoint {
         txid: tx.compute_txid(),
@@ -152,9 +273,8 @@ fn a_replaced_conflict_and_its_descendant_name_the_replacement() {
     );
 }
 
-/// A full pool of durable chunks pays one death sync per budget pass, and
-/// that sync publishes the final count before the pass returns. `meta` is
-/// reopened for append, so each sync adds one record to its file.
+/// A full pool of durable chunks pays one death flush per budget pass, and
+/// that flush publishes the final count before the pass returns.
 #[test]
 fn a_budget_pass_syncs_its_deaths_once() {
     use rbitcoin_mempool::store::{write_meta_bytes, META_LEN};
@@ -168,22 +288,31 @@ fn a_budget_pass_syncs_its_deaths_once() {
     }
     mp.store.flush().unwrap();
     let meta = dir.path().join("meta");
-    let before = std::fs::read(&meta).unwrap().len();
-    mp.store.meta_file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&meta)
-        .unwrap();
 
     mp.max_weight = 0;
+    #[cfg(all(unix, debug_assertions))]
+    rbitcoin_store::file::arm_fsync_dir_trace();
     assert_eq!(mp.evict_to_budget(None).unwrap().len(), 4, "four chunks");
+    // One mark publish and one clear each sync guard/. Four evictions that
+    // each flushed would sync it eight times.
+    #[cfg(all(unix, debug_assertions))]
+    {
+        let guard = dir.path().join("guard");
+        let syncs = rbitcoin_store::file::take_fsynced_dirs()
+            .into_iter()
+            .filter(|d| *d == guard)
+            .count();
+        assert_eq!(syncs, 2, "one guard/flush publish and one clear per pass");
+    }
 
-    let synced = std::fs::read(&meta).unwrap()[before..].to_vec();
-    let records: Vec<&[u8]> = synced.chunks(META_LEN).collect();
-    assert_eq!(records.len(), 1, "death syncs in one budget pass");
+    let raw = std::fs::read(&meta).unwrap();
+    let mut got = [0u8; META_LEN];
+    got.copy_from_slice(&raw[..META_LEN]);
     let mut want = [0u8; META_LEN];
     let m = mp.store.meta();
     write_meta_bytes(&mut want, m.generation, m.slot_cap, 0);
-    assert_eq!(records[0], want, "the sync publishes the final count");
+    assert_eq!(got, want, "the flush publishes the final count");
+    assert!(!dir.path().join("guard/flush").exists());
 }
 
 #[test]
@@ -396,6 +525,8 @@ fn a_failed_replacement_keeps_its_row_until_the_victim_is_back() {
                 report_orphans: false,
                 min_relay: Some(0),
                 waive: false,
+                sibling_eviction: SiblingEviction::Off,
+                tested: None,
             },
         )
         .expect("bump prepares");

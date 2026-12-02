@@ -18,14 +18,18 @@
 
 use crate::durability::Durable as _;
 use crate::error::StoreError;
-use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::open_address::{self, MAX_LOAD_DEN, MAX_LOAD_NUM};
 use crate::scripthash_layout::{
     head_key_from_full, pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN,
     SH_HEAD_SLOT_SIZE, SH_HEAD_VALUE_LEN,
 };
+use bitcoin_hashes::{sha256, Hash, HashEngine};
 use rbitcoin_primitives::{bytes, TableKind};
 use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
+use std::collections::BTreeSet;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -95,6 +99,10 @@ pub fn remove_ingest_files(head_path: &Path) -> Result<(), StoreError> {
     if occ.exists() {
         std::fs::remove_file(&occ).map_err(|e| StoreError::io(&occ, e))?;
     }
+    let ahead = ahead_path(head_path);
+    if ahead.exists() {
+        std::fs::remove_file(&ahead).map_err(|e| StoreError::io(&ahead, e))?;
+    }
     Ok(())
 }
 
@@ -122,27 +130,10 @@ pub fn load_occ_sidecar(head_path: &Path) -> Option<u64> {
 #[doc(hidden)]
 pub fn store_occ_sidecar(head_path: &Path, occupied: u64) -> Result<(), StoreError> {
     let p = occ_sidecar_path(head_path);
-    let tmp = {
-        let mut t = p.as_os_str().to_os_string();
-        t.push(".tmp");
-        PathBuf::from(t)
-    };
     let mut buf = [0u8; 16];
     buf[0..8].copy_from_slice(OCC_MAGIC);
     buf[8..16].copy_from_slice(&occupied.to_le_bytes());
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&tmp, buf).map_err(|e| StoreError::io(&tmp, e))?;
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| StoreError::io(&tmp, e))?;
-        f.durable_sync_all().map_err(|e| StoreError::io(&tmp, e))?;
-    }
-    std::fs::rename(&tmp, &p).map_err(|e| StoreError::io(&p, e))?;
-    Ok(())
+    crate::file::write_synced_tmp_rename(&p, &buf)
 }
 
 #[doc(hidden)]
@@ -166,6 +157,175 @@ pub fn scan_occupied(file: &TableFile, slots: u64) -> Result<u64, StoreError> {
         slot += n as u64;
     }
     Ok(occupied)
+}
+
+const AHEAD_MAGIC: &[u8; 4] = b"SHA1";
+const AHEAD_VERSION: u16 = 1;
+const AHEAD_HEAD: usize = 12;
+const AHEAD_REC: usize = 8 + 32 + 4096;
+
+#[cfg(debug_assertions)]
+static FAIL_AHEAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+#[cfg(debug_assertions)]
+static FAIL_SECOND_WRITE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Leave the next scripthash-head page image behind and fail before the pwrite.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_scripthash_head_flush_after_ahead(path: &Path) {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+/// Fail after the second dirty-chunk pwrite of the next flush of `path`.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_scripthash_head_flush_on_second_write(path: &Path) {
+    FAIL_SECOND_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf());
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_ahead(path: &Path) -> bool {
+    FAIL_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_second_write(path: &Path) -> bool {
+    FAIL_SECOND_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path)
+}
+
+fn ahead_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("shhead"))
+        .to_os_string();
+    name.push(".ahead");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn read_page(path: &Path, file: &TableFile, block: u64) -> Result<[u8; 4096], StoreError> {
+    let mut image = [0u8; 4096];
+    let len = std::fs::metadata(path)
+        .map_err(|e| StoreError::io(path, e))?
+        .len();
+    if block < len {
+        let n = ((len - block) as usize).min(4096);
+        file.pread_all(block, &mut image[..n])?;
+    }
+    Ok(image)
+}
+
+fn parse_ahead_pages(raw: &[u8]) -> Result<BTreeMap<u64, [u8; 4096]>, StoreError> {
+    if raw.len() < AHEAD_HEAD || raw[0..4] != *AHEAD_MAGIC {
+        return Err(StoreError::Corrupt("scripthash head ahead header"));
+    }
+    if u16::from_le_bytes([raw[4], raw[5]]) != AHEAD_VERSION {
+        return Err(StoreError::Corrupt("scripthash head ahead version"));
+    }
+    let count = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let payload = raw.len().saturating_sub(AHEAD_HEAD);
+    if !payload.is_multiple_of(AHEAD_REC) || payload / AHEAD_REC != count {
+        return Err(StoreError::Corrupt("scripthash head ahead length"));
+    }
+    let mut at = AHEAD_HEAD;
+    let mut images = BTreeMap::new();
+    for _ in 0..count {
+        if raw.len() < at + AHEAD_REC {
+            return Err(StoreError::Corrupt("scripthash head ahead short"));
+        }
+        let mut off_buf = [0u8; 8];
+        off_buf.copy_from_slice(&raw[at..at + 8]);
+        let off = u64::from_le_bytes(off_buf);
+        let sum = &raw[at + 8..at + 40];
+        let image = &raw[at + 40..at + AHEAD_REC];
+        if !off.is_multiple_of(4096) {
+            return Err(StoreError::Corrupt("scripthash head ahead offset"));
+        }
+        let mut eng = sha256::HashEngine::default();
+        eng.input(&off.to_le_bytes());
+        eng.input(image);
+        if sha256::Hash::from_engine(eng).to_byte_array() != *sum {
+            return Err(StoreError::Corrupt("scripthash head ahead checksum"));
+        }
+        let mut page = [0u8; 4096];
+        page.copy_from_slice(image);
+        images.insert(off, page);
+        at += AHEAD_REC;
+    }
+    if at != raw.len() {
+        return Err(StoreError::Corrupt("scripthash head ahead length"));
+    }
+    Ok(images)
+}
+
+fn load_ahead_pages(path: &Path) -> Result<BTreeMap<u64, [u8; 4096]>, StoreError> {
+    let side = ahead_path(path);
+    match std::fs::read(&side) {
+        Ok(raw) => parse_ahead_pages(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(StoreError::io(&side, e)),
+    }
+}
+
+fn encode_ahead_pages(blocks: &BTreeMap<u64, [u8; 4096]>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(AHEAD_MAGIC);
+    buf.extend_from_slice(&AHEAD_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    for (off, image) in blocks {
+        buf.extend_from_slice(&off.to_le_bytes());
+        let mut eng = sha256::HashEngine::default();
+        eng.input(&off.to_le_bytes());
+        eng.input(image);
+        buf.extend_from_slice(&sha256::Hash::from_engine(eng).to_byte_array());
+        buf.extend_from_slice(image);
+    }
+    buf
+}
+
+/// Apply full 4 KiB page images left by an interrupted `SlotPageCache::flush`.
+fn restore_ahead(path: &Path) -> Result<(), StoreError> {
+    let side = ahead_path(path);
+    let raw = match std::fs::read(&side) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::io(&side, e)),
+    };
+    let images = parse_ahead_pages(&raw)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| StoreError::io(path, e))?;
+    for (off, image) in images {
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| StoreError::io(path, e))?;
+        file.write_all(&image)
+            .map_err(|e| StoreError::io(path, e))?;
+    }
+    file.durable_sync_all()
+        .map_err(|e| StoreError::io(path, e))?;
+    drop(file);
+    std::fs::remove_file(&side).map_err(|e| StoreError::io(&side, e))?;
+    if let Some(parent) = side.parent() {
+        file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+    }
+    Ok(())
 }
 
 impl ScriptHashHead {
@@ -196,6 +356,7 @@ impl ScriptHashHead {
         if !path.exists() {
             return Ok(None);
         }
+        restore_ahead(&path)?;
         let file = TableFile::open(&path, TableKind::HashHead)?;
         let head = Self::from_file(file)?;
         if !head.large_and_empty() {
@@ -377,7 +538,7 @@ impl ScriptHashHead {
             }
             if k == key {
                 cache.write_slot(slot, &key, &[0u8; SH_HEAD_VALUE_LEN])?;
-                cache.flush()?;
+                cache.flush_durable()?;
                 return Ok(true);
             }
             slot = (slot + 1) & (slots - 1);
@@ -389,13 +550,12 @@ impl ScriptHashHead {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut upserts: Vec<(ShHeadKey, ShHeadValue)> = Vec::with_capacity(entries.len());
+        let mut upserts = Vec::with_capacity(entries.len());
         for (full, v) in entries {
-            let key = Self::to_key(full);
             if v.is_empty() {
                 self.clear_key(full)?;
             } else {
-                upserts.push((key, v.clone()));
+                upserts.push((*full, v.clone()));
             }
         }
         if upserts.is_empty() {
@@ -407,30 +567,42 @@ impl ScriptHashHead {
             let state = self.state.lock().unwrap();
             if state.occ_known && state.occupied == 0 {
                 drop(state);
-                return self.bulk_fill_empty(&upserts);
+                let keyed: Vec<(ShHeadKey, ShHeadValue)> = upserts
+                    .iter()
+                    .map(|(full, v)| (Self::to_key(full), v.clone()))
+                    .collect();
+                return self.bulk_fill_empty(&keyed);
             }
         }
+        self.stage_rewrites(&upserts)?;
+        self.sync_and_drop_ahead()
+    }
 
-        let mut work = upserts;
+    /// Write every row through one page cache. The `*.ahead` image stays until
+    /// [`Self::sync_and_drop_ahead`] or [`Self::drop_ahead`] after the file sync.
+    #[doc(hidden)]
+    pub fn stage_rewrites(&self, rows: &[([u8; 32], ShHeadValue)]) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let slots_now = self.state.lock().unwrap().slots;
-        work.sort_unstable_by_key(|(k, _)| Self::hash_slot(k, slots_now));
-
         let cap = slots_now.saturating_mul(MAX_LOAD_NUM) / MAX_LOAD_DEN;
-        let mut i = 0usize;
+        let mut rows = rows.to_vec();
+        rows.sort_unstable_by_key(|(full, _)| Self::hash_slot(&Self::to_key(full), slots_now));
         let mut cache = SlotPageCache::new(self, slots_now);
-        while i < work.len() {
-            let (key, ref val) = work[i];
+        for (full, val) in &rows {
+            let key = Self::to_key(full);
+            if val.is_empty() {
+                write_clear(&mut cache, &key)?;
+                continue;
+            }
             let at_cap = {
                 let st = self.state.lock().unwrap();
                 st.occ_known && st.occupied >= cap
             };
-            if at_cap {
-                let mut full = [0u8; 32];
-                full[..SH_HEAD_KEY_LEN].copy_from_slice(&key);
-                if self.get(&full)?.is_none() {
-                    cache.flush()?;
-                    return Err(StoreError::Corrupt(SH_HEAD_FULL));
-                }
+            if at_cap && self.get(full)?.is_none() {
+                cache.flush()?;
+                return Err(StoreError::Corrupt(SH_HEAD_FULL));
             }
             let enc = pack8_bytes(val)?;
             match cache.try_insert(&key, &enc, true)? {
@@ -445,7 +617,6 @@ impl ScriptHashHead {
                             state.occupied = state.occupied.saturating_add(1);
                         }
                     }
-                    i += 1;
                 }
                 InsertResult::NeedSlot => {
                     cache.flush()?;
@@ -454,14 +625,39 @@ impl ScriptHashHead {
             }
         }
         cache.flush()?;
-        // Seal sidecar after batch when count is authoritative.
-        {
-            let state = self.state.lock().unwrap();
-            if state.occ_known {
-                let occ = state.occupied;
-                drop(state);
-                self.persist_occ(occ)?;
-            }
+        let state = self.state.lock().unwrap();
+        if state.occ_known {
+            let occ = state.occupied;
+            drop(state);
+            self.persist_occ(occ)?;
+        }
+        Ok(())
+    }
+
+    /// Sync the head, then drop its `*.ahead` image. No image means nothing to sync.
+    #[doc(hidden)]
+    pub fn sync_and_drop_ahead(&self) -> Result<(), StoreError> {
+        let side = ahead_path(self.file.path());
+        match std::fs::metadata(&side) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::io(&side, e)),
+        }
+        self.file.sync_data_only()?;
+        self.drop_ahead()
+    }
+
+    /// Remove a sidecar the file sync already covered.
+    #[doc(hidden)]
+    pub fn drop_ahead(&self) -> Result<(), StoreError> {
+        let side = ahead_path(self.file.path());
+        match std::fs::remove_file(&side) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::io(&side, e)),
+        }
+        if let Some(parent) = side.parent() {
+            file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
         }
         Ok(())
     }
@@ -494,31 +690,28 @@ impl ScriptHashHead {
         cap.saturating_sub(occupied)
     }
 
+    /// Slot each key takes on an empty table, including a later key displaced
+    /// by an earlier one in the same batch.
     #[doc(hidden)]
-    pub fn bulk_fill_empty(&self, entries: &[(ShHeadKey, ShHeadValue)]) -> Result<(), StoreError> {
-        debug_assert!(self.is_known_empty());
-        let slots = self.state.lock().unwrap().slots;
-        let nbytes = (slots as usize).saturating_mul(SH_HEAD_SLOT_SIZE);
-        let mut table = vec![0u8; nbytes];
-        let mut occupied = 0u64;
-        for (key, val) in entries {
-            let enc = pack8_bytes(val)?;
+    pub fn assign_empty_slots(slots: u64, keys: &[ShHeadKey]) -> Result<Vec<u64>, StoreError> {
+        if slots == 0 || !slots.is_power_of_two() {
+            return Err(StoreError::Corrupt("scripthash head bulk_fill full"));
+        }
+        let mut owner: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut out = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
             let mut slot = Self::hash_slot(key, slots);
             let mut placed = false;
             for _ in 0..slots {
-                let off = (slot as usize) * SH_HEAD_SLOT_SIZE;
-                let rec = sh_slot_at(&table, off);
-                let slot_key = bytes!(rec, 0, 16);
-                let slot_v = bytes!(rec, 16, 8);
-                if is_empty_slot(&slot_key, &slot_v) {
-                    table[off..off + SH_HEAD_KEY_LEN].copy_from_slice(key);
-                    table[off + SH_HEAD_KEY_LEN..off + SH_HEAD_SLOT_SIZE].copy_from_slice(&enc);
-                    occupied = occupied.saturating_add(1);
-                    placed = true;
-                    break;
-                }
-                if &slot_key == key {
-                    table[off + SH_HEAD_KEY_LEN..off + SH_HEAD_SLOT_SIZE].copy_from_slice(&enc);
+                if let Some(prev) = owner.get(&slot).copied() {
+                    if &keys[prev] == key {
+                        out.push(slot);
+                        placed = true;
+                        break;
+                    }
+                } else {
+                    owner.insert(slot, i);
+                    out.push(slot);
                     placed = true;
                     break;
                 }
@@ -528,8 +721,45 @@ impl ScriptHashHead {
                 return Err(StoreError::Corrupt("scripthash head bulk_fill full"));
             }
         }
-        self.file.write_at(FILE_HEADER_LEN as u64, &table)?;
-        self.set_occupied_known(occupied)?;
+        Ok(out)
+    }
+
+    #[doc(hidden)]
+    pub fn bulk_fill_empty(&self, entries: &[(ShHeadKey, ShHeadValue)]) -> Result<(), StoreError> {
+        debug_assert!(self.is_known_empty());
+        let slots = self.state.lock().unwrap().slots;
+        let keys: Vec<ShHeadKey> = entries.iter().map(|(key, _)| *key).collect();
+        let assigned = Self::assign_empty_slots(slots, &keys)?;
+        let mut final_slot: BTreeMap<u64, [u8; SH_HEAD_SLOT_SIZE]> = BTreeMap::new();
+        for (i, (key, val)) in entries.iter().enumerate() {
+            let enc = pack8_bytes(val)?;
+            let mut rec = [0u8; SH_HEAD_SLOT_SIZE];
+            rec[..SH_HEAD_KEY_LEN].copy_from_slice(key);
+            rec[SH_HEAD_KEY_LEN..].copy_from_slice(&enc);
+            final_slot.insert(assigned[i], rec);
+        }
+        // One write per run of adjacent slots. A run never spans an
+        // unassigned slot, so it writes only bytes the fill owns.
+        let mut run_off = 0u64;
+        let mut run: Vec<u8> = Vec::new();
+        for (slot, rec) in &final_slot {
+            let off = Self::slot_file_off(*slot);
+            if !run.is_empty() && off != run_off + run.len() as u64 {
+                self.file.write_at(run_off, &run)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                run_off = off;
+            }
+            run.extend_from_slice(rec);
+        }
+        if !run.is_empty() {
+            self.file.write_at(run_off, &run)?;
+        }
+        self.set_occupied_known(final_slot.len() as u64)?;
+        // No `.ahead` image on this path. The caller drops `scripthash.dirty`
+        // when this returns, so the head file has to be durable first.
+        self.file.sync_data_only()?;
         Ok(())
     }
 
@@ -578,13 +808,34 @@ impl ScriptHashHead {
         self.file.flush()
     }
 
+    /// Sync rewritten slots without the header. A slot table never changes
+    /// length, and the header page may sit outside a live mark's pages.
+    pub fn sync_slots(&self) -> Result<(), StoreError> {
+        self.file.sync_data_only()
+    }
+
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.file.flush_async()
     }
 }
 
-#[doc(hidden)]
-pub fn is_empty_slot(k: &ShHeadKey, v: &[u8; SH_HEAD_VALUE_LEN]) -> bool {
+fn write_clear(cache: &mut SlotPageCache<'_>, key: &ShHeadKey) -> Result<bool, StoreError> {
+    let mut slot = ScriptHashHead::hash_slot(key, cache.slots);
+    for _ in 0..cache.slots {
+        let (k, v) = cache.read_slot(slot)?;
+        if is_empty_slot(&k, &v) {
+            return Ok(false);
+        }
+        if k == *key {
+            cache.write_slot(slot, key, &[0u8; SH_HEAD_VALUE_LEN])?;
+            return Ok(true);
+        }
+        slot = (slot + 1) & (cache.slots - 1);
+    }
+    Ok(false)
+}
+
+fn is_empty_slot(k: &ShHeadKey, v: &[u8; SH_HEAD_VALUE_LEN]) -> bool {
     *k == [0u8; SH_HEAD_KEY_LEN] && *v == [0u8; SH_HEAD_VALUE_LEN]
 }
 
@@ -597,6 +848,14 @@ pub enum InsertResult {
     NeedSlot,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkSpill {
+    /// A full cache writes the wave, then drops it.
+    Durable,
+    /// A full cache keeps dirty chunks in RAM and never writes the head.
+    Preview,
+}
+
 #[doc(hidden)]
 pub struct SlotPageCache<'a> {
     pub head: &'a ScriptHashHead,
@@ -604,6 +863,8 @@ pub struct SlotPageCache<'a> {
     pub chunks: BTreeMap<u64, CachedChunk>,
     /// Number of `read_at` chunk faults (for microbenches / diagnostics).
     pub chunk_loads: u64,
+    spill: ChunkSpill,
+    spilled: BTreeMap<u64, CachedChunk>,
 }
 
 #[doc(hidden)]
@@ -621,7 +882,58 @@ impl<'a> SlotPageCache<'a> {
             slots,
             chunks: BTreeMap::new(),
             chunk_loads: 0,
+            spill: ChunkSpill::Durable,
+            spilled: BTreeMap::new(),
         }
+    }
+
+    /// Plan a guard image. Dirty chunks stay in RAM, including past one wave.
+    pub fn preview(mut self) -> Self {
+        self.spill = ChunkSpill::Preview;
+        self
+    }
+
+    fn make_preview_room(&mut self) {
+        if self.chunks.len() < CHUNK_CACHE_MAX {
+            return;
+        }
+        let taken = std::mem::take(&mut self.chunks);
+        for (idx, chunk) in taken {
+            if chunk.dirty {
+                self.spilled.insert(idx, chunk);
+            }
+        }
+    }
+
+    fn load_chunk(&mut self, chunk_idx: u64) -> Result<(), StoreError> {
+        if self.spill == ChunkSpill::Preview {
+            if let Some(chunk) = self.spilled.remove(&chunk_idx) {
+                self.make_preview_room();
+                self.chunks.insert(chunk_idx, chunk);
+                return Ok(());
+            }
+            self.make_preview_room();
+        } else if self.chunks.len() >= CHUNK_CACHE_MAX {
+            // This wave is durable before the next one starts, so a later
+            // flush does not rewrite pages the sidecar already retired.
+            self.flush_durable()?;
+        }
+        let base_slot = chunk_idx * SLOTS_PER_CHUNK;
+        let n = ((self.slots - base_slot) as usize).min(SLOTS_PER_CHUNK as usize);
+        let off = ScriptHashHead::slot_file_off(base_slot);
+        let len = n * SH_HEAD_SLOT_SIZE;
+        let mut data = vec![0u8; len];
+        self.head.file.read_at(off, &mut data)?;
+        self.chunk_loads = self.chunk_loads.saturating_add(1);
+        self.chunks.insert(
+            chunk_idx,
+            CachedChunk {
+                base_slot,
+                data,
+                dirty: false,
+            },
+        );
+        Ok(())
     }
 
     /// Probe-insert. When `allow_new` is false, only in-place updates of an
@@ -684,38 +996,76 @@ impl<'a> SlotPageCache<'a> {
     pub fn ensure_chunk(&mut self, slot: u64) -> Result<&mut CachedChunk, StoreError> {
         let chunk_idx = slot / SLOTS_PER_CHUNK;
         if !self.chunks.contains_key(&chunk_idx) {
-            if self.chunks.len() >= CHUNK_CACHE_MAX {
-                self.flush()?;
-            }
-            let base_slot = chunk_idx * SLOTS_PER_CHUNK;
-            let n = ((self.slots - base_slot) as usize).min(SLOTS_PER_CHUNK as usize);
-            let off = ScriptHashHead::slot_file_off(base_slot);
-            let len = n * SH_HEAD_SLOT_SIZE;
-            let mut data = vec![0u8; len];
-            self.head.file.read_at(off, &mut data)?;
-            self.chunk_loads = self.chunk_loads.saturating_add(1);
-            self.chunks.insert(
-                chunk_idx,
-                CachedChunk {
-                    base_slot,
-                    data,
-                    dirty: false,
-                },
-            );
+            self.load_chunk(chunk_idx)?;
         }
         Ok(self.chunks.get_mut(&chunk_idx).unwrap())
     }
 
     #[doc(hidden)]
     pub fn flush(&mut self) -> Result<(), StoreError> {
+        let mut blocks: BTreeMap<u64, [u8; 4096]> = BTreeMap::new();
+        for chunk in self.chunks.values().filter(|chunk| chunk.dirty) {
+            let off = ScriptHashHead::slot_file_off(chunk.base_slot);
+            let len = chunk.data.len() as u64;
+            let first = off & !4095;
+            let last = (off + len - 1) & !4095;
+            let mut block = first;
+            while block <= last {
+                if let std::collections::btree_map::Entry::Vacant(entry) = blocks.entry(block) {
+                    entry.insert(read_page(self.head.file.path(), &self.head.file, block)?);
+                }
+                let Some(image) = blocks.get_mut(&block) else {
+                    block += 4096;
+                    continue;
+                };
+                let lo = off.max(block);
+                let hi = (off + len).min(block + 4096);
+                let src = (lo - off) as usize;
+                let dst = (lo - block) as usize;
+                image[dst..dst + (hi - lo) as usize]
+                    .copy_from_slice(&chunk.data[src..src + (hi - lo) as usize]);
+                block += 4096;
+            }
+        }
+        if !blocks.is_empty() {
+            // A leftover sidecar from a failed write keeps pages this write
+            // does not replace; new images win on pages they cover.
+            let mut merged = load_ahead_pages(self.head.file.path())?;
+            merged.extend(blocks);
+            let buf = encode_ahead_pages(&merged);
+            let side = ahead_path(self.head.file.path());
+            file::write_synced_tmp_rename(&side, &buf)?;
+            #[cfg(debug_assertions)]
+            if take_fail_ahead(self.head.file.path()) {
+                return Err(StoreError::io(
+                    self.head.file.path(),
+                    std::io::Error::other("injected scripthash head ahead failure"),
+                ));
+            }
+        }
+        let mut writes = 0u32;
         for (_, chunk) in self.chunks.iter_mut() {
             if chunk.dirty {
                 let off = ScriptHashHead::slot_file_off(chunk.base_slot);
                 self.head.file.write_at(off, &chunk.data)?;
-                chunk.dirty = false;
+                writes = writes.saturating_add(1);
+                #[cfg(debug_assertions)]
+                if writes >= 2 && take_fail_second_write(self.head.file.path()) {
+                    return Err(StoreError::io(
+                        self.head.file.path(),
+                        std::io::Error::other("injected scripthash head second-write failure"),
+                    ));
+                }
             }
         }
         self.chunks.clear();
         Ok(())
+    }
+
+    /// [`Self::flush`] plus the head sync that drops the sidecar.
+    #[doc(hidden)]
+    pub fn flush_durable(&mut self) -> Result<(), StoreError> {
+        self.flush()?;
+        self.head.sync_and_drop_ahead()
     }
 }

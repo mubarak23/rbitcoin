@@ -21,7 +21,7 @@ Cookie file for TCP clients: [`wallets.md`](./wallets.md#tcp-rpc-cookie).
 | **ldk-node Electrum** | `--electrum-listen` TCP | Headers, `transaction.get` / broadcast, `estimatefee` work **without** `--sh-index`. `blockchain.scripthash.*`: JSON-RPC `scripthash index disabled`. TLS is reverse-proxy only (**Q-63**). |
 | **ldk-node bitcoind REST** | `--rpc-listen --rest` `GET /rest/block/` | Block bytes, headers, and hash-by-height. TCP `/rest/` is unauthenticated and off unless `--rest` is set. The BDK wallet still needs Esplora or Electrum with `--sh-index`. |
 | **LND** `bitcoind` + `rpcpolling` | TCP JSON-RPC, cookie file | Chain, tx, fee, and broadcast methods exist. ZMQ is not required on this path. Taproot detection falls through to `getdeploymentinfo`, which already lists buried taproot. See [LND](#lnd). |
-| **LND** Neutrino | BIP157 to a v2 peer | `--block-filter-index` serves basic filters and advertises `NODE_COMPACT_FILTERS` once they first reach the tip. Neutrino does not speak BIP324, so it cannot use this node's v2 listener. |
+| **LND** Neutrino | BIP157 to a peer | `--block-filter-index` serves basic filters and advertises `NODE_COMPACT_FILTERS` once they first reach the tip. Neutrino does not speak BIP324, so the public listener cannot serve it. A private `v1@` bind can. See [Neutrino](#neutrino). |
 | **LND** default `bitcoind` | ZMQ `rawblock` + `rawtx` | ZMQ is not served. Use `bitcoind.rpcpolling=true` instead. |
 | **Eclair** | Core wallet + ZMQ | Needs a wallet-enabled Core node (`getnewaddress` and the watch-only wallet) plus ZMQ. Both are absent here. |
 | **Zeus** embedded LND, Lightning Terminal, Loop, Pool, Faraday, tapd | Whatever LND is using | Same as the LND row they configure. |
@@ -205,7 +205,9 @@ bodies.
 
 ## LND
 
-Two chain sources exist in current LND. One can use this node. One cannot.
+Two chain sources exist in current LND. RPC polling can use this node.
+Neutrino can use a private `--net-permission-bind v1@` bind and cannot use
+the public listener.
 
 ### `bitcoind` with RPC polling
 
@@ -272,8 +274,11 @@ before that advertisement do not learn the bit; a later connection does.
 
 Neutrino's BIP324 handshake is still upstream work
 ([lightninglabs/neutrino#319](https://github.com/lightninglabs/neutrino/issues/319)).
-Until that client speaks v2, it cannot peer with this node. Serving v1
-P2P to make Neutrino connect is out of scope.
+Until that client speaks v2, it cannot use the public listener. An operator
+can point it at a private `--net-permission-bind v1@` bind: its own port,
+loopback or a private address, never advertised
+([`operator/operations.md`](./operator/operations.md)). That is not a public
+v1 service. Opening public v1 so Neutrino can attach stays out of scope.
 
 ### Default ZMQ mode
 

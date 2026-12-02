@@ -23,7 +23,7 @@ mutants = []
 
 [dependencies]
 rbitcoin-primitives = { workspace = true }
-mimalloc = { workspace = true }
+mimalloc-safe = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { version = "0.6", features = ["all"] }
 
