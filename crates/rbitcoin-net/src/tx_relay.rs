@@ -2439,6 +2439,7 @@ impl MempoolHub {
             w
         };
         self.inv_sizes.lock().unwrap().remove(&removed);
+        self.reorg_servable.lock().unwrap().remove(&removed);
     }
 
     /// Next accept generation (for peer `inv_gen_floor` at register).

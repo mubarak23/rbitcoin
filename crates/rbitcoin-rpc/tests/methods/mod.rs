@@ -5714,7 +5714,7 @@ fn mempool_under_pressure() {
     use bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
 
     let (ctx, _dir, _hub) = ctx_from_mature_pad(300_000_000);
-    pressure_same_rate_evicts_the_lighter_chunk(&ctx);
+    pressure_same_rate_evicts_the_tail_chunk(&ctx);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let (parent_hex, parent) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, spk.clone());
     let child = child_of(&parent, 1_000);

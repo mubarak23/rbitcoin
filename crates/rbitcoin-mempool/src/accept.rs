@@ -594,6 +594,14 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
+    /// Set when a failed replacement puts an already-admitted conflict back,
+    /// and for a tx a reorg puts back from a disconnected block. The weight
+    /// trim after its insert spares it when it is the worst chunk alone, so a
+    /// conflict is not lost to admissions that ran while it was out, and a
+    /// reorged parent is still in when its child arrives (#1923). The reorg
+    /// trims once after every tx. A new admit leaves this off and is trimmed
+    /// unprotected, as in Core.
+    pub restoring: bool,
     /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -1584,6 +1592,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
+            restoring: false,
             trust_warn: None,
             trust_structural,
             keep_mark: false,
