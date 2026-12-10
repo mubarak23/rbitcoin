@@ -2,7 +2,8 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, Chunk, SelectBudget, Selected, TxEntry, TxGraph,
+    MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
@@ -1919,7 +1920,8 @@ impl ActiveMempool {
         // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
         // conflicts are already unlinked and their deaths synced, so refusing
         // it here would leave them to a restore after the lock is released,
-        // which may not get them back. The next admit's trim takes it.
+        // which may not get them back. The trim drops other chunks instead,
+        // and drops the spared tx only if it alone is still over the cap.
         let spare = prep.restoring || !conflict_set.is_empty();
         if trim {
             match self.evict_to_budget(spare.then_some(txid)) {
@@ -2385,7 +2387,8 @@ impl ActiveMempool {
 
     /// Remove lowest-feerate chunks until `total_weight <= max_weight`.
     ///
-    /// Prefer not to evict `protect` (the just-accepted tx). Returns every txid dropped.
+    /// `protect` (a spared insert) goes only when no other chunk is left to
+    /// drop. Returns every txid dropped.
     pub fn evict_to_budget(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
         self.evict_worst_chunks(protect, EvictUntil::WeightBudget)
     }
@@ -2422,14 +2425,24 @@ impl ActiveMempool {
     }
 
     /// Drop the worst chunk. Empty means stop. `pwrite`s DEAD without a sync.
+    ///
+    /// When `protect` is the worst chunk alone, the next worst chunk goes
+    /// instead, so a spared insert does not stop the trim with the pool over
+    /// its cap. Only when no other chunk is left does `protect` go too.
     #[doc(hidden)]
     pub fn evict_worst_chunk_once(&mut self, protect: Option<Txid>) -> Vec<Txid> {
-        let Some((_rep, chunk)) = self.graph.worst_chunk() else {
-            return Vec::new();
+        let spared = |ch: &Chunk| ch.txids.len() == 1 && protect == ch.txids.first().copied();
+        let mut protect = protect;
+        let chunk = match self.graph.worst_chunks.values().find(|ch| !spared(ch)) {
+            Some(ch) => ch.clone(),
+            None => {
+                let Some((_rep, ch)) = self.graph.worst_chunk() else {
+                    return Vec::new();
+                };
+                protect = None;
+                ch
+            }
         };
-        if chunk.txids.len() == 1 && protect == chunk.txids.first().copied() {
-            return Vec::new();
-        }
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();

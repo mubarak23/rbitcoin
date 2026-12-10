@@ -2997,7 +2997,8 @@ fn equal_feerate_chain_evicts_only_the_tail_chunk() {
 
 /// A replacement that is the worst chunk alone in a full pool is not refused
 /// by its own trim. Its conflict is already unlinked by then, and a refusal
-/// would leave neither tx in the pool.
+/// would leave neither tx in the pool. The trim goes on past it and drops
+/// the next worst chunk, so the pool ends within its cap.
 #[test]
 fn replacement_is_spared_by_its_own_trim() {
     let dir = tmp_dir();
@@ -3007,20 +3008,22 @@ fn replacement_is_spared_by_its_own_trim() {
     let old = spend_tx(ops[0], 99_000);
     mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
     mp.accept_tx(&old, &utxos, TIP_OK).unwrap();
-    mp.max_weight = better.weight().to_wu() + old.weight().to_wu();
 
-    // Heavier than `old`, so the pool goes over the cap, at a feerate above
-    // `old` and below `better`, so it is the worst chunk.
+    // Heavier than `old`, at a feerate above `old` and below `better`, so it
+    // is the worst chunk. The cap fits it alone but not beside `better`.
     let fat_wu = fat_spend(ops[0], 100_000, 0).weight().to_wu();
     let replacement = fat_spend(ops[0], 100_000, fee_at_least(fat_wu, 20_000));
     assert!(replacement.weight().to_wu() > old.weight().to_wu());
+    mp.max_weight = replacement.weight().to_wu() + better.weight().to_wu() - 1;
     let r = mp
         .accept_tx(&replacement, &utxos, TIP_OK)
         .expect("the replacement is not refused by its own trim");
     assert_eq!(r.replaced, vec![old.compute_txid()]);
+    assert_eq!(r.evicted, vec![better.compute_txid()]);
     assert!(mp.graph.contains(&replacement.compute_txid()));
     assert!(!mp.graph.contains(&old.compute_txid()));
-    assert!(mp.graph.contains(&better.compute_txid()));
+    assert!(!mp.graph.contains(&better.compute_txid()));
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3050,14 +3053,34 @@ fn restored_conflict_is_spared_by_the_weight_trim() {
     );
     assert!(!fresh.graph.contains(&restored.compute_txid()));
 
+    // Spared, it stays and the trim drops the next worst chunk instead.
     mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
         .expect("a restored conflict is not trimmed");
     assert!(
         mp.graph.contains(&restored.compute_txid()),
         "restored stays"
     );
-    assert!(mp.graph.contains(&better.compute_txid()), "better stays");
+    assert!(!mp.graph.contains(&better.compute_txid()), "better goes");
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
+
+    // When nothing else is left to drop and it is still over the cap, it
+    // goes too.
+    let tight_dir = tmp_dir();
+    let mut tight = ActiveMempool::open_or_create(&tight_dir).unwrap();
+    tight.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    tight.max_weight = restored.weight().to_wu() - 1;
+    let err = tight
+        .reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(!tight.graph.contains(&restored.compute_txid()));
+    assert!(tight.graph.total_weight() <= tight.max_weight, "within the cap");
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fresh_dir);
+    let _ = std::fs::remove_dir_all(&tight_dir);
 }
 
 /// A package parent that is the worst chunk on its own is not trimmed
