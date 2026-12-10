@@ -6929,8 +6929,7 @@ impl MempoolHub {
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };
-      
-        let mut prep = self.admit_staged(tx, utxo, spec, &mut stages, &mut lock_us)?;
+        let mut prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
         // Its own trim spares it, so a low-feerate parent is still in when its
         // child is staged. `reorg_reaccept` trims once after every tx.
         prep.restoring = true;

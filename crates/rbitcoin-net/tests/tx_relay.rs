@@ -723,7 +723,7 @@ fn reorg_reaccept_keeps_a_cpfp_parent_for_its_child() {
         let g = hub.lock_read();
         assert!(g.graph.total_weight() <= g.max_weight, "within the cap");
     }
-
+}
 /// A tx put back by `reorg_reaccept` reports the sigop-adjusted weight, not
 /// its raw weight: 100 legacy CHECKSIG ops cost 400 sigops, which is 8,000 WU
 /// at the default 20 bytes per sigop.
