@@ -3077,7 +3077,10 @@ fn restored_conflict_is_spared_by_the_weight_trim() {
         "{err:?}"
     );
     assert!(!tight.graph.contains(&restored.compute_txid()));
-    assert!(tight.graph.total_weight() <= tight.max_weight, "within the cap");
+    assert!(
+        tight.graph.total_weight() <= tight.max_weight,
+        "within the cap"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&fresh_dir);
     let _ = std::fs::remove_dir_all(&tight_dir);

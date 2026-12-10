@@ -2,8 +2,7 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, Chunk, SelectBudget, Selected, TxEntry, TxGraph,
-    MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, Chunk, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
