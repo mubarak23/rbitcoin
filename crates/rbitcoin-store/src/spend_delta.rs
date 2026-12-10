@@ -88,7 +88,9 @@ use crate::file::{
     fsync_parent_dir, write_synced_tmp_rename, GrowPolicy, TableFile, FILE_HEADER_LEN,
 };
 use crate::tx_table::BODY_PAGE_SIZE;
-use rbitcoin_primitives::{schema_file_openable, TableKind, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{
+    schema_file_openable, DisjointBits, TableKind, SCHEMA_VERSION, STORE_MAGIC,
+};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
@@ -414,7 +416,18 @@ const BASE_BITS: u32 = 7;
 /// A filled count is kept in units of this many slots, rounded up.
 const BASE_UNIT: u16 = 8;
 
-type Slot = [u8; SLOT];
+pub(crate) type Slot = [u8; SLOT];
+
+/// One delta lookup: the value this layer knows, and whether a
+/// `spent.body` page is the base under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotAt {
+    /// `Some` is a note, an explicit zero, or a record entry. `None`
+    /// means the slot reads the page's `spent.body` base.
+    pub value: Option<Slot>,
+    /// True when the page has a base a fold wrote.
+    pub body: bool,
+}
 
 /// A note's key: the index of the slot holding byte `abs`, as
 /// [`page_of`] and [`rel_of`] place it.
@@ -680,12 +693,10 @@ impl Placed {
         {
             return Err(StoreError::Corrupt("spent.delta record out of range"));
         }
-        Ok(Self(
-            u64::from(seg) << (OFF_BITS + LEN_BITS + BASE_BITS)
-                | (off / 2) << (LEN_BITS + BASE_BITS)
-                | (len as u64 / 2) << BASE_BITS
-                | u64::from(base.0),
-        ))
+        let word = DisjointBits::place_above(u64::from(base.0), len as u64 / 2, BASE_BITS);
+        let word = DisjointBits::place_above(word, off / 2, LEN_BITS + BASE_BITS);
+        let word = DisjointBits::place_above(word, u64::from(seg), OFF_BITS + LEN_BITS + BASE_BITS);
+        Ok(Self(word))
     }
 
     /// A page whose slots are all in `spent.body` over `base`: zero when the
@@ -759,9 +770,11 @@ fn entry_placed(e: &[u8]) -> Result<Placed, StoreError> {
 /// Nonzero slots in a whole page image.
 fn filled_in(page_off: u64, image: &[u8]) -> usize {
     image
-        .chunks_exact(SLOT)
+        .as_chunks::<SLOT>()
+        .0
+        .iter()
         .skip(first_rel(page_off))
-        .filter(|slot| *slot != ZERO.as_slice())
+        .filter(|slot| slot.as_slice() != ZERO.as_slice())
         .count()
 }
 
@@ -947,11 +960,15 @@ impl<'a> Record<'a> {
     }
 
     fn entries(self) -> impl Iterator<Item = (u16, Slot)> + 'a {
-        self.0[REC_HEAD..].chunks_exact(REC_ENTRY).map(|e| {
-            let mut meta = [0u8; SLOT];
-            meta.copy_from_slice(&e[2..]);
-            (rd_u16(e, 0), meta)
-        })
+        self.0[REC_HEAD..]
+            .as_chunks::<REC_ENTRY>()
+            .0
+            .iter()
+            .map(|e| {
+                let mut meta = [0u8; SLOT];
+                meta.copy_from_slice(&e[2..]);
+                (rd_u16(e, 0), meta)
+            })
     }
 
     /// [`Self::entries`], once every `rel` is checked ascending and inside
@@ -1053,20 +1070,27 @@ impl Commit {
         self.ring.last().map(|&(_, tip)| tip)
     }
 
-    /// Newest generation whose sealed tip is at or below `durable`. Ring tips
-    /// never fall except all together, so every older generation qualifies
-    /// too. Zero when the ring cannot vouch for any generation.
+    /// Newest generation whose own tip, and every older ring tip, is at or
+    /// below `durable`. A disconnect can lower the newest tip and leave the
+    /// previous one above it; that older generation has not been filtered,
+    /// so it does not fold. Zero when the ring cannot vouch for any
+    /// generation.
     fn folds_through(&self, durable: u32) -> u32 {
-        match self.ring.iter().rev().find(|&&(_, tip)| tip <= durable) {
-            Some(&(generation, _)) => generation,
-            None => 0,
+        let mut through = 0;
+        for &(generation, tip) in &self.ring {
+            if tip > durable {
+                break;
+            }
+            through = generation;
         }
+        through
     }
 
-    /// The next commit. A checkpoint never lowers the ring tip: a record
+    /// The next commit. A `Raise` never lowers the ring tip: a record
     /// rewritten at this generation still carries every older slot on its
-    /// page. Only the open filter, which has dropped every slot above its tip,
-    /// lowers it.
+    /// page. `Seal::Filtered` lowers every ring tip to the filter's tip.
+    /// A disconnect, and a filter that rewrites no page, lower tips in
+    /// place and do not go through this function.
     #[allow(clippy::too_many_arguments)]
     fn next(
         &self,
@@ -1302,7 +1326,7 @@ impl Idx {
             let n = (base_pages - page).min(LOAD_CHUNK_PAGES);
             buf.resize((n * DIR_ENTRY) as usize, 0);
             self.base.pread_all(HEAD + page * DIR_ENTRY, &mut buf)?;
-            entries.extend(buf.chunks_exact(DIR_ENTRY as usize).map(|e| {
+            entries.extend(buf.as_chunks::<{ DIR_ENTRY as usize }>().0.iter().map(|e| {
                 let mut entry = [0u8; DIR_ENTRY as usize];
                 entry.copy_from_slice(e);
                 entry
@@ -1337,7 +1361,7 @@ impl Idx {
             if crc32(&[&head, &buf]) != sum {
                 return Err(StoreError::Corrupt("spent.delta log batch checksum"));
             }
-            for e in buf.chunks_exact(LOG_ENTRY as usize) {
+            for e in buf.as_chunks::<{ LOG_ENTRY as usize }>().0 {
                 let page = rd_u32(e, 0) as usize;
                 if page >= entries.len() || rd_u32(e, 4) != generation {
                     return Err(StoreError::Corrupt("spent.delta log entry out of range"));
@@ -1695,6 +1719,12 @@ impl SpendPageLog {
         self.lock().stats()
     }
 
+    /// Highest confirmed tip the committed ring vouches for.
+    /// `None` when no generation has been published.
+    pub(crate) fn commit_sealed_tip(&self) -> Option<u32> {
+        self.lock().commit.sealed_tip()
+    }
+
     pub fn bind_sync_wake(&self, wake: SpendSyncWake) {
         *self
             .pace
@@ -1919,7 +1949,7 @@ impl SpendPageLog {
     /// The slot at `abs`. `None`: `spent.body` holds it, on a page a fold
     /// wrote. A page no fold wrote reads zero where the delta holds nothing.
     pub fn slot(&self, abs: u64) -> Result<Option<Slot>, StoreError> {
-        Ok(self.slots_at(&[abs])?[0])
+        Ok(self.slots_at_with_body(&[abs])?[0].value)
     }
 
     /// [`Self::slot`] for many slots.
@@ -1939,19 +1969,46 @@ impl SpendPageLog {
         abs: &[u64],
         backend: crate::io_backend::ReadIoBackend,
     ) -> Result<Vec<Option<Slot>>, StoreError> {
-        let mut out = vec![Some(ZERO); abs.len()];
+        Ok(self
+            .slots_at_with_body_backend(abs, backend)?
+            .into_iter()
+            .map(|at| at.value)
+            .collect())
+    }
+
+    /// [`Self::slot`] for many slots, plus whether each page has a
+    /// `spent.body` base. The caller that reads bases needs the flag even
+    /// when this layer already has an override for the slot.
+    pub(crate) fn slots_at_with_body(&self, abs: &[u64]) -> Result<Vec<SlotAt>, StoreError> {
+        self.slots_at_with_body_backend(abs, crate::io_backend::read_io_backend())
+    }
+
+    pub(crate) fn slots_at_with_body_backend(
+        &self,
+        abs: &[u64],
+        backend: crate::io_backend::ReadIoBackend,
+    ) -> Result<Vec<SlotAt>, StoreError> {
+        let mut out = vec![
+            SlotAt {
+                value: Some(ZERO),
+                body: false,
+            };
+            abs.len()
+        ];
         let mut misses: BTreeMap<u64, RecordMiss> = BTreeMap::new();
         {
             let g = self.lock();
             for (i, &off) in abs.iter().enumerate() {
                 let (page_off, rel) = (page_of(off), rel_of(off));
+                let placed = placed_at(&g, page_off).at();
+                out[i].body = at_has_body(&placed);
                 if let Some(meta) = g.note_at(off) {
-                    out[i] = Some(meta);
+                    out[i].value = Some(meta);
                     continue;
                 }
-                match placed_at(&g, page_off).at() {
+                match placed {
                     At::Zero => {}
-                    At::Body => out[i] = None,
+                    At::Body => out[i].value = None,
                     At::Rec {
                         seg,
                         offset,
@@ -1986,7 +2043,7 @@ impl SpendPageLog {
     fn read_record_misses(
         misses: BTreeMap<u64, RecordMiss>,
         backend: crate::io_backend::ReadIoBackend,
-        out: &mut [Option<Slot>],
+        out: &mut [SlotAt],
     ) -> Result<(), StoreError> {
         struct Page {
             page_off: u64,
@@ -2109,7 +2166,7 @@ impl SpendPageLog {
                 for rec in &span.recs {
                     let record = Record::check(&span.buf[rec.at..rec.at + rec.len], rec.page_off)?;
                     for &(rel, i) in &rec.wanted {
-                        out[i] = match record.get(rel) {
+                        out[i].value = match record.get(rel) {
                             Some(meta) => Some(meta),
                             None if rec.base.is_body() => None,
                             None => Some(ZERO),
@@ -2137,6 +2194,11 @@ impl SpendPageLog {
             self.pace.arm();
         }
         Ok(())
+    }
+
+    /// True when confirm has no spend notes waiting for this checkpoint.
+    pub(crate) fn open_is_empty(&self) -> bool {
+        self.lock().open.is_empty()
     }
 
     /// Move the open notes into the sealed layer. `tip` is the confirmed tip
@@ -2238,11 +2300,20 @@ impl SpendPageLog {
         g.frozen = None;
     }
 
+    /// The in-process freeze tip never stays above `tip`.
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
+        let mut g = self.lock();
+        if g.sealed_tip.is_some_and(|have| have > tip) {
+            g.sealed_tip = Some(tip);
+        }
+    }
+
     /// Zero every committed slot `keep` rejects on pages a generation wrote
     /// while sealing spends above `tip`.
     ///
-    /// Open runs this after a crash may have cut blocks the delta names
-    /// spends from, and before anything is appended, so a spender fk past
+    /// Open runs this before replay, and every checkpoint runs it before
+    /// the fold. A crash may have cut blocks the delta names spends from.
+    /// On open this is before anything is appended, so a spender fk past
     /// the recovered tip has not been handed to another create yet. The ring
     /// names those generations. When all of it is above `tip`, older
     /// generations may be too, and every page is checked.
@@ -2255,15 +2326,28 @@ impl SpendPageLog {
             let g = self.lock();
             (g.commit.ring.clone(), g.commit.dir_pages)
         };
-        let suspect: Vec<u32> = ring
+        // A disconnect lowers the newest tip and leaves the previous entry
+        // above it. That decrease is the only one a publish does not write.
+        // Every named generation can still hold a spend from before the
+        // lower, including after the chain tip has caught the old height.
+        let decreased = ring.windows(2).any(|pair| pair[1].1 < pair[0].1);
+        let low = ring.iter().map(|&(_, t)| t).min().unwrap_or(tip);
+        let mut suspect: Vec<u32> = ring
             .iter()
-            .filter(|&&(_, t)| t > tip)
+            .filter(|&&(_, t)| t > tip || decreased)
             .map(|&(g, _)| g)
             .collect();
+        suspect.sort_unstable();
+        suspect.dedup();
         if suspect.is_empty() {
+            // No generation claims a height above `tip`. An in-process freeze
+            // can still remember one; the next raise would publish it.
+            self.cap_sealed_tip(tip);
             return Ok(());
         }
-        let every_page = ring.len() == RING && ring[0].1 > tip;
+        // Fallen generations are only at risk once the reorg passed the
+        // oldest ring tip. A one-block reorg stays inside the ring.
+        let every_page = ring.len() == RING && (ring[0].1 > tip || (decreased && low < ring[0].1));
         if every_page {
             rbitcoin_log::warn!(
                 "store: every spent.delta generation in the ring sealed spends above tip {tip}; checking every page"
@@ -2292,10 +2376,25 @@ impl SpendPageLog {
                 pages.abandon(start);
             }
         }
+        // The chain tip selects what is stale. The seal stays at a newer
+        // ring tip that is already behind the chain: that gap is what open
+        // replays, and sealing at the chain tip would skip it.
+        let seal_tip = self
+            .lock()
+            .commit
+            .sealed_tip()
+            .map_or(tip, |have| have.min(tip));
+        if pages.is_empty() {
+            // The scan found nothing above `tip`. Drop parked heights in
+            // place. A new generation would fill the ring and make the next
+            // disconnect read every page.
+            self.lower_all_ring_tips(&mut w, seal_tip)?;
+            return Ok(());
+        }
         let plan = Plan {
             pages,
             dir_pages,
-            seal: Seal::Filtered(tip),
+            seal: Seal::Filtered(seal_tip),
             ..Plan::default()
         };
         self.publish(&mut w, plan, &mut CheckpointReport::default())
@@ -2305,28 +2404,21 @@ impl SpendPageLog {
     ///
     /// A 29 body was written by Class A and folds alike, so every page with
     /// a nonzero slot becomes a page that reads `spent.body`, with its
-    /// count; one pass reads the body once. Each 29 image keeps only the
-    /// slots that differ from the body page, as a record over it. The page
-    /// straddling the published end keeps its slots as a record over zeroes,
-    /// so bytes a crashed 29 append left past the end are never read.
+    /// count; one pass reads the body once. The page straddling the
+    /// published end keeps its slots as a record over zeroes, so bytes a
+    /// crashed 29 append left past the end are never read.
     ///
-    /// An overlay that already published a generation adopted it on an
-    /// earlier open that stopped before the 29 files were removed.
+    /// A delta that already published a generation skips this: an earlier
+    /// open adopted the body and stopped before the 29 files were removed.
     #[doc(hidden)]
-    pub fn adopt_v29(
-        &self,
-        images: Vec<(u64, Vec<u8>)>,
-        tip: u32,
-        body: &dyn SpentBody,
-    ) -> Result<(), StoreError> {
+    pub fn adopt_v29(&self, body: &dyn SpentBody) -> Result<(), StoreError> {
         let mut w = self.writer();
         if self.lock().commit.generation != 0 {
             return Ok(());
         }
         let end = body.published_len();
-        let mut images: HashMap<u64, Vec<u8>> = images.into_iter().collect();
         let mut plan = Plan {
-            seal: Seal::Raise(tip),
+            seal: Seal::Raise(0),
             ..Plan::default()
         };
         let mut chunk = vec![0u8; (LOAD_CHUNK_PAGES * PAGE) as usize];
@@ -2337,21 +2429,19 @@ impl SpendPageLog {
             for (i, page) in chunk[..n].chunks(PAGE as usize).enumerate() {
                 let off = page_off + i as u64 * PAGE;
                 let mut slots = BTreeMap::new();
-                if let Some(image) = images.remove(&off) {
-                    for (rel, meta) in image.chunks_exact(SLOT).enumerate().skip(first_rel(off)) {
-                        let at = rel * SLOT;
-                        if page.get(at..at + SLOT) != Some(meta) {
-                            slots.insert(rel as u16, meta.try_into().expect("one slot"));
-                        }
-                    }
-                }
                 let whole = off + PAGE <= end;
                 if !whole {
-                    for (rel, meta) in page.chunks_exact(SLOT).enumerate().skip(first_rel(off)) {
-                        if meta != ZERO.as_slice() {
+                    for (rel, meta) in page
+                        .as_chunks::<SLOT>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .skip(first_rel(off))
+                    {
+                        if meta.as_slice() != ZERO.as_slice() {
                             slots
                                 .entry(rel as u16)
-                                .or_insert_with(|| meta.try_into().expect("one slot"));
+                                .or_insert_with(|| meta.as_slice().try_into().expect("one slot"));
                         }
                     }
                 }
@@ -2453,6 +2543,9 @@ impl SpendPageLog {
         let (sealed, tip) = {
             let g = self.lock();
             let Some(sealed) = g.sealed.clone() else {
+                let tip = g.sealed_tip.unwrap_or(0);
+                drop(g);
+                self.raise_commit_sealed_tip(&mut w, tip)?;
                 return Ok(report);
             };
             (sealed, g.sealed_tip.unwrap_or(0))
@@ -2974,6 +3067,12 @@ impl SpendPageLog {
                 g.place(page as usize, at);
             }
             g.commit = commit;
+            // The filter is the only publish that lowers the ring. The
+            // in-process tip has to follow, or the next raise publishes the
+            // old one again.
+            if let Seal::Filtered(tip) = plan.seal {
+                g.sealed_tip = Some(tip);
+            }
             if let Some(r) = &plan.retire {
                 if g.sealed.as_ref().is_some_and(|s| Arc::ptr_eq(s, r)) {
                     g.sealed = None;
@@ -3001,6 +3100,134 @@ impl SpendPageLog {
         self.unlink_doomed(w);
         report.unlink_ms = ms_since(t);
         self.pace.notify_room();
+        Ok(())
+    }
+
+    /// Lower the newest ring tip to `tip` without publishing a generation.
+    ///
+    /// The height that entry used to name stays on the ring, so a later
+    /// filter can still see spends sealed there. A one-entry ring gains a
+    /// second entry with the same generation. A longer ring parks that
+    /// height on the previous entry and then lowers the newest. Calling
+    /// again only moves the newest tip.
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        let mut w = self.writer();
+        self.settle(&mut w)?;
+        let commit = {
+            let mut g = self.lock();
+            if g.sealed_tip.is_some_and(|have| have > tip) {
+                g.sealed_tip = Some(tip);
+            }
+            let mut commit = g.commit.clone();
+            let Some(&(_, old)) = commit.ring.last() else {
+                return Ok(());
+            };
+            if old <= tip {
+                return Ok(());
+            }
+            let n = commit.ring.len();
+            if n == 1 {
+                let generation = commit.ring[0].0;
+                commit.ring.push((generation, tip));
+            } else if commit.ring[n - 1].0 == commit.ring[n - 2].0
+                && commit.ring[n - 1].1 < commit.ring[n - 2].1
+            {
+                commit.ring[n - 1].1 = tip;
+            } else {
+                let old = commit.ring[n - 1].1;
+                if commit.ring[n - 2].1 < old {
+                    commit.ring[n - 2].1 = old;
+                }
+                commit.ring[n - 1].1 = tip;
+            }
+            commit
+        };
+        self.commit_ring_tips(&mut w, commit, tip)
+    }
+
+    /// The filter rewrote nothing. Every ring tip above `tip` falls to it.
+    /// A tip already behind `tip` stays: that is the replay cursor.
+    fn lower_all_ring_tips(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+        self.settle(w)?;
+        let commit = {
+            let g = self.lock();
+            let mut commit = g.commit.clone();
+            let mut changed = false;
+            for entry in &mut commit.ring {
+                if entry.1 > tip {
+                    entry.1 = tip;
+                    changed = true;
+                }
+            }
+            if !changed {
+                drop(g);
+                self.cap_sealed_tip(tip);
+                return Ok(());
+            }
+            commit
+        };
+        self.commit_ring_tips(w, commit, tip)
+    }
+
+    /// Install `commit` as the ring on disk. Caps the in-process tip at
+    /// `cap_to` and no lower: the ring's newest tip can sit under the chain.
+    fn commit_ring_tips(
+        &self,
+        w: &mut Writer,
+        commit: Commit,
+        cap_to: u32,
+    ) -> Result<(), StoreError> {
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_some_and(|have| have > cap_to) {
+                g.sealed_tip = Some(cap_to);
+            }
+        }
+        if let Some(e) = landed {
+            w.dir_unsynced = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Record `tip` on the newest ring entry when this checkpoint sealed no notes.
+    ///
+    /// The marker is about to name `tip`. Leaving the ring behind it would
+    /// make the next open replay a gap that has no spends. No new generation:
+    /// the last one already holds every spend this commit can name.
+    fn raise_commit_sealed_tip(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+        let commit = {
+            let g = self.lock();
+            let mut commit = g.commit.clone();
+            // A disconnect parked the old height on the previous entry
+            // and lowered the newest. Raising that newest tip in place
+            // would hide the parked height from the filter.
+            if commit.ring.windows(2).any(|pair| pair[1].1 < pair[0].1) {
+                return Ok(());
+            }
+            let Some(last) = commit.ring.last_mut() else {
+                return Ok(());
+            };
+            if last.1 >= tip {
+                return Ok(());
+            }
+            last.1 = tip;
+            commit
+        };
+        let landed = self.write_commit(&commit)?;
+        {
+            let mut g = self.lock();
+            g.commit = commit;
+            if g.sealed_tip.is_none_or(|have| have < tip) {
+                g.sealed_tip = Some(tip);
+            }
+        }
+        if let Some(e) = landed {
+            w.dir_unsynced = true;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -3232,12 +3459,14 @@ impl SpendPageLog {
                 let mut image = vec![0u8; (body_end - page_off) as usize];
                 body.read(page_off, &mut image)?;
                 for (rel, meta) in image
-                    .chunks_exact(SLOT)
+                    .as_chunks::<SLOT>()
+                    .0
+                    .iter()
                     .enumerate()
                     .skip(first_rel(page_off))
                 {
-                    if meta != ZERO.as_slice() {
-                        slots.insert(rel as u16, meta.try_into().expect("one slot"));
+                    if meta.as_slice() != ZERO.as_slice() {
+                        slots.insert(rel as u16, meta.as_slice().try_into().expect("one slot"));
                     }
                 }
             }
@@ -3556,7 +3785,10 @@ const FOLD_PAGE: usize = 8 + PAGE as usize;
 
 /// `(page_off, image)` for each page laid out back to back in `buf`.
 fn page_images(buf: &[u8]) -> impl Iterator<Item = (u64, &[u8])> + '_ {
-    buf.chunks_exact(FOLD_PAGE).map(|c| (rd_u64(c, 0), &c[8..]))
+    buf.as_chunks::<FOLD_PAGE>()
+        .0
+        .iter()
+        .map(|c| (rd_u64(c, 0), &c[8..]))
 }
 
 /// Whole composed pages a fold is copying over `spent.body` pages that
@@ -3674,6 +3906,15 @@ fn placed_at(g: &Inner, page_off: u64) -> Placed {
         .get((page_off / PAGE) as usize)
         .copied()
         .unwrap_or_default()
+}
+
+/// True when a `spent.body` page is the base under this directory entry.
+fn at_has_body(at: &At) -> bool {
+    match at {
+        At::Body => true,
+        At::Rec { base, .. } => base.is_body(),
+        At::Zero => false,
+    }
 }
 
 /// What the directory scan learned about each segment it names.

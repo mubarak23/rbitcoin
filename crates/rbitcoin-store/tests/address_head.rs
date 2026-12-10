@@ -36,7 +36,22 @@ fn probe_batch(h: &AddressHead, txids: &[[u8; 32]]) -> Result<Vec<Vec<Fk>>, Stor
     Ok(h.probe_fks_batch(txids))
 }
 
-/// Raw slot word (`rel | fp << bits`).
+#[test]
+fn probe_index_puts_the_page_above_the_local_slot() {
+    let mut txid = [0u8; 32];
+    txid[0] = 0x80;
+    txid[1] = 0xff;
+    let bits = 20;
+    let page = page_index(&txid, bits);
+    let local = h1_in_page(&txid, bits);
+    let slot = probe_index(&txid, 0, bits);
+    assert!(page > 0 && local > 0);
+    assert_eq!(slot, page * PAGE_SLOTS + local);
+    assert_eq!(slot & (PAGE_SLOTS - 1), local);
+    assert_eq!(slot >> PAGE_SLOT_BITS, page);
+}
+
+/// Raw slot word (`rel` in the low `bits`, fingerprint above).
 fn read_slot_raw(h: &AddressHead, slot: u64) -> u32 {
     h.slot_word(slot)
 }
@@ -142,6 +157,64 @@ fn page_local_double_hash_stays_in_page() {
     }
     // Distinct depths should differ (odd h2).
     assert_ne!(probe_index(&k, 0, bits), probe_index(&k, 1, bits));
+}
+
+/// Neighborhood of page-local h1/h2 masks and ProbeCands inline/spill.
+#[test]
+fn page_local_h1_h2_and_probe_cands() {
+    let k = [0x11u8; 32];
+    assert_eq!(h1_in_page(&k, 8), 0x11);
+    assert_eq!(h2_in_page(&k, 8), 0x11);
+    let h1_16 = h1_in_page(&k, 16);
+    let h2_16 = h2_in_page(&k, 16);
+    assert_eq!(h1_16, 0x111);
+    assert_eq!(h2_16, 0x111);
+    assert_eq!(h1_in_page(&k, 26), 68);
+    // A one-hot top byte does not survive `bits + PAGE_SLOT_BITS` under the page mask.
+    let mut top_key = [0u8; 32];
+    top_key[0] = 0x01;
+    assert_eq!(h1_in_page(&top_key, 16), 256);
+    assert_eq!(h2_16 & 1, 1, "h2 stays odd");
+    assert_ne!(h2_in_page(&k, 8), h2_in_page(&k, 16));
+
+    let mut empty = ProbeCands::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    empty.push(0, 1);
+    assert!(!empty.is_empty());
+    assert_eq!(empty.len(), 1);
+    let mut other = ProbeCands::default();
+    other.push(0, 2);
+    assert_ne!(empty, other);
+    other = ProbeCands::default();
+    other.push(0, 1);
+    assert_eq!(empty, other);
+    let mut spill = ProbeCands::default();
+    for i in 0..(PROBE_CANDS_INLINE as u32 + 2) {
+        spill.push(i, u64::from(i) + 1);
+    }
+    assert_eq!(spill.len(), PROBE_CANDS_INLINE + 2);
+    assert!(!spill.is_empty());
+    let mut copy = ProbeCands::default();
+    for i in 0..(PROBE_CANDS_INLINE as u32 + 2) {
+        copy.push(i, u64::from(i) + 1);
+    }
+    assert_eq!(spill, copy);
+    copy.push(99, 99);
+    assert_ne!(spill, copy);
+}
+
+#[test]
+fn dump_page_hop_counts_occupied_slots() {
+    let h = AddressHead::empty(HeadLayout::new(16).unwrap());
+    let mut txid = [0u8; 32];
+    txid[0] = 0x42;
+    let empty = h.dump_page_hop(&txid);
+    assert_eq!(empty.occupied, 0);
+    insert_one(&h, &txid, Fk(7)).unwrap();
+    let filled = h.dump_page_hop(&txid);
+    assert!(filled.occupied >= 1);
+    assert!(!filled.scan.cands.is_empty());
 }
 
 #[test]
@@ -411,6 +484,24 @@ fn fingerprint_uses_bytes_16_through_23() {
     let mixed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1));
     assert_eq!(fingerprint(&mixed, 32), 0);
     assert_eq!(fingerprint(&mixed, 10), 3_968_334);
+}
+
+#[test]
+fn insert_rejects_a_create_wider_than_the_slot() {
+    // `insert_writes_the_fingerprint_into_the_file` uses create fks 1..=300
+    // in a 10-bit head. 2^10 is the first rel that does not fit.
+    let path = tmp("wide-fk");
+    let h = head_bits(&path, 10).unwrap();
+    let mut txid = [0u8; 32];
+    txid[0] = 1;
+    let err = insert_one(&h, &txid, Fk(1 << 10)).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidFk));
+    let err = insert_one(&h, &txid, Fk((1 << 10) + 1)).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidFk));
+    insert_one(&h, &txid, Fk((1 << 10) - 1)).unwrap();
+    assert_eq!(probe_one(&h, &txid).unwrap(), vec![Fk((1 << 10) - 1)]);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(meta_path(&path));
 }
 
 /// Every occupied slot carries its key's fingerprint. Insert does not
@@ -774,6 +865,13 @@ fn insert_rejects_a_null_or_wide_fk() {
     };
     assert_eq!(load_ratio(10, 0), 0.0);
     assert_eq!((100_f64 * HEAD_LOAD_START).floor() as u64, 80);
+}
+
+/// A thread's `tx.head` width wins over the scale default. An out-of-range
+/// width is ignored.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_head_bits_override_wins_over_scale() {
     with_tx_head_bits("999", || {
         assert_eq!(bits_for_scale(HeadScale::Tiny), TINY_BITS);
         assert_eq!(bits_for_scale(HeadScale::Mainnet), MAINNET_BITS);
@@ -809,6 +907,7 @@ fn tx_head_bits_env_does_not_change_scale() {
 }
 
 /// One thread's head-width choice must not change another thread's scale default.
+#[cfg(debug_assertions)]
 #[test]
 fn tx_head_bits_on_one_thread_leaves_the_other_at_scale() {
     use std::sync::mpsc;

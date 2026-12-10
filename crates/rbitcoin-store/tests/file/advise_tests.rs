@@ -93,7 +93,10 @@ fn grow_tight_adds_one_mib_not_slab() {
     f.write_at(FILE_HEADER_LEN as u64, &payload).unwrap();
     let on_disk = std::fs::metadata(&path).unwrap().len();
     // need ≈ 16+2048; tight grow is need+1MiB, never a 64–256 MiB slab.
-    assert!(on_disk > 2048);
+    assert!(
+        on_disk >= 1024 * 1024,
+        "tight grow is need plus 1 MiB, got {on_disk}"
+    );
     assert!(
         on_disk < 2 * 1024 * 1024,
         "tight grow should stay near 1 MiB, got {on_disk}"
@@ -109,11 +112,15 @@ fn grow_align_64k_not_slab() {
     let _ = std::fs::remove_file(&path);
     let f = TableFile::create(&path, TableKind::ArrayLink).unwrap();
     f.set_grow_policy(GrowPolicy::Align64k);
-    let payload = vec![0x11u8; 16];
-    f.write_at(FILE_HEADER_LEN as u64, &payload).unwrap();
-    let need = FILE_HEADER_LEN as u64 + 16;
+    let need = 70_000u64;
+    f.ensure_capacity_grow(need).unwrap();
     let on_disk = std::fs::metadata(&path).unwrap().len();
     assert!(on_disk >= need);
+    assert_eq!(
+        on_disk % (64 * 1024),
+        0,
+        "64 KiB grow must land on a 64 KiB step, got {on_disk}"
+    );
     assert!(
         on_disk < need + 128 * 1024,
         "64 KiB grow must stay < 128 KiB above need, got {on_disk}"
@@ -123,6 +130,26 @@ fn grow_align_64k_not_slab() {
         "SH-style grow must not punch a 64 MiB slab, got {on_disk}"
     );
     let _ = std::fs::remove_file(&path);
+}
+
+/// Below 64 MiB the slab doubles. A 4 MiB file grown by one byte becomes 8 MiB,
+/// not a 256 MiB step (that path is for `file_cap` already past 64 MiB).
+#[test]
+fn slab_doubles_below_64_mib() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("grow-double").unwrap();
+    let path = dir.path().join("table");
+    let f = TableFile::create(&path, TableKind::TxOut).unwrap();
+    let four = 4 * 1024 * 1024u64;
+    f.ensure_capacity_grow(four).unwrap();
+    let cap = f.file_cap.load(Ordering::Acquire);
+    assert_eq!(cap, four, "first grow from a tiny create jumps to need");
+    f.ensure_capacity_grow(cap + 1).unwrap();
+    let cap2 = f.file_cap.load(Ordering::Acquire);
+    assert_eq!(
+        cap2,
+        8 * 1024 * 1024,
+        "still doubling, not the 256 MiB slab"
+    );
 }
 
 #[test]
@@ -280,7 +307,7 @@ fn concurrent_readers_during_append_and_grow() {
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many error arms
 #[test]
-fn load_store_u32_u64_zero_range_trailing_and_open_errors() {
+fn load_store_u32_u64_trailing_and_open_errors() {
     static N: AtomicU64 = AtomicU64::new(0);
     let id = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("rbitcoin-file-atomics-{id}"));
@@ -300,8 +327,6 @@ fn load_store_u32_u64_zero_range_trailing_and_open_errors() {
         Err(StoreError::Corrupt(_))
     ));
     assert!(matches!(f.load_u32_le(10_000), Err(StoreError::Corrupt(_))));
-    f.zero_range(0, 0).unwrap();
-    f.zero_range(FILE_HEADER_LEN as u64 + 32, 16).unwrap();
     f.set_logical_len(FILE_HEADER_LEN as u64 + 48).unwrap();
     assert!(matches!(f.set_logical_len(0), Err(StoreError::Corrupt(_))));
     assert!(matches!(
@@ -476,7 +501,6 @@ fn trailing_header_open_error_arms() {
     )
     .unwrap();
     let _ = f.load_u64_le(FILE_HEADER_LEN as u64).unwrap();
-    f.zero_range(FILE_HEADER_LEN as u64, 8).unwrap();
     f.set_logical_len(FILE_HEADER_LEN as u64 + 8).unwrap();
     let _ = f.path();
     let _ = f.data_len();

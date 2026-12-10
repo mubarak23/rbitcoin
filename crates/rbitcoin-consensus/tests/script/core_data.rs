@@ -42,10 +42,7 @@ fn try_core_data_dir() -> Option<PathBuf> {
         if cand.join("script_tests.json").is_file() {
             return Some(cand);
         }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => return None,
-        }
+        cur = cur.parent()?;
     }
 }
 

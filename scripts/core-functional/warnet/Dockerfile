@@ -3,7 +3,7 @@
 # binary fails at exec with "No such file or directory".
 #
 #   docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/docker \
-#     rust:1.95.0-bookworm cargo build -p rbitcoin-node
+#     rust:1.99.1-bookworm cargo build -p rbitcoin-node
 #   ./scripts/core-functional/init-submodule.sh
 # Kind/Helm tag is a release >= 0.17.0 with no prerelease. That is the
 # chart's semverCompare gate for writing [regtest], not the rbitcoin

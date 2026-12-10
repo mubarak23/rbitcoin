@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # Enforce production LCOV ≥ 92% floor. CRAP --fail-above 30 after that.
+# CI splits the run: the test job sets COVERAGE_SKIP_GATES=1 (suite and
+# lcov, no gates); the coverage job sets COVERAGE_SKIP_TESTS=1 (gates on
+# that lcov, no suite). Locally neither is set and both halves run.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+if [[ "${COVERAGE_SKIP_TESTS:-0}" == "1" && "${COVERAGE_SKIP_GATES:-0}" == "1" ]]; then
+  echo "FAIL: COVERAGE_SKIP_TESTS and COVERAGE_SKIP_GATES together check nothing" >&2
+  exit 1
+fi
 
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
 
@@ -108,6 +116,11 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/n
       --lcov --output-path "$ROOT/coverage/lcov.info" || true
   fi
 
+  if [[ "${COVERAGE_SKIP_GATES:-0}" == "1" ]]; then
+    echo "coverage: wrote coverage/lcov.info; the floor and CRAP run in the coverage job"
+    exit 0
+  fi
+
   # Line gate: LCOV ≥ 92% floor (llvm-cov LH jitters; no never-falls ratchet).
   LCOV_STATS="$(python3 - <<'PY'
 from pathlib import Path
@@ -172,7 +185,7 @@ PY
   echo "Wrote coverage/badge.json (${LCOV_PCT}% production)"
   echo "Note: full branch coverage requires nightly --branch; region-partial lines may still appear in text report."
   echo "Tip: set COVERAGE_CLEAN=1 only when you need a cold instrumented rebuild."
-  echo "Tooling: use llvmPackages matching rustc (rustc 1.95 → LLVM 21; see shell.nix)."
+  echo "Tooling: use llvmPackages matching rustc (rustc 1.99 → LLVM 23; see shell.nix)."
   ./scripts/coverage-crap.sh "$ROOT/coverage/lcov.info" "$ROOT/coverage/crap.json"
   exit 0
 fi

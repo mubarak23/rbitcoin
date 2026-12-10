@@ -3,8 +3,7 @@
 //! Heavy relay is **gated** on [`MempoolHub::set_relay_enabled`] (false during IBD).
 //! Package admit is RPC `submitpackage` / Esplora `POST /txs/package` /
 //! [`MempoolHub::accept_package`]. There is no P2P package command (BIP331
-//! is not in rust-bitcoin 0.32 `NetworkMessage`; the old private `rbtpkg`
-//! name is gone).
+//! is not in rust-bitcoin 0.32 `NetworkMessage`).
 
 use crate::broadcast_reject::BroadcastReject;
 use crate::fee_history::{FeeHistory, HistoricalFeeBlock};
@@ -234,8 +233,125 @@ impl Drop for PromoteWalk {
 pub mod parent_req;
 pub use parent_req::{DueParent, InvSource, ParentNote};
 
-/// Max age of a published fee snapshot before refresh (request path is still Arc-load only
-/// after a concurrent refresh has finished; see [`MempoolHub::maybe_refresh_fee_snapshot`]).
+pub(crate) enum WtxidInvState<P> {
+    NeedFetch,
+    Have,
+    NewOrphanAnnouncer(P, Vec<Txid>),
+}
+
+enum WtxidReadHit<P> {
+    Graph(Txid),
+    Have,
+    Orphan(P, Vec<Txid>),
+    Miss,
+}
+
+fn has_parent_in_mempool_or_orphanage(g: &ActiveMempool, txid: &Txid) -> bool {
+    g.graph.contains(txid)
+        || g.orphanage
+            .contains_wtxid(&Wtxid::from_byte_array(txid.to_byte_array()))
+}
+
+/// Classify an incoming `WTx` inv under a single mempool read lock.
+///
+/// Mirrors Bitcoin Core `TxOrphanage::HaveTxFromPeer`
+/// (`txdownloadman_impl.cpp:179-198, 229-234`): once a peer is recorded as an
+/// orphan announcer, repeat `WTx` invs for that orphan return `Have` in O(1)
+/// without reading inputs or locking `ParentTracker`. That intentionally stays
+/// true after a parent request expires (`expire_peer_inflight`, matching Core
+/// `TxRequestTracker::MakeCompleted` at `txrequest.cpp:455-469, 492-495`) or
+/// gets `notfound`; the timed-out peer is not retried via repeat orphan invs
+/// (`take_due_parent_getdata_waits_inbound_txid_delay`), while a direct parent
+/// inv or another peer's orphan inv still requests the missing parent.
+fn classify_wtxid_read<P>(
+    g: &ActiveMempool,
+    wtxid: &Wtxid,
+    peer: Option<(u64, P)>,
+) -> WtxidReadHit<P> {
+    if let Some(txid) = g.graph.txid_for_wtxid(wtxid) {
+        return WtxidReadHit::Graph(txid);
+    }
+    if !g.orphanage.contains_wtxid(wtxid) {
+        return WtxidReadHit::Miss;
+    }
+    let Some((peer_id, ctx)) = peer else {
+        return WtxidReadHit::Have;
+    };
+    if g.orphanage.has_announcer_for(wtxid, peer_id) {
+        return WtxidReadHit::Have;
+    }
+    let mut parents = g.orphanage.input_parents_of(wtxid);
+    parents.retain(|txid| !has_parent_in_mempool_or_orphanage(g, txid));
+    if parents.is_empty() {
+        WtxidReadHit::Have
+    } else {
+        WtxidReadHit::Orphan(ctx, parents)
+    }
+}
+
+/// DEBUG line for a tx dropped because `parent`, one of the inputs it
+/// misses, was recently rejected (Core `fRejectedParents`).
+fn log_rejected_parent_drop(tx: &Transaction, parent: &Txid) {
+    rbitcoin_log::debug!(
+        Txrelay,
+        "drop {} (wtxid={}): parent {parent} was recently rejected",
+        tx.compute_txid(),
+        tx.compute_wtxid()
+    );
+}
+
+/// [`log_rejected_parent_drop`] for a missing input whose parent the pool
+/// holds as invalid: admit then fails with `MissingPrevout` instead of
+/// `Orphaned`.
+fn log_invalid_parent_drop(pool: &ActiveMempool, tx: &Transaction, e: &AcceptError) {
+    if let AcceptError::MissingPrevout(op) = e {
+        if pool.recent_invalid.contains(&op.txid) {
+            log_rejected_parent_drop(tx, &op.txid);
+        }
+    }
+}
+
+/// DEBUG line for a promoted orphan that did not enter the mempool. A
+/// duplicate is not a failure, and a repark or a rejected parent logs itself.
+fn log_promote_failure(txid: &Txid, wtxid: &Wtxid, result: &Result<AcceptResult, AcceptError>) {
+    let Err(e) = result else {
+        return;
+    };
+    if matches!(e, AcceptError::Duplicate(_) | AcceptError::Orphaned { .. }) {
+        return;
+    }
+    rbitcoin_log::debug!(
+        Txrelay,
+        "orphan {txid} (wtxid={wtxid}) not accepted after its parent: {}",
+        e.mempool_reject_reason()
+    );
+}
+
+fn orphan_parent_reqtime(preferred: bool, now: u64) -> u64 {
+    let delay = TXID_RELAY_DELAY_SECS
+        + if preferred {
+            0
+        } else {
+            NONPREF_PEER_TX_DELAY_SECS
+        };
+    now.saturating_add(delay)
+}
+
+fn schedule_parents_locked(
+    g: &mut parent_req::ParentTracker,
+    missing: &[Txid],
+    peer: u64,
+    preferred: bool,
+    now: u64,
+) {
+    let reqtime = orphan_parent_reqtime(preferred, now);
+    for p in missing {
+        g.schedule(p.to_byte_array(), peer, preferred, reqtime);
+    }
+}
+
+/// Max age of a published fee snapshot before a lazy refresh (see
+/// [`MempoolHub::maybe_refresh_fee_snapshot`]).
 #[doc(hidden)]
 pub const FEE_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(1);
 
@@ -256,7 +372,9 @@ pub fn load_unbroadcast_file(dir: &Path) -> HashSet<Txid> {
         return HashSet::new();
     };
     bytes
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .map(|c| {
             let mut a = [0u8; 32];
             a.copy_from_slice(c);
@@ -623,6 +741,12 @@ impl QueryUtxoProvider<'_> {
     }
 }
 
+/// Mempool overlay state for one outpoint, sampled under one pool read lock.
+pub enum MempoolOutpoint {
+    Spent,
+    Unspent(Option<TxOut>),
+}
+
 /// Cap for Esplora `/mempool/recent` (newest accepts, process-local).
 pub const MEMPOOL_RECENT_CAP: usize = 32;
 
@@ -827,8 +951,8 @@ pub enum TxOrigin {
     Relay(Option<u64>),
 }
 
-/// What a broadcast from this node's own client did. Every arm answers the
-/// txid, as Core `BroadcastTransaction` does.
+/// What a broadcast from this node's own client did. A txid already pooled
+/// counts as success, as Core `BroadcastTransaction` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalBroadcast {
     /// Admitted now.
@@ -1434,6 +1558,9 @@ pub struct MempoolHub {
     pub meter_list_live: AtomicU64,
     /// Full live-set meta scans ([`Self::list_live_meta`]).
     pub meter_list_live_meta: AtomicU64,
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub meter_live_txids_collect: AtomicU64,
     pub meter_list_live_wtxids: AtomicU64,
     pub meter_expire_full_scans: AtomicU64,
     pub meter_tip_mtp: AtomicU64,
@@ -1450,9 +1577,11 @@ pub struct MempoolHub {
     unbroadcast_reattempt_at: AtomicU64,
     /// Test latch. Async admits park before `note_unbroadcast` while this is set.
     /// Production leaves it clear. Each hub has its own latch.
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub pause_before_unbroadcast_note: AtomicBool,
     /// Set while an async admit is parked on [`Self::pause_before_unbroadcast_note`].
+    #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub unbroadcast_note_parked: AtomicBool,
     /// Test latch. A package or 1p1c pair parks right after it commits a
@@ -1585,22 +1714,51 @@ pub struct SubmitPackage {
     pub reason: Option<&'static str>,
 }
 
-/// Confirmed coins sampled before the write lock. `stamp` is `None` when a
-/// confirm or disconnect is already changing spentness.
-#[doc(hidden)]
-pub struct SampledCoins {
-    pub stamp: Option<u64>,
-    pub creators: Vec<bool>,
-    pub coins: Vec<Option<rbitcoin_mempool::Coin>>,
+enum RecheckedInput {
+    MempoolParent,
+    ChainCoin(Coin),
+    Missing,
+}
+
+/// Confirmed coins and tip sampled before the write lock. `stamp` is `None`
+/// when a confirm or disconnect is already changing spentness.
+struct SampledCoins {
+    stamp: Option<u64>,
+    tip_fk: Option<Fk>,
+    tip: ChainTipCtx,
+    creators: Vec<bool>,
+    coins: Vec<Option<rbitcoin_mempool::Coin>>,
+}
+
+impl SampledCoins {
+    fn stale() -> Self {
+        Self {
+            stamp: None,
+            tip_fk: None,
+            tip: ChainTipCtx::default(),
+            creators: Vec::new(),
+            coins: Vec::new(),
+        }
+    }
 }
 
 /// One commit after the script checks, plus what a failure already removed.
-#[doc(hidden)]
-pub struct CommitOutcome {
-    pub result: Result<AcceptResult, AcceptError>,
-    pub failed_evict: Vec<Txid>,
-    pub undone: Vec<Transaction>,
-    pub prevouts: Vec<TxOut>,
+struct CommitOutcome {
+    result: Result<AcceptResult, AcceptError>,
+    failed_evict: Vec<Txid>,
+    undone: Vec<Transaction>,
+    prevouts: Vec<TxOut>,
+}
+
+impl CommitOutcome {
+    fn err(e: AcceptError) -> Self {
+        Self {
+            result: Err(e),
+            failed_evict: Vec::new(),
+            undone: Vec::new(),
+            prevouts: Vec::new(),
+        }
+    }
 }
 
 std::thread_local! {
@@ -1783,11 +1941,16 @@ impl SettleGate {
     /// thread, or during a hold a read already gave up on, it does not wait.
     fn wait_even(&self) -> u64 {
         let gen = self.gen();
-        if gen.is_multiple_of(2)
-            || self.gave_up_on.load(Ordering::SeqCst) == gen
-            || (crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region())
-        {
+        if gen.is_multiple_of(2) {
             return gen;
+        }
+        if self.gave_up_on.load(Ordering::SeqCst) == gen {
+            return gen;
+        }
+        if crate::reactor::on_tokio_worker() {
+            if !crate::reactor::in_blocking_region() {
+                return gen;
+            }
         }
         let t0 = Instant::now();
         let max = *self.wait_max.lock().unwrap_or_else(|e| e.into_inner());
@@ -1796,10 +1959,13 @@ impl SettleGate {
         let gen = loop {
             let gen = self.gen();
             let left = max.saturating_sub(t0.elapsed());
-            if gen.is_multiple_of(2)
-                || left.is_zero()
-                || self.gave_up_on.load(Ordering::SeqCst) == gen
-            {
+            if gen.is_multiple_of(2) {
+                break gen;
+            }
+            if left.is_zero() {
+                break gen;
+            }
+            if self.gave_up_on.load(Ordering::SeqCst) == gen {
                 break gen;
             }
             wake = self
@@ -1987,6 +2153,8 @@ impl MempoolHub {
             meter_delta_prevouts: AtomicU64::new(0),
             meter_list_live: AtomicU64::new(0),
             meter_list_live_meta: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            meter_live_txids_collect: AtomicU64::new(0),
             meter_list_live_wtxids: AtomicU64::new(0),
             meter_expire_full_scans: AtomicU64::new(0),
             meter_tip_mtp: AtomicU64::new(0),
@@ -1998,7 +2166,9 @@ impl MempoolHub {
                 early: HashSet::new(),
             }),
             unbroadcast_reattempt_at: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
             pause_before_unbroadcast_note: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
             unbroadcast_note_parked: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             pause_after_tentative_commit: AtomicBool::new(false),
@@ -2534,9 +2704,20 @@ impl MempoolHub {
     }
 
     /// Same scan as [`Self::expire_stale`]. A busy accept-time index skips
-    /// this tick instead of waiting.
+    /// this tick instead of waiting. The tick also emits a due orphanage
+    /// eviction summary.
     pub fn try_expire_stale(&self) -> usize {
+        self.try_summarize_orphan_evictions(rbitcoin_mempool::accept::unix_ms());
         self.expire_stale_inner(false)
+    }
+
+    /// Emit the orphanage's pending eviction summary if it is due at
+    /// `now_ms`. A busy mempool lock skips this tick instead of waiting.
+    #[doc(hidden)]
+    pub fn try_summarize_orphan_evictions(&self, now_ms: u64) {
+        if let Ok(mut g) = self.inner.try_write() {
+            g.orphanage.summarize_evictions(now_ms);
+        }
     }
 
     #[doc(hidden)]
@@ -3018,8 +3199,10 @@ impl MempoolHub {
                 // Still-unconfirmed parents are mempool dependencies, not chain
                 // outputs. A parent this call already knows is confirmed is on
                 // chain even while it sits in the pool, so its output may be spent.
-                if g.graph.contains(&op.txid) && !confirmed_resident.contains(&op.txid) {
-                    continue;
+                if g.graph.contains(&op.txid) {
+                    if !confirmed_resident.contains(&op.txid) {
+                        continue;
+                    }
                 }
                 match aux.get(i).and_then(|a| a.create_fk) {
                     Some(fk) if store.is_confirmed_strong(fk).map_err(|_| ())? => {
@@ -3290,7 +3473,7 @@ impl MempoolHub {
         self.lock_read().graph.contains_wtxid(wtxid)
     }
 
-    pub fn try_txid_for_wtxid(&self, wtxid: &Wtxid) -> Option<Txid> {
+    fn try_txid_for_wtxid(&self, wtxid: &Wtxid) -> Option<Txid> {
         self.inner.try_read().ok()?.graph.txid_for_wtxid(wtxid)
     }
 
@@ -3360,38 +3543,51 @@ impl MempoolHub {
     /// Confirmed tip snapshot for mempool structural checks (height + BIP113 MTP).
     #[doc(hidden)]
     pub fn chain_tip_ctx(&self) -> ChainTipCtx {
+        self.chain_tip_snapshot().1
+    }
+
+    fn tip_height_and_fk(&self) -> (u32, Option<Fk>) {
+        let Some(h) = self.query.tip_height() else {
+            return (0, None);
+        };
+        let fk = self.query.store().confirmed.get(h).ok().flatten();
+        (h.0, fk)
+    }
+
+    fn chain_tip_snapshot(&self) -> (Option<Fk>, ChainTipCtx) {
         use rbitcoin_query::median_time_past;
-        let height = self.query.tip_height().map(|h| h.0).unwrap_or(0);
-        let fk = self.query.tip_header_fk().ok().flatten();
+        let (height, fk) = self.tip_height_and_fk();
         if let Some(fk) = fk {
             if let Ok(c) = self.tip_ctx.lock() {
                 if let Some((cached_fk, ctx)) = *c {
-                    if cached_fk == fk && ctx.height == height {
-                        return ctx;
+                    if cached_fk == fk {
+                        if ctx.height == height {
+                            return (Some(fk), ctx);
+                        }
                     }
                 }
             }
         }
         let mtp = if height == 0 {
-            0
+            Some(0)
         } else {
             self.meter_tip_mtp.fetch_add(1, Ordering::Relaxed);
-            median_time_past(self.query.as_ref(), Height(height)).unwrap_or(0)
+            median_time_past(self.query.as_ref(), Height(height)).ok()
         };
-        let ctx = ChainTipCtx { height, mtp };
-        if let Some(fk) = fk {
-            if let Ok(mut c) = self.tip_ctx.lock() {
-                *c = Some((fk, ctx));
+        let ctx = ChainTipCtx {
+            height,
+            mtp: mtp.unwrap_or(0),
+        };
+        if mtp.is_some() && self.tip_height_and_fk() == (height, fk) {
+            if let Some(fk) = fk {
+                if let Ok(mut c) = self.tip_ctx.lock() {
+                    *c = Some((fk, ctx));
+                }
             }
         }
-        ctx
+        (fk, ctx)
     }
 
-    /// Accept a peer (or local) transaction when relay is enabled.
-    ///
-    /// **Staged:** exclusive lock for prepare + commit only. Consensus script
-    /// verify runs on the shared `rbtc-scripts` path **outside** the mempool
-    /// mutex so concurrent readers are not blocked by interpreter CPU.
     /// Remember the live session that is the trusted peer. `None` clears it.
     pub fn set_trusted_session(&self, id: Option<u64>) {
         self.trusted_session
@@ -3504,8 +3700,8 @@ impl MempoolHub {
 
     /// Record script time and a warn-and-apply waiver. A hard failure stays an error.
     ///
-    /// A waived failure counts the script time twice, matching the previous
-    /// inline path.
+    /// A waived failure counts the script time twice: once before the waiver
+    /// check and once after.
     #[doc(hidden)]
     pub fn apply_script_admit(
         mut prep: rbitcoin_mempool::PreparedAdmit,
@@ -3553,19 +3749,16 @@ impl MempoolHub {
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
 
-    /// Confirmed coins are read again before commit. A spend that lands while
-    /// scripts run must not commit from the prepare snapshot. An input whose
-    /// creator is still in the graph keeps its mempool parent (`chain_coins`
-    /// stays `None`). The read stays off the write lock when the UTXO view
-    /// stamp and the creator set are unchanged.
-    #[doc(hidden)]
-    pub fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
+    /// Sample confirmed coins and the matching tip off the write lock.
+    ///
+    /// Sets `utxo.note_spender(tx)` so BIP68 time-locks resolve `create_mtp`
+    /// on both the sampled path and the locked fallback. The read stays off
+    /// the write lock when the UTXO view stamp, tip, and creator set stay
+    /// unchanged.
+    fn sample_chain_coins(&self, tx: &Transaction, utxo: &impl UtxoProvider) -> SampledCoins {
+        utxo.note_spender(tx);
         let Some(stamp) = utxo.utxo_view_stamp() else {
-            return SampledCoins {
-                stamp: None,
-                creators: Vec::new(),
-                coins: Vec::new(),
-            };
+            return SampledCoins::stale();
         };
         let creators: Vec<bool> = {
             let g = self.lock_read();
@@ -3586,15 +3779,18 @@ impl MempoolHub {
                 }
             })
             .collect();
+        let (tip_fk, tip) = self.chain_tip_snapshot();
         SampledCoins {
             stamp: Some(stamp),
+            tip_fk,
+            tip,
             creators,
             coins,
         }
     }
 
-    #[doc(hidden)]
-    pub fn sampled_coins_fresh(
+    fn sampled_coins_fresh(
+        &self,
         g: &ActiveMempool,
         tx: &Transaction,
         utxo: &impl UtxoProvider,
@@ -3606,72 +3802,83 @@ impl MempoolHub {
         if utxo.utxo_view_stamp() != Some(stamp) {
             return false;
         }
+        if self.tip_height_and_fk() != (sample.tip.height, sample.tip_fk) {
+            return false;
+        }
         tx.input
             .iter()
             .zip(&sample.creators)
             .all(|(inp, had)| g.graph.creator(&inp.previous_output).is_some() == *had)
     }
 
-    #[doc(hidden)]
-    pub fn apply_sampled_coins(
+    fn update_chain_coins(
         tx: &Transaction,
         prep: &mut rbitcoin_mempool::PreparedAdmit,
-        sample: &SampledCoins,
+        mut resolve: impl FnMut(usize, OutPoint) -> RecheckedInput,
     ) -> Result<(), AcceptError> {
-        for (i, inp) in tx.input.iter().enumerate() {
-            if sample.creators.get(i).copied().unwrap_or(false) {
-                continue;
-            }
+        for (i, ((inp, slot), prev)) in tx
+            .input
+            .iter()
+            .zip(&mut prep.chain_coins)
+            .zip(&mut prep.prevouts)
+            .enumerate()
+        {
             let op = inp.previous_output;
-            let Some(coin) = sample.coins.get(i).and_then(|c| c.clone()) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(prev) = prep.prevouts.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(slot) = prep.chain_coins.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            *prev = coin.txout.clone();
-            *slot = Some(coin);
+            match resolve(i, op) {
+                RecheckedInput::MempoolParent => *slot = None,
+                RecheckedInput::ChainCoin(coin) => {
+                    *prev = coin.txout.clone();
+                    *slot = Some(coin);
+                }
+                RecheckedInput::Missing => return Err(AcceptError::MissingPrevout(op)),
+            }
         }
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn recheck_chain_coins(
+    fn apply_sampled_coins(
+        tx: &Transaction,
+        prep: &mut rbitcoin_mempool::PreparedAdmit,
+        sample: &SampledCoins,
+    ) -> Result<(), AcceptError> {
+        Self::update_chain_coins(tx, prep, |i, _| {
+            if sample.creators.get(i).copied().unwrap_or(false) {
+                RecheckedInput::MempoolParent
+            } else {
+                match sample.coins.get(i).and_then(|c| c.clone()) {
+                    Some(coin) => RecheckedInput::ChainCoin(coin),
+                    None => RecheckedInput::Missing,
+                }
+            }
+        })
+    }
+
+    fn recheck_chain_coins(
         g: &ActiveMempool,
         tx: &Transaction,
         prep: &mut rbitcoin_mempool::PreparedAdmit,
         utxo: &impl UtxoProvider,
     ) -> Result<(), AcceptError> {
-        for (i, inp) in tx.input.iter().enumerate() {
-            let op = inp.previous_output;
+        Self::update_chain_coins(tx, prep, |_, op| {
             if g.graph.creator(&op).is_some() {
-                continue;
+                RecheckedInput::MempoolParent
+            } else {
+                match utxo.get_coin(&op) {
+                    Some(coin) => RecheckedInput::ChainCoin(coin),
+                    None => RecheckedInput::Missing,
+                }
             }
-            let Some(coin) = utxo.get_coin(&op) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(prev) = prep.prevouts.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            let Some(slot) = prep.chain_coins.get_mut(i) else {
-                return Err(AcceptError::MissingPrevout(op));
-            };
-            *prev = coin.txout.clone();
-            *slot = Some(coin);
-        }
-        Ok(())
+        })
     }
 
-    /// Recheck, then commit. A miss does not take the previous admit's
-    /// eviction list: that admit already published it.
+    /// Recheck coins and tip-dependent structural rules, then commit. A miss
+    /// does not take the previous admit's eviction list: that admit already
+    /// published it.
     ///
     /// `body` is the copy the pool keeps. Callers build it before taking
     /// the write lock `g` comes from.
-    #[doc(hidden)]
-    pub fn commit_rechecked(
+    fn commit_rechecked(
+        &self,
         g: &mut ActiveMempool,
         body: Arc<Transaction>,
         mut prep: rbitcoin_mempool::PreparedAdmit,
@@ -3680,18 +3887,19 @@ impl MempoolHub {
         sample: &SampledCoins,
     ) -> CommitOutcome {
         let tx: &Transaction = &body;
-        let rechecked = if Self::sampled_coins_fresh(g, tx, utxo, sample) {
-            Self::apply_sampled_coins(tx, &mut prep, sample)
+        let tip = if self.sampled_coins_fresh(g, tx, utxo, sample) {
+            if let Err(e) = Self::apply_sampled_coins(tx, &mut prep, sample) {
+                return CommitOutcome::err(e);
+            }
+            sample.tip
         } else {
-            Self::recheck_chain_coins(g, tx, &mut prep, utxo)
+            if let Err(e) = Self::recheck_chain_coins(g, tx, &mut prep, utxo) {
+                return CommitOutcome::err(e);
+            }
+            self.chain_tip_ctx()
         };
-        if let Err(e) = rechecked {
-            return CommitOutcome {
-                result: Err(e),
-                failed_evict: Vec::new(),
-                undone: Vec::new(),
-                prevouts: Vec::new(),
-            };
+        if let Err(e) = prep.recheck_structural(tx, tip) {
+            return CommitOutcome::err(e);
         }
         let prevouts = prep.prevouts.clone();
         let result = if defer_trim {
@@ -3712,6 +3920,12 @@ impl MempoolHub {
         }
     }
 
+    /// Accept a peer (or local) transaction when relay is enabled.
+    ///
+    /// **Staged:** prepare takes a read lock and commit a write lock. Consensus
+    /// script verify runs on the shared `rbtc-scripts` path between them,
+    /// **outside** the mempool mutex, so interpreter CPU does not block
+    /// concurrent readers.
     #[doc(hidden)]
     pub fn accept_with_utxo(
         &self,
@@ -3721,7 +3935,6 @@ impl MempoolHub {
         path: AcceptPath,
         announcers: &[u64],
     ) -> Result<AcceptResult, AcceptError> {
-        utxo.note_spender(tx);
         let from = origin.peer();
         let t0 = Instant::now();
 
@@ -3746,7 +3959,8 @@ impl MempoolHub {
                     return self.finish_accept_err(us, e);
                 }
                 if let AcceptError::Orphaned { missing, .. } = &e {
-                    if missing.iter().any(|p| self.try_recent_reject_txid(p)) {
+                    if let Some(parent) = missing.iter().find(|p| self.try_recent_reject_txid(p)) {
+                        log_rejected_parent_drop(tx, parent);
                         self.note_recent_reject(tx.compute_wtxid());
                         self.note_recent_reject_txid(tx.compute_txid());
                         let us = t0.elapsed().as_micros() as u64;
@@ -3777,6 +3991,7 @@ impl MempoolHub {
                     self.meter_accept_stages(lock_us, stages);
                     return self.finish_accept_err(us, parked);
                 }
+                log_invalid_parent_drop(&self.lock_read(), tx, &e);
                 self.note_if_accept_failure(tx, &e);
                 self.erase_pooled_orphans_of_resent_parent(tx, &e, origin);
                 if let Some(r) = self.admit_with_waiting_spender(tx, &e, utxo, origin) {
@@ -3801,7 +4016,6 @@ impl MempoolHub {
     ) -> Result<AcceptResult, AcceptError> {
         crate::reactor::assert_not_reactor("mempool import");
         let utxo = self.utxo_provider();
-        utxo.note_spender(tx);
         let t0 = Instant::now();
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -3855,7 +4069,7 @@ impl MempoolHub {
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
             let committed =
-                Self::commit_rechecked(&mut g, body, prep, utxo, path.defer_trim(), &sample);
+                self.commit_rechecked(&mut g, body, prep, utxo, path.defer_trim(), &sample);
             self.note_committed(&mut g, tx, origin, &committed.result);
             if let Some(admit) = path.tentative() {
                 Self::hold_committed(&mut g, admit, &committed.result);
@@ -4109,7 +4323,7 @@ impl MempoolHub {
         let body_p = Arc::new(parent.clone());
         let parent_commit = {
             let mut g = self.lock_write();
-            let committed = Self::commit_rechecked(&mut g, body_p, prep_p, utxo, true, &sample_p);
+            let committed = self.commit_rechecked(&mut g, body_p, prep_p, utxo, true, &sample_p);
             self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4137,7 +4351,7 @@ impl MempoolHub {
             Err(e) => {
                 self.note_if_accept_failure(child, &e);
                 self.meter_accept_stages(lock_us, stages);
-                self.rollback_1p1c_parent(&parent_res.txid, &parent_res.evicted);
+                self.rollback_1p1c_parent(&parent_res);
                 return None;
             }
         };
@@ -4145,7 +4359,7 @@ impl MempoolHub {
         let body_c = Arc::new(child.clone());
         let child_commit = {
             let mut g = self.lock_write();
-            let committed = Self::commit_rechecked(&mut g, body_c, prep_c, utxo, true, &sample_c);
+            let committed = self.commit_rechecked(&mut g, body_c, prep_c, utxo, true, &sample_c);
             self.note_committed(&mut g, child, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -4172,7 +4386,7 @@ impl MempoolHub {
                 self.note_if_accept_failure(child, &e);
                 self.unindex_evicted(&child_commit.failed_evict);
                 self.restore_replaced(&child_commit.undone);
-                self.rollback_1p1c_parent(&parent_res.txid, &parent_res.evicted);
+                self.rollback_1p1c_parent(&parent_res);
                 self.publish_fee_floor();
                 None
             }
@@ -4181,14 +4395,37 @@ impl MempoolHub {
 
     /// Take back a 1p1c parent whose child did not commit. A spender of the
     /// parent that another admit committed meanwhile keeps the parent in.
+    ///
+    /// The conflicts that parent unlinked are admitted again. When the
+    /// parent leaves, the trust marks it took are put back first, and the
+    /// replacement rows it wrote are marked so they go as each conflict
+    /// returns. A parent that stays replaced what it replaced. A victim
+    /// that cannot re-enter loses its relay and scripthash rows. One that
+    /// re-enters keeps the rows it already had, including a local-origin mark.
     #[doc(hidden)]
-    pub fn rollback_1p1c_parent(&self, txid: &Txid, evicted: &[Txid]) {
-        let mut gone = evicted.to_vec();
+    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) {
+        self.unlink_1p1c_parent(parent);
+        self.restore_replaced(&parent.replaced_txs);
+    }
+
+    /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
+    /// still hold a store permit across this use [`Self::restore_replaced_async`]
+    /// afterwards. A parent a concurrent spender kept is left in place, and
+    /// its trust marks and replacement rows stay with it.
+    fn unlink_1p1c_parent(&self, parent: &AcceptResult) {
+        let mut gone = parent.evicted.clone();
         {
             let mut g = self.lock_write();
-            let spent = g.graph.descendant_set(txid).is_some_and(|d| d.len() > 1);
+            let spent = g
+                .graph
+                .descendant_set(&parent.txid)
+                .is_some_and(|d| d.len() > 1);
             if !spent {
-                gone.extend(g.remove_txid_tree(txid, Removal::Undo));
+                for id in &parent.replaced_trust {
+                    g.trust_kept.insert(*id);
+                }
+                gone.extend(g.remove_txid_tree(&parent.txid, Removal::Undo));
+                g.forget_admits(std::slice::from_ref(parent));
             }
         }
         self.unindex_evicted(&gone);
@@ -4246,7 +4483,8 @@ impl MempoolHub {
     /// Put conflicts removed by a failed replacement back. They were already
     /// admitted, so the fee floor is not applied again and a descendant is
     /// not parked ahead of its parent. A victim that still cannot re-enter
-    /// leaves the relay maps.
+    /// leaves the relay maps. The floor is published after they are back:
+    /// the caller may already have published it for the empty pool.
     #[doc(hidden)]
     pub fn restore_replaced(&self, victims: &[Transaction]) {
         if victims.is_empty() {
@@ -4272,6 +4510,7 @@ impl MempoolHub {
                 }
             }
         }
+        self.publish_fee_floor();
     }
 
     /// [`Self::restore_replaced`] with scripts off the store permit. Each
@@ -4326,6 +4565,8 @@ impl MempoolHub {
                     }
                 }
             }
+            let hub = Arc::clone(self);
+            crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
         })
     }
 
@@ -4354,7 +4595,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let mut prep = self
-            .stage_scripts(tx, tx, spec, None, &mut stages, &mut lock_us)
+            .stage_scripts(tx, spec, None, &mut stages, &mut lock_us)
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
@@ -4363,10 +4604,9 @@ impl MempoolHub {
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&tx_c);
             let sample = hub.sample_chain_coins(&tx_c, &utxo);
             let mut g = hub.lock_write();
-            Self::commit_rechecked(&mut g, tx_c, prep, &utxo, false, &sample)
+            hub.commit_rechecked(&mut g, tx_c, prep, &utxo, false, &sample)
         })
         .await;
         match committed.result {
@@ -4412,7 +4652,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            Self::commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
         };
         match committed.result {
             Ok(r) => Ok((r, committed.prevouts)),
@@ -4483,13 +4723,14 @@ impl MempoolHub {
             // Core `fRejectedParents`: a child of a rejected parent is rejected
             // by txid too. A consensus-invalid parent makes the child
             // `MissingPrevout` here rather than an orphan.
-            if matches!(e, AcceptError::MissingPrevout(_))
-                && tx
+            if matches!(e, AcceptError::MissingPrevout(_)) {
+                if tx
                     .input
                     .iter()
                     .any(|i| self.try_recent_reject_txid(&i.previous_output.txid))
-            {
-                self.note_recent_reject_txid(tx.compute_txid());
+                {
+                    self.note_recent_reject_txid(tx.compute_txid());
+                }
             }
         }
         if let Some(rec) = rec {
@@ -4600,7 +4841,8 @@ impl MempoolHub {
                                     .iter()
                                     .copied()
                                     .find(|&peer| self.tx_from_trusted(Some(peer)));
-                                let _ = self
+                                let txid = child.tx.compute_txid();
+                                let result = self
                                     .accept_with_utxo_async(
                                         child.tx,
                                         TxOrigin::Relay(from),
@@ -4609,6 +4851,7 @@ impl MempoolHub {
                                         None,
                                     )
                                     .await;
+                                log_promote_failure(&txid, &wtxid, &result);
                                 let hub = Arc::clone(self);
                                 crate::reactor::off_pool(move || {
                                     hub.forget_taken_orphan(wtxid, gen)
@@ -4643,13 +4886,14 @@ impl MempoolHub {
                 .iter()
                 .copied()
                 .find(|&id| self.tx_from_trusted(Some(id)));
-            let _ = self.accept_with_utxo(
+            let result = self.accept_with_utxo(
                 &child.tx,
                 utxo,
                 TxOrigin::Relay(from),
                 AcceptPath::Relay,
                 &child.announcers,
             );
+            log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
             // Admitted or rejected without a repark. A repark already consumed
             // this generation. A newer take of the same wtxid keeps its own.
             self.forget_taken_orphan(wtxid, child.taken_gen);
@@ -4870,7 +5114,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let prep = match self
-            .stage_scripts(&tx, &tx, spec, None, &mut stages, &mut lock_us)
+            .stage_scripts(&tx, spec, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -4913,7 +5157,6 @@ impl MempoolHub {
         // drops, so an orphan's scripts do not hold the store budget.
         let (committed, us, tx_c) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&tx_c);
             let (committed, us) =
                 hub.commit_sampled(&tx_c, prep, &utxo, origin, path, stages, lock_us, t0);
             (committed, us, tx_c)
@@ -4955,12 +5198,10 @@ impl MempoolHub {
         }
     }
 
-    /// Script verify for one admit. `note` is the tx whose BIP68 flag the coin
-    /// read uses (the admit itself, or the child during 1p1c).
+    /// Prepare under the read lock, then await script verify off-lock.
     async fn stage_scripts(
         self: &Arc<Self>,
         tx: &Transaction,
-        note: &Transaction,
         spec: AdmitSpec,
         tested: Option<Arc<rbitcoin_mempool::TestedMembers>>,
         stages: &mut rbitcoin_mempool::AcceptStageUs,
@@ -4968,12 +5209,10 @@ impl MempoolHub {
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let hub = Arc::clone(self);
         let tx_p = tx.clone();
-        let note_p = note.clone();
         let stages_in = *stages;
         let lock_in = *lock_us;
         let (prepared, stages_out, lock_out) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&note_p);
             let mut stages = stages_in;
             let mut lock_us = lock_in;
             let prep =
@@ -5021,13 +5260,16 @@ impl MempoolHub {
             let hub = Arc::clone(self);
             let missing_rej = missing.clone();
             let recent = crate::reactor::off_pool(move || {
-                missing_rej.iter().any(|p| hub.try_recent_reject_txid(p))
+                missing_rej
+                    .into_iter()
+                    .find(|p| hub.try_recent_reject_txid(p))
             })
             .await;
-            if recent {
+            if let Some(parent) = recent {
                 let hub = Arc::clone(self);
                 let tx_r = tx.clone();
                 return crate::reactor::off_pool(move || {
+                    log_rejected_parent_drop(&tx_r, &parent);
                     hub.note_recent_reject(tx_r.compute_wtxid());
                     hub.note_recent_reject_txid(tx_r.compute_txid());
                     let us = t0.elapsed().as_micros() as u64;
@@ -5088,6 +5330,7 @@ impl MempoolHub {
         }
         let hub = Arc::clone(self);
         let (tx, e, child) = crate::reactor::off_pool(move || {
+            log_invalid_parent_drop(&hub.lock_read(), &tx, &e);
             hub.note_if_accept_failure(&tx, &e);
             hub.erase_pooled_orphans_of_resent_parent(&tx, &e, origin);
             let child = hub.waiting_spender(&tx, &e, origin);
@@ -5220,7 +5463,6 @@ impl MempoolHub {
         let missing_c = missing.clone();
         let lookup = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_c);
             let g = hub.lock_read();
             hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin)
         })
@@ -5282,7 +5524,7 @@ impl MempoolHub {
         })
         .await;
         let prep_p = match self
-            .stage_scripts(&parent, child, spec_p, None, &mut stages, &mut lock_us)
+            .stage_scripts(&parent, spec_p, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5295,14 +5537,12 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
-        let child_note = child.clone();
         let parent_commit = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_note);
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
             let committed =
-                Self::commit_rechecked(&mut g, Arc::clone(&parent_c), prep_p, &utxo, true, &sample);
+                hub.commit_rechecked(&mut g, Arc::clone(&parent_c), prep_p, &utxo, true, &sample);
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5339,7 +5579,7 @@ impl MempoolHub {
         })
         .await;
         let prep_c = match self
-            .stage_scripts(child, child, spec_c, None, &mut stages, &mut lock_us)
+            .stage_scripts(child, spec_c, None, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5347,15 +5587,15 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
-                let txid = parent_res.txid;
-                let evicted = parent_res.evicted.clone();
+                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
                 crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.rollback_1p1c_parent(&txid, &evicted);
+                    hub.unlink_1p1c_parent(&parent_res);
                 })
                 .await;
+                self.restore_replaced_async(replaced).await;
                 return Ok(None);
             }
         };
@@ -5364,13 +5604,13 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let stages_f = stages;
                 let lock_f = lock_us;
-                let txid = parent_res.txid;
-                let evicted = parent_res.evicted.clone();
+                let replaced = parent_res.replaced_txs.clone();
                 crate::reactor::off_pool(move || {
                     hub.meter_accept_stages(lock_f, stages_f);
-                    hub.rollback_1p1c_parent(&txid, &evicted);
+                    hub.unlink_1p1c_parent(&parent_res);
                 })
                 .await;
+                self.restore_replaced_async(replaced).await;
                 return Err(AcceptError::Policy(crate::broadcast_reject::MAX_FEE_REASON));
             }
         }
@@ -5378,11 +5618,10 @@ impl MempoolHub {
         let child_c = Arc::new(child.clone());
         let child_commit = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
-            utxo.note_spender(&child_c);
             let sample = hub.sample_chain_coins(&child_c, &utxo);
             let mut g = hub.lock_write();
             let committed =
-                Self::commit_rechecked(&mut g, Arc::clone(&child_c), prep_c, &utxo, true, &sample);
+                hub.commit_rechecked(&mut g, Arc::clone(&child_c), prep_c, &utxo, true, &sample);
             hub.note_committed(&mut g, &child_c, origin, &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
             committed
@@ -5403,9 +5642,11 @@ impl MempoolHub {
                 let hub = Arc::clone(self);
                 let failed = child_commit.failed_evict;
                 let undone = child_commit.undone;
-                let txid = parent_res.txid;
-                let evicted = parent_res.evicted;
+                let replaced = parent_res.replaced_txs.clone();
                 let child_f = child.clone();
+                // Put the child's own conflicts back before dropping the
+                // parent. A spender of the parent that this commit evicted
+                // is what keeps the parent in. The sync arm does this too.
                 crate::reactor::off_pool(move || {
                     hub.note_if_accept_failure(&child_f, &e);
                     hub.unindex_evicted(&failed);
@@ -5413,11 +5654,10 @@ impl MempoolHub {
                 .await;
                 self.restore_replaced_async(undone).await;
                 let hub = Arc::clone(self);
-                crate::reactor::off_pool(move || {
-                    hub.rollback_1p1c_parent(&txid, &evicted);
-                    hub.publish_fee_floor();
-                })
-                .await;
+                crate::reactor::off_pool(move || hub.unlink_1p1c_parent(&parent_res)).await;
+                self.restore_replaced_async(replaced).await;
+                let hub = Arc::clone(self);
+                crate::reactor::off_pool(move || hub.publish_fee_floor()).await;
                 Ok(None)
             }
         }
@@ -5489,7 +5729,7 @@ impl MempoolHub {
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
             };
             let prep = match self
-                .stage_scripts(tx, tx, spec, None, &mut stages, &mut lock_us)
+                .stage_scripts(tx, spec, None, &mut stages, &mut lock_us)
                 .await
             {
                 Ok(p) => p,
@@ -5510,13 +5750,12 @@ impl MempoolHub {
             let tx_c = Arc::new(tx.clone());
             let committed = crate::reactor::off_pool_budgeted(move || {
                 let utxo = hub.utxo_provider();
-                utxo.note_spender(&tx_c);
                 let sample = hub.sample_chain_coins(&tx_c, &utxo);
                 let t_lock = Instant::now();
                 let mut g = hub.lock_write();
                 g.last_accept_stages = stages;
                 let committed =
-                    Self::commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, true, &sample);
+                    hub.commit_rechecked(&mut g, Arc::clone(&tx_c), prep, &utxo, true, &sample);
                 hub.note_committed(&mut g, &tx_c, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 let stages = g.last_accept_stages;
@@ -5619,7 +5858,7 @@ impl MempoolHub {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let prep = match self
-            .stage_scripts(&tx, &tx, spec, tested, &mut stages, &mut lock_us)
+            .stage_scripts(&tx, spec, tested, &mut stages, &mut lock_us)
             .await
         {
             Ok(p) => p,
@@ -5654,7 +5893,6 @@ impl MempoolHub {
     pub fn test_accept(&self, tx: &Transaction) -> Result<AcceptResult, AcceptError> {
         let t0 = Instant::now();
         let utxo = self.utxo_provider();
-        utxo.note_spender(tx);
 
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -5763,7 +6001,6 @@ impl MempoolHub {
     #[doc(hidden)]
     pub fn maybe_refresh_fee_snapshot(&self) {
         let snap = self.fee_snapshot.load_full();
-        // Always refresh when never populated with real data and dirty (first admit path).
         self.singleflight_if_stale(
             snap.computed_at,
             self.fee_dirty.load(Ordering::Acquire),
@@ -5884,7 +6121,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn refresh_tx_snapshot(&self) {
-        // Same order as `refresh_fee_snapshot`.
+        // Clear before the pool read, as in `refresh_fee_snapshot`.
         self.tx_snap_dirty.store(false, Ordering::Release);
         let t0 = Instant::now();
         let old = self.tx_snapshot.load_full();
@@ -6018,7 +6255,6 @@ impl MempoolHub {
         // A parked member stays parked, as Core's package admit leaves the
         // orphanage alone.
         for tx in txs {
-            utxo.note_spender(tx);
             let delta = self.fee_delta(&tx.compute_txid());
             let spec = AdmitSpec {
                 report_orphans: true,
@@ -6043,7 +6279,7 @@ impl MempoolHub {
             let committed = {
                 let mut g = self.lock_write();
                 g.last_accept_stages = stages;
-                let committed = Self::commit_rechecked(&mut g, body, prep, &utxo, true, &sample);
+                let committed = self.commit_rechecked(&mut g, body, prep, &utxo, true, &sample);
                 self.note_committed(&mut g, tx, TxOrigin::Local, &committed.result);
                 Self::hold_committed(&mut g, admit, &committed.result);
                 stages = g.last_accept_stages;
@@ -6323,6 +6559,38 @@ impl MempoolHub {
             .unwrap_or(false)
     }
 
+    /// Apply orphanage announcer updates on `rbtc-off-pool` after `on_tx`
+    /// schedules parent fetches, so a contended mempool write lock never
+    /// blocks a Tokio reactor worker. Extra announcers are added only while
+    /// still registered in `parent_req.sessions`, so a disconnect cannot be
+    /// undone by a delayed add.
+    pub(crate) async fn finish_parked_orphan_announcers(
+        self: &Arc<Self>,
+        wtxid: Wtxid,
+        add: Vec<u64>,
+        remove_sender: Option<u64>,
+    ) {
+        if add.is_empty() && remove_sender.is_none() {
+            return;
+        }
+        let mp = Arc::clone(self);
+        crate::reactor::off_pool(move || {
+            let mut g = mp.lock_write();
+            if !add.is_empty() {
+                let pr = mp.parent_req.lock().unwrap_or_else(|e| e.into_inner());
+                for p in add {
+                    if pr.sessions.contains(&p) {
+                        let _ = g.orphanage.add_announcer(&wtxid, p);
+                    }
+                }
+            }
+            if let Some(s) = remove_sender {
+                let _ = g.orphanage.remove_announcer(&wtxid, s);
+            }
+        })
+        .await;
+    }
+
     fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
         let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
     }
@@ -6346,23 +6614,22 @@ impl MempoolHub {
         if let Ok(mut g) = self.inner.try_write() {
             return Some(f(&mut g));
         }
-        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
-            return None;
+        if crate::reactor::on_tokio_worker() {
+            if !crate::reactor::in_blocking_region() {
+                return None;
+            }
         }
         Some(f(&mut self.lock_write()))
     }
 
-    #[doc(hidden)]
-    pub fn parent_already_have(&self, txid: &Txid) -> bool {
-        if let Ok(g) = self.inner.try_read() {
-            if g.graph.contains(txid) {
-                return true;
-            }
-            if g.orphanage
-                .contains_wtxid(&Wtxid::from_byte_array(txid.to_byte_array()))
-            {
-                return true;
-            }
+    fn parent_already_have(&self, txid: &Txid) -> bool {
+        if self
+            .inner
+            .try_read()
+            .ok()
+            .is_some_and(|g| has_parent_in_mempool_or_orphanage(&g, txid))
+        {
+            return true;
         }
         if self
             .recent_confirmed
@@ -6375,16 +6642,111 @@ impl MempoolHub {
         self.try_recent_reject_txid(txid)
     }
 
-    pub fn orphan_getdata_parents(&self, tx: &Transaction) -> BTreeSet<Txid> {
-        let mut out = BTreeSet::new();
-        for inp in &tx.input {
-            let p = inp.previous_output.txid;
-            if self.parent_already_have(&p) {
-                continue;
-            }
-            out.insert(p);
+    fn retain_unconfirmed_unrejected(&self, parents: &mut Vec<Txid>) {
+        if parents.is_empty() {
+            return;
         }
-        out
+        if let Ok(r) = self.recent_confirmed.try_lock() {
+            parents.retain(|txid| !r.contains_txid(txid));
+        }
+        if parents.is_empty() {
+            return;
+        }
+        if let Ok(r) = self.recent_rejects.try_lock() {
+            parents.retain(|txid| !r.contains(&Wtxid::from_byte_array(txid.to_byte_array())));
+        }
+    }
+
+    fn retain_missing_parents(&self, parents: &mut Vec<Txid>) {
+        if parents.is_empty() {
+            return;
+        }
+        if let Ok(g) = self.inner.try_read() {
+            parents.retain(|txid| !has_parent_in_mempool_or_orphanage(&g, txid));
+        }
+        self.retain_unconfirmed_unrejected(parents);
+    }
+
+    pub(crate) fn classify_wtxid_inv<P>(
+        &self,
+        wtxid: &Wtxid,
+        peer: Option<(u64, P)>,
+        can_ask_back: bool,
+    ) -> WtxidInvState<P> {
+        if self.try_recent_reject(wtxid) {
+            let id = peer.as_ref().map_or(0, |(id, _)| *id);
+            rbitcoin_log::debug!(
+                Txrelay,
+                "skip inv wtxid={wtxid} from peer={id}: recently rejected"
+            );
+            return WtxidInvState::Have;
+        }
+        let hit = self
+            .inner
+            .try_read()
+            .map_or(WtxidReadHit::Miss, |g| classify_wtxid_read(&g, wtxid, peer));
+        match hit {
+            WtxidReadHit::Graph(txid) => {
+                if can_ask_back && self.skip_standing_inv(&txid) {
+                    WtxidInvState::NeedFetch
+                } else {
+                    WtxidInvState::Have
+                }
+            }
+            WtxidReadHit::Have => WtxidInvState::Have,
+            WtxidReadHit::Orphan(ctx, mut parents) => {
+                self.retain_unconfirmed_unrejected(&mut parents);
+                if parents.is_empty() {
+                    WtxidInvState::Have
+                } else {
+                    WtxidInvState::NewOrphanAnnouncer(ctx, parents)
+                }
+            }
+            WtxidReadHit::Miss => {
+                if self
+                    .recent_confirmed
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|r| r.contains_wtxid(wtxid))
+                {
+                    WtxidInvState::Have
+                } else {
+                    WtxidInvState::NeedFetch
+                }
+            }
+        }
+    }
+
+    /// Return a parked orphan's still-missing unique parent txids, or `None`
+    /// when `wtxid` is confirmed absent. Runs on `rbtc-off-pool` so write-lock
+    /// contention never looks like absence.
+    pub(crate) async fn parked_orphan_getdata_parents(
+        self: &Arc<Self>,
+        wtxid: Wtxid,
+    ) -> Option<Vec<Txid>> {
+        let mp = Arc::clone(self);
+        crate::reactor::off_pool(move || {
+            let mut parents = {
+                let g = mp.lock_read();
+                if !g.orphanage.contains_wtxid(&wtxid) {
+                    return None;
+                }
+                let mut parents = g.orphanage.input_parents_of(&wtxid);
+                parents.retain(|txid| !has_parent_in_mempool_or_orphanage(&g, txid));
+                parents
+            };
+            mp.retain_unconfirmed_unrejected(&mut parents);
+            Some(parents)
+        })
+        .await
+    }
+
+    pub(crate) fn orphan_getdata_parents(&self, tx: &Transaction) -> BTreeSet<Txid> {
+        let mut parents: Vec<Txid> = tx.input.iter().map(|i| i.previous_output.txid).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        self.retain_missing_parents(&mut parents);
+        parents.into_iter().collect()
     }
 
     pub fn try_orphan_missing(&self, wtxid: &Wtxid) -> Option<BTreeSet<Txid>> {
@@ -6396,63 +6758,60 @@ impl MempoolHub {
             .cloned()
     }
 
-    pub fn try_orphan_tx_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
-        self.inner
-            .try_read()
-            .ok()?
-            .orphanage
-            .tx_by_wtxid(wtxid)
-            .cloned()
-    }
-
-    pub fn schedule_orphan_parents(
+    /// Schedule already-filtered orphan parents only when `peer` has room under
+    /// `MAX_PARENT_ANN_PER_PEER` (Core `MaybeAddOrphanResolutionCandidate`).
+    pub(crate) fn try_schedule_orphan_parents(
         &self,
-        missing: &BTreeSet<Txid>,
+        missing: &[Txid],
         peer: u64,
         preferred: bool,
         now: u64,
-    ) {
+    ) -> bool {
+        let reqtime = orphan_parent_reqtime(preferred, now);
         let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
-        self.schedule_parents_locked(&mut g, missing, peer, preferred, now);
+        g.try_schedule_orphan_parents(
+            missing.iter().map(|p| p.to_byte_array()),
+            peer,
+            preferred,
+            reqtime,
+        )
     }
 
     /// Another announcer of the orphan is asked only while the tracker still
-    /// holds its session. `unregister` forgets a peer before it leaves the
-    /// live list, and a row added in that gap would never be taken.
-    pub fn schedule_announcer_parents(
+    /// holds its session and has room under `MAX_PARENT_ANN_PER_PEER`.
+    /// `unregister` forgets a peer before it leaves the live list, and a row
+    /// added in that gap would never be taken.
+    pub(crate) fn try_schedule_announcer_parents(
         &self,
-        missing: &BTreeSet<Txid>,
+        missing: &[Txid],
         peer: u64,
         preferred: bool,
         now: u64,
-    ) {
+    ) -> bool {
+        let reqtime = orphan_parent_reqtime(preferred, now);
         let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
-        if g.sessions.contains(&peer) {
-            self.schedule_parents_locked(&mut g, missing, peer, preferred, now);
-        }
+        g.sessions.contains(&peer)
+            && g.try_schedule_orphan_parents(
+                missing.iter().map(|p| p.to_byte_array()),
+                peer,
+                preferred,
+                reqtime,
+            )
     }
 
-    fn schedule_parents_locked(
+    pub fn schedule_orphan_parents<'a>(
         &self,
-        g: &mut parent_req::ParentTracker,
-        missing: &BTreeSet<Txid>,
+        missing: impl IntoIterator<Item = &'a Txid>,
         peer: u64,
         preferred: bool,
         now: u64,
     ) {
-        let delay = TXID_RELAY_DELAY_SECS
-            + if preferred {
-                0
-            } else {
-                NONPREF_PEER_TX_DELAY_SECS
-            };
-        let reqtime = now.saturating_add(delay);
-        for p in missing {
-            if self.parent_already_have(p) {
-                continue;
-            }
-            g.schedule(p.to_byte_array(), peer, preferred, reqtime);
+        let need: Vec<Txid> = missing.into_iter().copied().collect();
+        if need.is_empty() {
+            return;
         }
+        let mut g = self.parent_req.lock().unwrap_or_else(|e| e.into_inner());
+        schedule_parents_locked(&mut g, &need, peer, preferred, now);
     }
 
     /// `wtxid` records that this announcement is a wtxid inv.
@@ -6476,8 +6835,8 @@ impl MempoolHub {
         self.parent_req.lock().unwrap().forget_peer(peer);
     }
 
-    pub fn note_tx_not_found(&self, peer: u64, hash: [u8; 32]) {
-        self.parent_req.lock().unwrap().note_not_found(peer, hash);
+    pub fn note_tx_not_found(&self, peer: u64, hashes: impl IntoIterator<Item = [u8; 32]>) {
+        self.parent_req.lock().unwrap().note_not_found(peer, hashes);
     }
 
     pub fn announcer_peers_for(&self, txid: &Txid, wtxid: &Wtxid) -> Vec<u64> {
@@ -6558,7 +6917,6 @@ impl MempoolHub {
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
     ) -> Result<Vec<TxOut>, AcceptError> {
-        utxo.note_spender(tx);
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         // Parents come first, so a missing input is a parent that did not
@@ -6580,7 +6938,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            Self::commit_rechecked(&mut g, body, prep, utxo, false, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, false, &sample)
         };
         let prevouts = match committed.result {
             Ok(r) => {
@@ -7074,8 +7432,37 @@ impl MempoolHub {
     /// pool, so the sequence names exactly this membership.
     pub fn live_txids_and_sequence(&self) -> (Vec<Txid>, u64) {
         let g = self.lock_read();
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
         let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
         (txids, g.mempool_sequence())
+    }
+
+    /// Live tx count and Core's `mempool_sequence`, from one read of the pool.
+    pub fn mempool_len_and_sequence(&self) -> (usize, u64) {
+        let g = self.lock_read();
+        (g.graph.len(), g.mempool_sequence())
+    }
+
+    /// Live txids and Core's `mempool_sequence` when the live count fits
+    /// `max_txs`, else `Err((actual_count, sequence))` without collecting the
+    /// txid vector.
+    pub fn try_live_txids_and_sequence(
+        &self,
+        max_txs: usize,
+    ) -> Result<(Vec<Txid>, u64), (usize, u64)> {
+        let g = self.lock_read();
+        let len = g.graph.len();
+        let seq = g.mempool_sequence();
+        if len > max_txs {
+            return Err((len, seq));
+        }
+        #[cfg(debug_assertions)]
+        self.meter_live_txids_collect
+            .fetch_add(1, Ordering::Relaxed);
+        let txids = g.graph.iter().map(|(txid, _)| *txid).collect();
+        Ok((txids, seq))
     }
 
     /// Core `GetTotalTxSize` / `totalFee`: (count, sigop-adjusted vbytes, fee) for `getmempoolinfo`.
@@ -7199,8 +7586,10 @@ impl MempoolHub {
             extra.insert(w);
             let sid = sid_of(tx);
             if needed.contains(&sid) {
-                if !fill.mempool.contains(&w) && !fill.orphan.contains(&w) {
-                    fill.extra.insert(w);
+                if !fill.mempool.contains(&w) {
+                    if !fill.orphan.contains(&w) {
+                        fill.extra.insert(w);
+                    }
                 }
                 out.entry(sid).or_default().push(tx.clone());
             }
@@ -7441,23 +7830,45 @@ impl MempoolHub {
         ))
     }
 
-    /// Prefix-maximal mining chunks as `{weight, fee}` points (decreasing feerate).
+    /// Core `getmempoolfeeratediagram`: `(0, 0)`, then the running sum of
+    /// `(sigop-adjusted weight, modified fee)` over every mining chunk, in
+    /// Core's chunk order: higher exact feerate, then smaller equal-feerate
+    /// prefix weight, then smaller maximum txid.
     pub fn feerate_diagram(&self) -> Vec<(u64, i64)> {
+        use rbitcoin_mempool::linearize::FeeFrac;
+        use std::cmp::Ordering;
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let d = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let g = self.lock_read();
-        let mut scored: Vec<(u64, i64, u64)> = Vec::new();
-        for ch in g.graph.mining_chunks_for_delta(&d) {
-            let ids: std::collections::BTreeSet<_> = ch.txids.iter().copied().collect();
-            let fee = g.graph.set_modified_fee(&ids, &d);
-            if fee <= 0 {
-                continue;
+        let mut chunks: Vec<((u64, i64), u64, Option<Txid>)> = g
+            .graph
+            .mining_chunks_for_delta(&d)
+            .into_iter()
+            .map(|ch| {
+                let ids: BTreeSet<_> = ch.txids.iter().copied().collect();
+                let fee = g.graph.set_modified_fee(&ids, &d);
+                let max_txid = ch.txids.iter().max().copied();
+                ((ch.weight, fee), ch.equal_feerate_prefix_weight, max_txid)
+            })
+            .collect();
+        drop(g);
+        chunks.sort_by(|((aw, af), a_prefix, a_max), ((bw, bf), b_prefix, b_max)| {
+            let (a, b) = (FeeFrac::new(*af, *aw), FeeFrac::new(*bf, *bw));
+            if a.higher_rate(&b) {
+                return Ordering::Less;
             }
-            let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(fee as u64, ch.weight);
-            scored.push((rate, fee, ch.weight));
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        scored.into_iter().map(|(_, fee, w)| (w, fee)).collect()
+            if b.higher_rate(&a) {
+                return Ordering::Greater;
+            }
+            a_prefix.cmp(b_prefix).then(a_max.cmp(b_max))
+        });
+        let sums = chunks
+            .into_iter()
+            .scan((0u64, 0i64), |sum, ((weight, fee), _, _)| {
+                *sum = (sum.0.saturating_add(weight), sum.1.saturating_add(fee));
+                Some(*sum)
+            });
+        std::iter::once((0, 0)).chain(sums).collect()
     }
 
     /// Live mempool spender of `op`, if any.
@@ -7668,6 +8079,10 @@ impl MempoolHub {
         Some(AcceptResult {
             txid,
             fee_sat,
+            modified_fee_sat: rbitcoin_consensus::policy::modified_fee_sat(
+                fee_sat,
+                self.fee_delta(&txid),
+            ),
             weight,
             slot,
             began,
@@ -8096,8 +8511,10 @@ impl MempoolHub {
         const JITTER_SECS: u64 = 300;
         let now = self.relay_now_secs();
         let due = self.unbroadcast_reattempt_at.load(Ordering::Relaxed);
-        if due != 0 && now < due {
-            return;
+        if due != 0 {
+            if now < due {
+                return;
+            }
         }
         let jitter = crate::peer::rand_nonce() % JITTER_SECS;
         self.unbroadcast_reattempt_at
@@ -8120,6 +8537,22 @@ impl MempoolHub {
     /// True if a live mempool tx spends `op` (RBF conflict map; no body load).
     pub fn spends_outpoint(&self, op: &OutPoint) -> bool {
         self.lock_read().graph.conflict_txid(op).is_some()
+    }
+
+    /// Mempool spentness and unspent output for each outpoint under one read lock.
+    pub fn outpoint_overlays(&self, ops: &[OutPoint]) -> Vec<MempoolOutpoint> {
+        let g = self.lock_read();
+        ops.iter()
+            .map(|op| {
+                if g.graph.conflict_txid(op).is_some() {
+                    return MempoolOutpoint::Spent;
+                }
+                let out = g
+                    .get_tx(&op.txid)
+                    .and_then(|tx| tx.output.get(op.vout as usize).cloned());
+                MempoolOutpoint::Unspent(out)
+            })
+            .collect()
     }
 
     /// Outpoints spent by any live mempool transaction (confirmed or mempool parents).

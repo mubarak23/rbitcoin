@@ -31,8 +31,9 @@ pub struct BroadcastReject {
 }
 
 impl BroadcastReject {
-    /// Core maps `MISSING_INPUTS` to `-25 bad-txns-inputs-missingorspent`;
-    /// every other mempool reject is `-26` with its reason.
+    /// Core maps `MISSING_INPUTS` to `-25 bad-txns-inputs-missingorspent` and
+    /// `max-fee-exceeded` to `-25`; every other mempool reject is `-26` with
+    /// its reason.
     pub fn of(e: &impl std::fmt::Display) -> Self {
         let reason = accept_reject_reason(e);
         if reason == "missing-inputs" {

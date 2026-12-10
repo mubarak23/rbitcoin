@@ -44,6 +44,14 @@ async fn empty_chain_has_no_tip(addr: SocketAddr) {
     );
     let (st, _) = http_get(addr, "/blocks/tip/hash").await;
     assert_eq!(st, 503);
+    for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
+        let (st, raw, body) = http_post_raw(addr, path, b"[]").await;
+        assert_eq!((st, body.as_str()), (200, "[]"), "{path}");
+        assert!(
+            header_value(&raw, HDR_CHAIN_TIP).is_none(),
+            "{path} on empty chain must omit the tip header"
+        );
+    }
 }
 
 async fn tip_headers_and_powered_by(pad: &HttpPad) {
@@ -192,42 +200,59 @@ async fn foreign_chain_cursor_is_not_this_page(addr: SocketAddr, sh1: &str, t1: 
     }
 }
 
-async fn wallet_posts_scripthashes(addr: SocketAddr, a: [&str; 2], sh: [&str; 2]) {
+async fn post_stamped_rows(pad: &HttpPad, path: &str, body: &[u8]) -> Vec<Value> {
+    let tip_hash = block_hash_hex(pad.hashes.last().unwrap());
+    let tip_height = pad.tip().to_string();
+    let (st, raw, resp) = http_post_raw(pad.addr, path, body).await;
+    assert_eq!(st, 200, "{path}: {resp}");
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(tip_hash.as_str()),
+        "{path}: tip hash header"
+    );
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(),
+        Some(tip_height.as_str()),
+        "{path}: tip height header"
+    );
+    serde_json::from_str(&resp).unwrap()
+}
+
+async fn wallet_posts_scripthashes(pad: &HttpPad, a: [&str; 2], sh: [&str; 2]) {
+    let addr = pad.addr;
     let [t1, t2, t3] = [0x11, 0x22, 0x33].map(|tag| block_hash_hex(&pay_txid(tag)));
     let unknown = "ff".repeat(32);
     let body = serde_json::to_vec(&json!(sh)).unwrap();
-    let (st, resp) = http_post(addr, "/scripthashes/txs", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let addrs_body = serde_json::to_vec(&json!(a)).unwrap();
+    let rows = post_stamped_rows(pad, "/scripthashes/txs", &body).await;
     let ids: Vec<&str> = rows.iter().filter_map(|v| v["txid"].as_str()).collect();
-    assert_eq!(ids, vec![t3.as_str(), t2.as_str(), t1.as_str()], "{resp}");
-    let (st, resp) = http_post(
-        addr,
-        "/addresses/txs",
-        &serde_json::to_vec(&json!(a)).unwrap(),
-    )
-    .await;
-    assert_eq!(st, 200, "{resp}");
-    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(ids, vec![t3.as_str(), t2.as_str(), t1.as_str()], "{rows:?}");
+    let rows = post_stamped_rows(pad, "/addresses/txs", &addrs_body).await;
     assert_eq!(rows[0]["txid"], t3);
-    let (st, resp) = http_post(addr, "/scripthashes/txs/summary", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let rows = post_stamped_rows(pad, "/scripthashes/txs/summary", &body).await;
     assert_eq!(rows[0]["txid"], t3);
     assert_eq!(rows[1]["txid"], t2);
-    let (st, resp) = http_post(addr, &format!("/scripthashes/txs?after_txid={t3}"), &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
-    assert_eq!(rows[0]["txid"], t2);
-    assert!(!rows.iter().any(|v| v["txid"] == t3));
-    let (st, resp) = http_post(
-        addr,
-        &format!("/scripthashes/txs?after_txid={unknown}"),
-        &body,
-    )
-    .await;
-    assert_eq!(st, 422, "{resp}");
-    assert!(resp.contains("after_txid not found"), "{resp}");
+    let rows = post_stamped_rows(pad, "/addresses/txs/summary", &addrs_body).await;
+    assert_eq!(rows[0]["txid"], t3);
+    for path in [
+        format!("/scripthashes/txs?after_txid={t3}"),
+        format!("/scripthashes/txs/summary?after_txid={t3}"),
+    ] {
+        let rows = post_stamped_rows(pad, &path, &body).await;
+        assert_eq!(rows[0]["txid"], t2, "{path}");
+        assert!(!rows.iter().any(|v| v["txid"] == t3), "{path}");
+    }
+    let foreign = block_hash_hex(&pad.cbs[1]);
+    for cursor in [&unknown, &foreign] {
+        let (st, resp) = http_post(
+            addr,
+            &format!("/scripthashes/txs?after_txid={cursor}"),
+            &body,
+        )
+        .await;
+        assert_eq!(st, 422, "{resp}");
+        assert!(resp.contains("after_txid not found"), "{resp}");
+    }
     cursor_outside_one_script_is_422(addr, a[0], sh[0], &t1, &t2, &t3).await;
     let exactly: Vec<String> = (0..300).map(|_| "aa".repeat(32)).collect();
     let (st, resp) = http_post(
@@ -463,12 +488,20 @@ async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
         assert_eq!(st, want, "{path}: {body}");
     }
 
+    let not_hex = format!("[\"{}\"]", "zz".repeat(60));
     for (path, body, want) in [
         ("/tx", &b"zz"[..], Some("invalid hex")),
         ("/tx", b"", None),
-        ("/txs/package", b"{}", Some("JSON array")),
+        ("/txs/package", b"{}", Some("invalid json")),
         ("/txs/package", b"not-json", Some("invalid json")),
-        ("/txs/package", b"[1]", Some("hex string")),
+        ("/txs/package", b"[1]", Some("invalid json")),
+        ("/txs/package", b"[\"00\"]", Some("Invalid transaction size for item 0")),
+        ("/txs/package", not_hex.as_bytes(), Some("Invalid transaction hex for item 0")),
+        (
+            "/txs/package",
+            b"[]",
+            Some(r#"submitpackage RPC error: {"code":-8,"message":"Array must contain between 1 and 25 transactions."}"#),
+        ),
     ] {
         let (st, resp) = http_post(addr, path, body).await;
         assert_eq!(st, 400, "{path}: {resp}");
@@ -744,6 +777,261 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bulk `/addresses/txs` and `/scripthashes/txs` deduplicate, sort, apply
+/// `after_txid`, and cap mempool rows at [`handlers::MEMPOOL_TX_PAGE`] before
+/// building any tx JSON.
+#[tokio::test(flavor = "current_thread")]
+async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("multi-mempool-cap");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+
+    let shared_pairs: Vec<(String, ScriptBuf)> = (1u8..=20).map(regtest_p2wpkh_sk).collect();
+    let shared_addrs: Vec<String> = shared_pairs.iter().map(|(a, _)| a.clone()).collect();
+    let shared_shs: Vec<String> = shared_pairs
+        .iter()
+        .map(|(_, spk)| hex_encode(script_hash(spk.as_bytes())))
+        .collect();
+    let (_, spk_a) = regtest_p2wpkh_sk(21);
+    let (_, spk_b) = regtest_p2wpkh_sk(22);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+
+    let mut fan_txid = [0u8; 32];
+    fan_txid[0] = 0x40;
+    fan_txid[31] = 0xaa;
+    let fan_tx = TxApply {
+        tx: TxRecord {
+            txid: fan_txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 61,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: (0..61)
+            .map(|_| OutputRecord::unspent(5_000_000, vec![0x51]))
+            .collect(),
+    };
+    pad.connect(Vec::new());
+    let c_old = two_script_pay(0x41, shared_pairs[0].1.clone());
+    let c_old_id = block_hash_hex(&c_old.tx.txid);
+    pad.connect(vec![fan_tx, c_old]);
+    let c_new = two_script_pay(0x42, shared_pairs[0].1.clone());
+    let c_new_id = block_hash_hex(&c_new.tx.txid);
+    pad.connect(vec![c_new]);
+
+    // One mempool batch tx paying all 20 distinct addresses.
+    let shared_mp_tx = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(fan_txid),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: shared_pairs
+            .iter()
+            .map(|(_, spk)| TxOut {
+                value: Amount::from_sat(249_900),
+                script_pubkey: spk.clone(),
+            })
+            .collect(),
+    };
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&shared_mp_tx).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx shared: {body}");
+    let shared_mp_id = shared_mp_tx.compute_txid().to_string();
+
+    let shared_addrs_body = serde_json::to_vec(&shared_addrs).unwrap();
+    #[cfg(debug_assertions)]
+    let _ = pad.q.store().txs.sample_reset_body_decodes();
+    let (st, resp) = http_post(pad.addr, "/addresses/txs", &shared_addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        vec![shared_mp_id.clone(), c_new_id.clone(), c_old_id.clone()]
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        3,
+        "20 scripts sharing 1 mempool tx + 2 confirmed txs must decode 3 bodies total"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/addresses/txs?after_txid={shared_mp_id}"),
+        &shared_addrs_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_new_id.clone(), c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        2,
+        "mempool cursor leaving 0 mempool rows must build 0 mempool txs"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/addresses/txs?after_txid={c_new_id}"),
+        &shared_addrs_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        1,
+        "confirmed cursor must skip mempool builds entirely"
+    );
+
+    // 60 distinct mempool txs across two scripts (30 each).
+    let mut distinct_mp = Vec::with_capacity(60);
+    for i in 0..60usize {
+        let spk = if i < 30 { spk_a.clone() } else { spk_b.clone() };
+        let tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(fan_txid),
+                    vout: (1 + i) as u32,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000_000 - 2_000 - i as u64),
+                script_pubkey: spk,
+            }],
+        };
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx distinct {i}: {body}");
+        distinct_mp.push(tx.compute_txid().to_string());
+    }
+    distinct_mp.sort_by(|a, b| b.cmp(a));
+
+    let pair_body = serde_json::to_vec(&json!([&sh_a, &sh_b])).unwrap();
+    #[cfg(debug_assertions)]
+    let _ = pad.q.store().txs.sample_reset_body_decodes();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &pair_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        distinct_mp[..handlers::MEMPOOL_TX_PAGE],
+        "merged mempool page must cap at MEMPOOL_TX_PAGE"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        handlers::MEMPOOL_TX_PAGE as u64,
+        "capped mempool page must build only MEMPOOL_TX_PAGE txs"
+    );
+
+    let cursor_50 = &distinct_mp[handlers::MEMPOOL_TX_PAGE - 1];
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={cursor_50}"),
+        &pair_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        distinct_mp[handlers::MEMPOOL_TX_PAGE..],
+        "after_txid at the 50th mempool row paginates the remaining 10"
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        10,
+        "second mempool page must build only the 10 surviving txs"
+    );
+
+    let last_mp = distinct_mp.last().unwrap();
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={last_mp}"),
+        &pair_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert!(txids_of(&resp).is_empty(), "{resp}");
+    #[cfg(debug_assertions)]
+    assert_eq!(pad.q.store().txs.sample_reset_body_decodes(), 0);
+
+    // Mixed 61 mempool + 2 confirmed rows across three scripts.
+    let mut mixed_mp = distinct_mp.clone();
+    mixed_mp.push(shared_mp_id.clone());
+    mixed_mp.sort_by(|a, b| b.cmp(a));
+    let mut expected_mixed = mixed_mp[..handlers::MEMPOOL_TX_PAGE].to_vec();
+    expected_mixed.push(c_new_id.clone());
+    expected_mixed.push(c_old_id.clone());
+    let mixed_body = serde_json::to_vec(&json!([&sh_a, &sh_b, &shared_shs[0]])).unwrap();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &mixed_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), expected_mixed);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        handlers::MEMPOOL_TX_PAGE as u64 + 2,
+        "mixed page must build only 50 mempool + 2 confirmed txs"
+    );
+
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={c_new_id}"),
+        &mixed_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), vec![c_old_id.clone()]);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        pad.q.store().txs.sample_reset_body_decodes(),
+        1,
+        "confirmed cursor on mixed scripts must skip all 61 mempool txs"
+    );
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Position and outpoint output objects. Genesis and a mempool-only tx are
 /// absent. A mempool spend of a confirmed coin leaves `spent: false`.
 async fn confirmed_output_by_position(pad: &HttpPad) {
@@ -925,7 +1213,7 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
     }
     tip_headers_and_powered_by(&pad).await;
     wallet_pages_after_txid(pad.addr, &sh1).await;
-    wallet_posts_scripthashes(pad.addr, [&a1, &a2], [&sh1, &sh2]).await;
+    wallet_posts_scripthashes(&pad, [&a1, &a2], [&sh1, &sh2]).await;
     scripthash_path_is_digest_order(pad.addr, &a1, spk1.as_bytes()).await;
     tip_height_overlaps_scripthash_txs(&pad).await;
     let spend = mempool_spend_is_full_json(&pad).await;
@@ -955,8 +1243,8 @@ async fn esplora_max_connections_spans_every_route() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = MAX;
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
@@ -1029,8 +1317,8 @@ async fn esplora_request_timeout_covers_the_wait_for_a_slot() {
     cfg.limits.max_connections = 1;
     cfg.limits.idle_timeout = Duration::from_secs(1);
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
@@ -1102,8 +1390,8 @@ async fn dropped_admit_waiter_clears_waiting() {
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = 1;
     // A GET /blocks takes a listener slot, then waits on the one store
-    // permit the test holds. A stalled body no longer holds a slot: it is
-    // read before the request is admitted.
+    // permit the test holds. A stalled body holds no slot: it is read before
+    // the request is admitted.
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let _store = q.api_read_budget().acquire(rbitcoin_query::ApiSurface::Rpc).await;
@@ -1188,7 +1476,9 @@ fn stored_spend(tx: &bitcoin::Transaction, prev: [u8; 32]) -> TxApply {
         },
         inputs: vec![InputRecord {
             prev_txid: prev,
-            parent: rbitcoin_store::InputParent::Unlinked { vout: 0 },
+            parent: rbitcoin_store::InputParent::Unlinked {
+                vout: tx.input[0].previous_output.vout,
+            },
             sequence: tx.input[0].sequence.to_consensus_u32(),
             script_sig: vec![],
             witness: vec![],
@@ -1549,7 +1839,10 @@ fn app_state(pad: &HttpPad) -> AppState {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     }
 }
@@ -1777,7 +2070,7 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     let (header, coinbase_tx) = coinbase(h, pad.tip_fk, pad.hashes.last().copied());
     let txs = vec![coinbase_tx, stored_spend(&tx, cb)];
     let (q, hub) = (Arc::clone(&pad.q), Arc::clone(&pad.hub));
-    rbitcoin_esplora::internal::set_outspends_pin_hook_for_test(
+    let _hook = rbitcoin_esplora::internal::set_outspends_pin_hook_for_test(
         &pad.q,
         Box::new(move || {
             let hold = hub.template_hold();
@@ -1868,6 +2161,498 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
     forget_tip(&mut pad);
 
     assert_eq!(ran.get(), 3, "every gap ran");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bulk `/addresses/txs`, `/scripthashes/txs`, and their `/summary` variants
+/// pin one `ChainView` across every script, use it for confirmed tx
+/// reconstruction and mempool de-duplication, and stamp that exact view on
+/// the HTTP response. Tip extensions mid-loop never mix heights under an
+/// earlier tip stamp, and reorgs mid-loop retry cleanly or fail closed.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "current_thread")]
+async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (dir, q) = temp_query("bulk-pin-view");
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let mut pad = HttpPad {
+        q: Arc::clone(&q),
+        hub: Arc::clone(&hub),
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+
+    let (addr_a, spk_a) = regtest_p2wpkh_sk(1);
+    let (addr_b, spk_b) = regtest_p2wpkh_sk(2);
+    let sh_a_raw = script_hash(spk_a.as_bytes());
+    let sh_b_raw = script_hash(spk_b.as_bytes());
+    let sh_a = hex_encode(sh_a_raw);
+    let sh_b = hex_encode(sh_b_raw);
+    let addrs_body = serde_json::to_vec(&json!([&addr_a, &addr_b])).unwrap();
+    let shs_body = serde_json::to_vec(&json!([&sh_a, &sh_b])).unwrap();
+
+    let mut fan_txid = [0u8; 32];
+    fan_txid[0] = 0x50;
+    fan_txid[31] = 0xaa;
+    let fan_tx = TxApply {
+        tx: TxRecord {
+            txid: fan_txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 4,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: vec![
+            OutputRecord::unspent(5_000_000, vec![0x51]),
+            OutputRecord::unspent(5_000_000, vec![0x51]),
+            OutputRecord::unspent(5_000_000, vec![0x51]),
+            OutputRecord::unspent(5_000_000, vec![0x51]),
+        ],
+    };
+    pad.connect(Vec::new());
+    let tx_a1 = two_script_pay(0x11, spk_a.clone());
+    let tx_b1 = two_script_pay(0x12, spk_b.clone());
+    let id_a1 = block_hash_hex(&tx_a1.tx.txid);
+    let id_b1 = block_hash_hex(&tx_b1.tx.txid);
+    pad.connect(vec![fan_tx, tx_a1, tx_b1]);
+    let hash1 = pad.hashes[1];
+
+    let mp_pay = |vout: u32, spk: &ScriptBuf| Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array(fan_txid),
+                vout,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(4_998_000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+    let tx_m = mp_pay(0, &spk_a);
+    let id_m = tx_m.compute_txid().to_string();
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m).as_bytes()).await;
+    assert_eq!(st, 200, "broadcast tx_m: {body}");
+
+    // Beat 1a: block 2 connects mid-loop between script A and script B during
+    // `POST /addresses/txs`, confirming `tx_m` (removing it from mempool) and
+    // funding B with `tx_b2`. The response must belong solely to view 1.
+    let (h2, cb2) = coinbase(2, pad.tip_fk, Some(hash1));
+    let hash2 = h2.hash;
+    let tx_b2 = two_script_pay(0x22, spk_b.clone());
+    let id_b2 = block_hash_hex(&tx_b2.tx.txid);
+    let tx_m_stored = stored_spend(&tx_m, fan_txid);
+    let tx_m_txid = tx_m.compute_txid();
+    let q_hook = Arc::clone(&q);
+    let hub_hook = Arc::clone(&hub);
+    let _hook = handlers::after_next_multi_script_page(&q, move || {
+        q_hook
+            .connect_block(Height(2), &h2, &[cb2, tx_m_stored, tx_b2])
+            .unwrap();
+        assert_eq!(hub_hook.remove_for_block(&[tx_m_txid]), 1);
+    });
+    let (st, raw, resp) = http_post_raw(pad.addr, "/addresses/txs", &addrs_body).await;
+    assert_eq!(q.tip_height(), Some(Height(2)), "block 2 landed mid-loop");
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(),
+        Some("1"),
+        "{raw}"
+    );
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash1).as_str()),
+        "{raw}"
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(
+        !rows.iter().any(|r| r["txid"] == id_b2),
+        "height-2 tx for script B leaked under height-1 stamp: {resp}"
+    );
+    for r in &rows {
+        if r["status"]["confirmed"] == true {
+            assert!(
+                r["status"]["block_height"].as_u64().unwrap() <= 1,
+                "confirmed row above stamped height 1: {r}"
+            );
+            assert_eq!(
+                r["status"]["block_hash"].as_str(),
+                Some(block_hash_hex(&hash1).as_str()),
+                "{r}"
+            );
+        }
+    }
+    let assert_confirmed_at = |rows: &[Value], txid: &str, height: u64, hash: &[u8; 32]| {
+        let row = rows
+            .iter()
+            .find(|r| r["txid"] == txid)
+            .unwrap_or_else(|| panic!("missing confirmed tx {txid}: {rows:?}"));
+        assert_eq!(row["status"]["confirmed"], true, "{row}");
+        assert_eq!(row["status"]["block_height"], height, "{row}");
+        assert_eq!(row["status"]["block_hash"], block_hash_hex(hash), "{row}");
+    };
+    let m_row = rows
+        .iter()
+        .find(|r| r["txid"] == id_m)
+        .expect("tx_m stays visible as unconfirmed at view 1");
+    assert_eq!(
+        m_row["status"]["confirmed"], false,
+        "tx confirmed at height 2 must not read confirmed under height-1 stamp: {m_row}"
+    );
+    assert_confirmed_at(&rows, &id_a1, 1, &hash1);
+    assert_confirmed_at(&rows, &id_b1, 1, &hash1);
+
+    // Follow-up POST at height 2 sees both `tx_m` and `tx_b2` confirmed at 2.
+    pad.hashes.push(hash2);
+    pad.cbs.push(q.header_txids(q.header_at_height(Height(2)).unwrap().unwrap().0).unwrap()[0]);
+    pad.tip_fk = q.header_at_height(Height(2)).unwrap().unwrap().0;
+    let (st, raw, resp) = http_post_raw(pad.addr, "/addresses/txs", &addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(), Some("2"));
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash2).as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(rows.iter().filter(|r| r["txid"] == id_m).count(), 1, "{resp}");
+    assert_confirmed_at(&rows, &id_m, 2, &hash2);
+    assert_confirmed_at(&rows, &id_b2, 2, &hash2);
+
+    // Beat 1b: unmaterialized SH watermark still returns mempool rows and
+    // rejects confirmed chain cursors; an unconfirmed mempool cursor skips
+    // itself; once confirmed at view 3 (before mempool removal finishes), the
+    // tx appears once with its broadcast outpoint and `?after_txid` never
+    // re-emits it.
+    let tx_m2 = mp_pay(1, &spk_a);
+    let id_m2 = tx_m2.compute_txid().to_string();
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m2).as_bytes()).await;
+    assert_eq!(st, 200, "broadcast tx_m2: {body}");
+    let tx_m0 = (0u64..)
+        .map(|n| {
+            let mut tx = mp_pay(3, &spk_a);
+            tx.output[0].value = Amount::from_sat(4_998_000 - n);
+            tx
+        })
+        .find(|tx| tx.compute_txid().to_string() > id_m2)
+        .unwrap();
+    let id_m0 = tx_m0.compute_txid().to_string();
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m0).as_bytes()).await;
+    assert_eq!(st, 200, "broadcast tx_m0: {body}");
+    let tx_m3 = (0u64..)
+        .map(|n| {
+            let mut tx = mp_pay(2, &spk_b);
+            tx.output[0].value = Amount::from_sat(4_998_000 - n);
+            tx
+        })
+        .find(|tx| tx.compute_txid().to_string() < id_m2)
+        .unwrap();
+    let id_m3 = tx_m3.compute_txid().to_string();
+    let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m3).as_bytes()).await;
+    assert_eq!(st, 200, "broadcast tx_m3: {body}");
+
+    q.set_sh_indexed_through_height(None);
+    let (st, raw, resp) = http_post_raw(pad.addr, "/addresses/txs", &addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert!(header_value(&raw, HDR_CHAIN_TIP).is_none(), "{raw}");
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["txid"] == id_m2 && r["status"]["confirmed"] == false),
+        "mempool row dropped when SH watermark unmaterialized: {resp}"
+    );
+    assert!(
+        rows.iter().all(|r| r["status"]["confirmed"] == false),
+        "confirmed row leaked when SH watermark unmaterialized: {resp}"
+    );
+    let (st, _, _) =
+        http_post_raw(pad.addr, &format!("/addresses/txs?after_txid={id_a1}"), &addrs_body).await;
+    assert_eq!(st, 422);
+    let (st, _, _) = http_post_raw(
+        pad.addr,
+        &format!("/scripthashes/txs/summary?after_txid={id_a1}"),
+        &shs_body,
+    )
+    .await;
+    assert_eq!(st, 422);
+    q.set_sh_indexed_through_height(Some(2));
+
+    let (st, _, resp) =
+        http_post_raw(pad.addr, &format!("/addresses/txs?after_txid={id_m2}"), &addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(!rows.iter().any(|r| r["txid"] == id_m0), "{resp}");
+    assert!(!rows.iter().any(|r| r["txid"] == id_m2), "{resp}");
+    assert!(rows.iter().any(|r| r["txid"] == id_m3), "{resp}");
+    assert!(rows.iter().any(|r| r["txid"] == id_m), "{resp}");
+
+    let tx_m2_stored = stored_spend(&tx_m2, fan_txid);
+    pad.connect(vec![tx_m2_stored]);
+    let hash3 = pad.hashes[3];
+    let (st, raw, resp) = http_post_raw(pad.addr, "/addresses/txs", &addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(), Some("3"));
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash3).as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        rows.iter().filter(|r| r["txid"] == id_m2).count(),
+        1,
+        "confirmed tx still in mempool must not duplicate: {resp}"
+    );
+    let m2_row = rows.iter().find(|r| r["txid"] == id_m2).unwrap();
+    assert_eq!(m2_row["status"]["confirmed"], true);
+    assert_eq!(m2_row["vin"][0]["vout"], 1, "{m2_row}");
+
+    let (st, raw, resp) =
+        http_post_raw(pad.addr, &format!("/addresses/txs?after_txid={id_m2}"), &addrs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(), Some("3"));
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(
+        !rows.iter().any(|r| r["txid"] == id_m2),
+        "after_txid must not re-emit a tx confirmed while still in mempool: {resp}"
+    );
+    assert!(
+        !rows.iter().any(|r| r["txid"] == id_m0 || r["txid"] == id_m3),
+        "confirmed cursor must not repeat unconfirmed mempool rows: {resp}"
+    );
+    assert!(rows.iter().any(|r| r["txid"] == id_m), "{resp}");
+    hub.remove_for_block(&[
+        tx_m0.compute_txid(),
+        tx_m2.compute_txid(),
+        tx_m3.compute_txid(),
+    ]);
+
+    // Beat 1c: block 4 connects mid-loop during `POST /scripthashes/txs/summary`
+    // funding both A and B. Neither height-4 row may appear under height-3 stamp.
+    let (h4, cb4) = coinbase(4, pad.tip_fk, Some(hash3));
+    let hash4 = h4.hash;
+    let h4_time = h4.timestamp;
+    let tx_a4 = two_script_pay(0x41, spk_a.clone());
+    let tx_b4 = two_script_pay(0x42, spk_b.clone());
+    let id_a4 = block_hash_hex(&tx_a4.tx.txid);
+    let id_b4 = block_hash_hex(&tx_b4.tx.txid);
+    let q_hook = Arc::clone(&q);
+    let _hook = handlers::after_next_multi_script_page(&q, move || {
+        q_hook
+            .connect_block(Height(4), &h4, &[cb4, tx_a4, tx_b4])
+            .unwrap();
+    });
+    let (st, raw, resp) = http_post_raw(pad.addr, "/scripthashes/txs/summary", &shs_body).await;
+    assert_eq!(q.tip_height(), Some(Height(4)), "block 4 landed mid-loop");
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(), Some("3"));
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash3).as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(
+        rows.iter().all(|r| r["height"].as_i64().unwrap() <= 3),
+        "height-4 summary row leaked under height-3 stamp: {resp}"
+    );
+    assert!(rows.iter().any(|r| r["txid"] == id_a1), "{resp}");
+    assert!(rows.iter().any(|r| r["txid"] == id_b1), "{resp}");
+    assert!(!rows.iter().any(|r| r["txid"] == id_a4 || r["txid"] == id_b4));
+    let (st, raw, resp) = http_post_raw(pad.addr, "/scripthashes/txs/summary", &shs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(header_value(&raw, HDR_CHAIN_TIP_HEIGHT).as_deref(), Some("4"));
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash4).as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    for id in [&id_a4, &id_b4] {
+        let row = rows
+            .iter()
+            .find(|r| r["txid"] == id.as_str())
+            .expect("height-4 summary row");
+        assert_eq!(row["height"], 4);
+        assert_eq!(row["time"], h4_time);
+    }
+
+    // Beat 2a: direct `multi_txs` retries cleanly on a mid-loop reorg 4A -> 4B
+    // and attaches the 4B ChainView without mixing branches.
+    let st_app = app_state(&pad);
+    let (h4b, cb4b) = coinbase(104, pad.tip_fk, Some(hash3));
+    let hash4b = h4b.hash;
+    let h4b_time = h4b.timestamp;
+    let tx_a4b = two_script_pay(0x51, spk_a.clone());
+    let tx_b4b = two_script_pay(0x52, spk_b.clone());
+    let id_a4b = block_hash_hex(&tx_a4b.tx.txid);
+    let id_b4b = block_hash_hex(&tx_b4b.tx.txid);
+    let q_hook = Arc::clone(&q);
+    let _hook = handlers::after_next_multi_script_page(&q, move || {
+        q_hook.disconnect_tip().unwrap();
+        q_hook
+            .connect_block(Height(4), &h4b, &[cb4b, tx_a4b, tx_b4b])
+            .unwrap();
+    });
+    let resp = rbitcoin_esplora::server::ensure_json(handlers::multi_txs(
+        &st_app,
+        vec![sh_a_raw, sh_b_raw],
+        None,
+        None,
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let view = resp
+        .extensions()
+        .get::<rbitcoin_query::ChainView>()
+        .copied()
+        .expect("multi_txs must attach its ChainView");
+    assert_eq!(view.height, Height(4));
+    assert_eq!(view.hash, hash4b);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert!(rows.iter().any(|r| r["txid"] == id_a4b), "{rows:?}");
+    assert!(rows.iter().any(|r| r["txid"] == id_b4b), "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r["txid"] == id_a4 || r["txid"] == id_b4),
+        "old branch rows mixed into retried multi_txs: {rows:?}"
+    );
+    for id in [&id_a4b, &id_b4b] {
+        let row = rows.iter().find(|r| r["txid"] == id.as_str()).unwrap();
+        assert_eq!(row["status"]["block_hash"], block_hash_hex(&hash4b));
+    }
+
+    // Beat 2b: direct `multi_summary` retries cleanly on a mid-loop reorg
+    // 4B -> 4C and attaches the 4C ChainView without mixing branches.
+    let stale_4b = q.pin_sh_chain_view().unwrap().unwrap();
+    let (h4c, cb4c) = coinbase(204, pad.tip_fk, Some(hash3));
+    let hash4c = h4c.hash;
+    let h4c_time = h4c.timestamp;
+    let tx_a4c = two_script_pay(0x61, spk_a.clone());
+    let tx_b4c = two_script_pay(0x62, spk_b.clone());
+    let id_a4c = block_hash_hex(&tx_a4c.tx.txid);
+    let id_b4c = block_hash_hex(&tx_b4c.tx.txid);
+    let q_hook = Arc::clone(&q);
+    let _hook = handlers::after_next_multi_script_page(&q, move || {
+        q_hook.disconnect_tip().unwrap();
+        q_hook
+            .connect_block(Height(4), &h4c, &[cb4c, tx_a4c, tx_b4c])
+            .unwrap();
+    });
+    let resp = rbitcoin_esplora::server::ensure_json(handlers::multi_summary(
+        &st_app,
+        vec![sh_a_raw, sh_b_raw],
+        None,
+        None,
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let view = resp
+        .extensions()
+        .get::<rbitcoin_query::ChainView>()
+        .copied()
+        .expect("multi_summary must attach its ChainView");
+    assert_eq!(view.height, Height(4));
+    assert_eq!(view.hash, hash4c);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert!(rows.iter().any(|r| r["txid"] == id_a4c), "{rows:?}");
+    assert!(rows.iter().any(|r| r["txid"] == id_b4c), "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r["txid"] == id_a4b || r["txid"] == id_b4b),
+        "old branch rows mixed into retried multi_summary: {rows:?}"
+    );
+    for id in [&id_a4c, &id_b4c] {
+        let row = rows.iter().find(|r| r["txid"] == id.as_str()).unwrap();
+        assert_eq!(row["time"], h4c_time);
+    }
+    let h1_time = q.header_at_height(Height(1)).unwrap().unwrap().1.timestamp;
+    let stale_ancestor = handlers::summaries_json(
+        &q,
+        &[rbitcoin_query::ScriptHashTxSummary {
+            txid: [0; 32],
+            value: 1,
+            height: 1,
+            tx_fk: Fk::NULL,
+        }],
+        &stale_4b,
+    )
+    .unwrap();
+    assert_eq!(stale_ancestor[0]["time"], h1_time, "{stale_ancestor}");
+    assert_ne!(h4b_time, h4c_time);
+    let stale_tip = handlers::summaries_json(
+        &q,
+        &[rbitcoin_query::ScriptHashTxSummary {
+            txid: [0; 32],
+            value: 1,
+            height: 4,
+            tx_fk: Fk::NULL,
+        }],
+        &stale_4b,
+    )
+    .unwrap();
+    assert_eq!(stale_tip[0]["time"], h4b_time, "{stale_tip}");
+
+    // Beat 2c: HTTP `POST /scripthashes/txs` fails closed with 503 on a
+    // mid-loop reorg 4C -> 4D instead of returning mixed branches.
+    let (h4d, cb4d) = coinbase(304, pad.tip_fk, Some(hash3));
+    let hash4d = h4d.hash;
+    let tx_a4d = two_script_pay(0x71, spk_a);
+    let tx_b4d = two_script_pay(0x72, spk_b);
+    let id_a4d = block_hash_hex(&tx_a4d.tx.txid);
+    let id_b4d = block_hash_hex(&tx_b4d.tx.txid);
+    let q_hook = Arc::clone(&q);
+    let _hook = handlers::after_next_multi_script_page(&q, move || {
+        q_hook.disconnect_tip().unwrap();
+        q_hook
+            .connect_block(Height(4), &h4d, &[cb4d, tx_a4d, tx_b4d])
+            .unwrap();
+    });
+    let (st, raw, body) = http_post_raw(pad.addr, "/scripthashes/txs", &shs_body).await;
+    assert_eq!(st, 503, "mid-loop reorg over HTTP must fail closed: {body}");
+    assert!(
+        header_value(&raw, HDR_CHAIN_TIP).is_none(),
+        "503 must omit tip header: {raw}"
+    );
+    let (st, raw, resp) = http_post_raw(pad.addr, "/scripthashes/txs", &shs_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        header_value(&raw, HDR_CHAIN_TIP).as_deref(),
+        Some(block_hash_hex(&hash4d).as_str())
+    );
+    let rows: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert!(rows.iter().any(|r| r["txid"] == id_a4d), "{resp}");
+    assert!(rows.iter().any(|r| r["txid"] == id_b4d), "{resp}");
+    assert!(!rows.iter().any(|r| r["txid"] == id_a4c || r["txid"] == id_b4c));
+
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

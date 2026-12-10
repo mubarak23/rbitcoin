@@ -137,15 +137,19 @@ async fn addrv2_gossip_drops_unroutable_clearnet() {
     );
 }
 
-/// Core `ProcessAddrs` rewrites an insane address time before
-/// `RelayAddress`, so a neighbor never receives a future or 1970 time.
+/// Core `ProcessAddrs` rewrites an insane address time to five days ago for
+/// `AddrMan` and skips relay when the sanitized time is not within 10 minutes,
+/// so a neighbor never receives a future or 1970 time.
 #[tokio::test]
 async fn addrv2_relay_sanitizes_an_insane_time() {
     use bitcoin::p2p::message::NetworkMessage;
     use std::sync::{Arc, Mutex};
 
+    let now = 1_700_000_000u64;
     let peers = rbitcoin_net::peers::PeerHub::new();
-    peers.set_addrman(Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new())));
+    let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    peers.set_addrman(Arc::clone(&book));
+    peers.set_mock_now(now - 20);
     let src_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
     let ver = hostile_ver(src_addr);
     let src = peers.register(
@@ -166,7 +170,6 @@ async fn addrv2_relay_sanitizes_an_insane_time() {
     );
     dst.set_wants_addrv2();
     let (_, mut dst_rx) = dst.open_out();
-    let now = 1_700_000_000u64;
     peers.set_mock_now(now);
     while dst_rx.try_recv().is_ok() {}
 
@@ -182,11 +185,31 @@ async fn addrv2_relay_sanitizes_an_insane_time() {
         }],
     )
     .unwrap();
-    let got = dst_rx.try_recv().expect("relayed").expect_msg();
+    assert!(
+        dst_rx.try_recv().is_err(),
+        "an insane future time backdates past 10 minutes and is not relayed"
+    );
+    let stored = book
+        .lock()
+        .unwrap()
+        .last_seen_of(&"9.9.9.9:8333".parse().unwrap());
+    assert!(
+        stored > 0 && stored <= now as u32 - 5 * 24 * 60 * 60,
+        "stored={stored}"
+    );
+
+    let fresh = AddrV2Message {
+        time: now as u32 - 60,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv4(Ipv4Addr::new(9, 9, 9, 10)),
+        port: 8333,
+    };
+    on_addrv2(&mut follow, Some(src.as_ref()), std::slice::from_ref(&fresh)).unwrap();
+    let got = dst_rx.try_recv().expect("fresh row relays").expect_msg();
     let NetworkMessage::AddrV2(rows) = got else {
         panic!("expected addrv2, got {got:?}");
     };
-    assert_eq!(rows[0].time, now as u32 - 5 * 24 * 60 * 60);
+    assert_eq!(rows, vec![fresh]);
 }
 
 /// A peer that announces its own listen address from a different TCP source
@@ -496,9 +519,9 @@ async fn addrv2_relay_drops_own_addresses() {
     );
 }
 
-fn hostile_addr(port: u16) -> AddrV2Message {
+fn hostile_addr(port: u16, time: u32) -> AddrV2Message {
     AddrV2Message {
-        time: 1_700_000_000,
+        time,
         services: ServiceFlags::NETWORK,
         addr: AddrV2::Ipv4(Ipv4Addr::new(9, 9, 9, 9)),
         port,
@@ -511,7 +534,7 @@ async fn hostile_peer_session() {
     use bitcoin::block::Header;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
 
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hostile-session");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hostile-session");
     hub.ensure_genesis().unwrap();
     hub.confirm_empty_regtest(200)
         .unwrap();
@@ -747,7 +770,6 @@ async fn hostile_peer_session() {
 
     hostile_addr_relay(&peers, &peer, &ver, &mut follow).await;
 
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// True once the node answers `nonce`. False when the session closes first.
@@ -867,11 +889,13 @@ async fn hostile_addr_relay(
             "refill stops at the cap"
         );
         // A quiet peer refills its bucket: let 10_000 s of node time pass.
-        peers.set_mock_now(peer.connected_at_secs() + 10_000);
+        let now = peer.connected_at_secs() + 10_000;
+        peers.set_mock_now(now);
+        let addr_time = (now - 60) as u32;
 
         let list: Vec<AddrV2Message> = (1..=3u8)
             .map(|i| AddrV2Message {
-                time: 1_700_000_000,
+                time: addr_time,
                 services: ServiceFlags::NETWORK,
                 addr: AddrV2::Ipv4(Ipv4Addr::new(123, 123, 123, i)),
                 port: 8333,
@@ -918,7 +942,7 @@ async fn hostile_addr_relay(
         let mut odd_port = None;
         let mut wrap_port = None;
         for port in 1..20_000u16 {
-            let key = addr_key_oracle(&hostile_addr(port));
+            let key = addr_key_oracle(&hostile_addr(port, addr_time));
             if (key as usize) < n * n {
                 continue;
             }
@@ -940,7 +964,7 @@ async fn hostile_addr_relay(
             wrap_port.expect("an odd relay key whose next neighbor wraps"),
         ];
         for port in ports {
-            let msg = hostile_addr(port);
+            let msg = hostile_addr(port, addr_time);
             on_addrv2(follow, Some(peer.as_ref()), std::slice::from_ref(&msg)).unwrap();
             let key = addr_key_oracle(&msg);
             let n_dest = if key & 1 == 0 { 1 } else { 2 };
@@ -975,7 +999,7 @@ async fn hostile_addr_relay(
             );
         }
 
-        on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(8333)]).unwrap();
+        on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(8333, addr_time)]).unwrap();
         let mut reached = 0usize;
         for (_, rx) in &mut neigh {
             if rx.try_recv().is_ok() {
@@ -986,12 +1010,14 @@ async fn hostile_addr_relay(
             (1..=2).contains(&reached),
             "one address reached {reached} neighbors"
         );
-        let burst: Vec<_> = (1..1000u16).map(hostile_addr).collect();
+        let burst: Vec<_> = (1..1000u16)
+            .map(|port| hostile_addr(port, addr_time))
+            .collect();
         on_addrv2(follow, Some(peer.as_ref()), &burst).unwrap();
         for (_, rx) in &mut neigh {
             while rx.try_recv().is_ok() {}
         }
-        on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(9_000)]).unwrap();
+        on_addrv2(follow, Some(peer.as_ref()), &[hostile_addr(9_000, addr_time)]).unwrap();
         let mut extra_relay = 0usize;
         for (_, rx) in &mut neigh {
             if rx.try_recv().is_ok() {
@@ -1875,7 +1901,7 @@ async fn cap_already_stored_tip_frees_no_slot() {
 /// every ctrl-decode permit held it still finishes.
 #[test]
 fn empty_headers_takes_no_header_permit() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty-headers");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("empty-headers");
     let hub = rbitcoin_net::ChainHub::into_arc(hub);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -1909,5 +1935,429 @@ fn empty_headers_takes_no_header_permit() {
             drop(held);
         });
     assert!(!peer.is_awaiting_headers());
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Core `ProcessAddrs` relays an `addrv2` only when the incoming message
+/// carries at most 10 addresses, even when rate limiting leaves <= 10 rows;
+/// larger messages still feed `AddrMan` up to the token budget.
+#[test]
+fn addrv2_relay_respects_the_ten_address_message_cap() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::on_addrv2;
+    use rbitcoin_net::peers::PeerConnType;
+    use rbitcoin_net::send_queue::PeerOutRx;
+    use rbitcoin_net::NetAddr;
+
+    let t0 = 1_700_000_000u64;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(t0);
+    let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    peers.set_addrman(Arc::clone(&book));
+
+    let reg = |octet: u8| {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)), 8333);
+        let peer = peers.register(addr, addr, &hostile_ver(addr), true, PeerConnType::Inbound);
+        peer.set_wants_addrv2();
+        peer
+    };
+    let src = reg(1);
+    let n1 = reg(2);
+    let n2 = reg(3);
+    let (_n1_tx, mut rx1) = n1.open_out();
+    let (_n2_tx, mut rx2) = n2.open_out();
+    while rx1.try_recv().is_ok() {}
+    while rx2.try_recv().is_ok() {}
+
+    // Refill `src` well past 11 tokens so rate limiting does not trim the list.
+    let now = t0 + 500;
+    peers.set_mock_now(now);
+    let row = |b: u8, c: u8, time: u64| AddrV2Message {
+        time: time as u32,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv4(Ipv4Addr::new(b, 2, 3, c)),
+        port: 8333,
+    };
+    let drain_relayed = |a: &mut PeerOutRx, b: &mut PeerOutRx| {
+        let mut got = HashSet::new();
+        for rx in [a, b] {
+            while let Ok(out) = rx.try_recv() {
+                if let NetworkMessage::AddrV2(rows) = out.expect_msg() {
+                    for r in rows {
+                        if let Some(net) = NetAddr::from_addrv2(&r) {
+                            got.insert(net);
+                        }
+                    }
+                }
+            }
+        }
+        got
+    };
+    let mut follow = PeerFollowState::new();
+
+    let eleven: Vec<_> = (1..=11).map(|c| row(1, c, now - 60)).collect();
+    on_addrv2(&mut follow, Some(src.as_ref()), &eleven).unwrap();
+    assert!(
+        drain_relayed(&mut rx1, &mut rx2).is_empty(),
+        "an 11-address message must not relay"
+    );
+    for c in 1..=11 {
+        let net: NetAddr = format!("1.2.3.{c}:8333").parse().unwrap();
+        assert!(
+            book.lock().unwrap().last_seen_of(&net) > 0,
+            "oversized-for-relay {net} must still enter AddrMan"
+        );
+    }
+
+    let ten: Vec<_> = (1..=10).map(|c| row(2, c, now - 60)).collect();
+    on_addrv2(&mut follow, Some(src.as_ref()), &ten).unwrap();
+    let relayed_ten = drain_relayed(&mut rx1, &mut rx2);
+    assert_eq!(relayed_ten.len(), 10, "a 10-address message relays all 10: {relayed_ten:?}");
+
+    // A fresh peer starts with 1 token; sending 11 addresses processes 1 row,
+    // which still must not relay because `list.len() > 10`.
+    let limited = reg(4);
+    let mut follow_limited = PeerFollowState::new();
+    let limited_eleven: Vec<_> = (1..=11).map(|c| row(3, c, now - 60)).collect();
+    on_addrv2(&mut follow_limited, Some(limited.as_ref()), &limited_eleven).unwrap();
+    assert!(
+        drain_relayed(&mut rx1, &mut rx2).is_empty(),
+        "rate limiting 11 rows down to 1 must still suppress relay"
+    );
+    let first_limited: NetAddr = "3.2.3.1:8333".parse().unwrap();
+    assert!(
+        book.lock().unwrap().last_seen_of(&first_limited) > 0,
+        "token-admitted row from 11-entry message still enters AddrMan"
+    );
+}
+
+/// Core `ProcessAddrs` relays a row only when `addr.time > now - 600`; rows
+/// at or before `now - 600` (including sanitized insane times) still enter
+/// `AddrMan` but are not relayed.
+#[test]
+fn addrv2_relay_requires_timestamp_strictly_within_ten_minutes() {
+    use std::sync::Mutex;
+
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message};
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::peer::on_addrv2;
+    use rbitcoin_net::peers::PeerConnType;
+    use rbitcoin_net::send_queue::PeerOutRx;
+    use rbitcoin_net::NetAddr;
+
+    let t0 = 1_700_000_000u64;
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(t0);
+    let book = Arc::new(Mutex::new(rbitcoin_net::seeds::AddrMan::new()));
+    peers.set_addrman(Arc::clone(&book));
+
+    let reg = |octet: u8| {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, octet)), 8333);
+        let peer = peers.register(addr, addr, &hostile_ver(addr), true, PeerConnType::Inbound);
+        peer.set_wants_addrv2();
+        peer
+    };
+    let src = reg(1);
+    let dst = reg(2);
+    let (_dst_tx, mut dst_rx) = dst.open_out();
+    while dst_rx.try_recv().is_ok() {}
+
+    let now = t0 + 1_000;
+    peers.set_mock_now(now);
+    let row = |c: u8, time: u64| AddrV2Message {
+        time: time as u32,
+        services: ServiceFlags::NETWORK,
+        addr: AddrV2::Ipv4(Ipv4Addr::new(4, 2, 3, c)),
+        port: 8333,
+    };
+    let drain = |rx: &mut PeerOutRx| {
+        let mut rows = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let NetworkMessage::AddrV2(batch) = out.expect_msg() {
+                rows.extend(batch);
+            }
+        }
+        rows
+    };
+    let mut follow = PeerFollowState::new();
+
+    for (c, time, label) in [
+        (1u8, now - 600, "exact 10-minute boundary"),
+        (2, now - 3_600, "one hour old"),
+        (3, 100_000_000, "floor timestamp backdated to 5 days ago"),
+    ] {
+        on_addrv2(&mut follow, Some(src.as_ref()), &[row(c, time)]).unwrap();
+        let relayed = drain(&mut dst_rx);
+        assert!(
+            relayed.is_empty(),
+            "{label} (time={time}, now={now}) must not relay: {relayed:?}"
+        );
+        let net: NetAddr = format!("4.2.3.{c}:8333").parse().unwrap();
+        assert!(
+            book.lock().unwrap().last_seen_of(&net) > 0,
+            "{label} must still enter AddrMan"
+        );
+    }
+
+    on_addrv2(&mut follow, Some(src.as_ref()), &[row(4, now - 599)]).unwrap();
+    let relayed = drain(&mut dst_rx);
+    assert_eq!(relayed.len(), 1, "now - 599 must relay: {relayed:?}");
+    assert_eq!(relayed[0].time, (now - 599) as u32);
+
+    // Mixed small message relays only rows strictly within 10 minutes.
+    let mixed = [row(5, now - 601), row(6, now - 300), row(7, now + 3_600)];
+    on_addrv2(&mut follow, Some(src.as_ref()), &mixed).unwrap();
+    let relayed = drain(&mut dst_rx);
+    assert_eq!(relayed.len(), 1, "only fresh row relays from mixed list: {relayed:?}");
+    assert_eq!(
+        NetAddr::from_addrv2(&relayed[0]),
+        Some("4.2.3.6:8333".parse().unwrap())
+    );
+}
+
+/// Inbound v2, inbound v1, and outbound handshakes enforce Bitcoin Core's
+/// `MAX_SUBVERSION_LENGTH` (256 bytes) on `version.user_agent`, while redundant
+/// `version` frames sent after the initial `version` are ignored without
+/// disconnecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_user_agent_cap_journey() {
+    use rbitcoin_net::codec::MAX_SUBVERSION_LENGTH;
+    use rbitcoin_net::net_permissions::{parse_whitebind, NetPermTable};
+    use rbitcoin_net::v1::v1_frame;
+    use rbitcoin_net::v2::{open_v2, read_v2_frame, write_v2_contents, write_v2_msg};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = rbitcoin_query::testutil::TempDir::labeled("version-ua-cap").unwrap();
+    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
+    let mut node = rbitcoin_net::P2PNode::start_with_agent(
+        "127.0.0.1:0".parse().unwrap(),
+        q,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test/".into(),
+        rbitcoin_net::DEFAULT_MAX_INBOUND,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let v1_bind = node
+        .add_listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut perms = NetPermTable::default();
+    perms
+        .whitebind
+        .push(parse_whitebind(&format!("v1,noban@{v1_bind}")).expect("v1 bind permission"));
+    node.peers.set_net_perms(perms);
+
+    let make_ver = |addr: SocketAddr, user_agent: String, nonce: u64| VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce,
+        user_agent,
+        start_height: 0,
+        relay: false,
+    };
+    let raw_v2_version = |ver: &VersionMessage| {
+        let body = serialize(ver);
+        let mut out = Vec::with_capacity(1 + 12 + body.len());
+        out.push(0);
+        out.extend_from_slice(b"version\0\0\0\0\0");
+        out.extend_from_slice(&body);
+        out
+    };
+    let ua_of = |len: usize, fill: char| {
+        let mut s = String::with_capacity(len);
+        s.push('/');
+        for _ in 0..len - 2 {
+            s.push(fill);
+        }
+        s.push('/');
+        assert_eq!(s.len(), len);
+        s
+    };
+    let wait_no_peers = |peers: Arc<rbitcoin_net::peers::PeerHub>| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !peers.snapshot().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rejected peer must not remain registered");
+    };
+
+    for (len, nonce) in [(MAX_SUBVERSION_LENGTH + 1, 101u64), (1_000_000, 102)] {
+        let stream = TcpStream::connect(node.local_addr).await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+        let ver = make_ver(node.local_addr, ua_of(len, 'a'), nonce);
+        write_v2_contents(&mut w, raw_v2_version(&ver))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_v2_frame(&mut r, Magic::REGTEST),
+        )
+        .await
+        .expect("server must close on oversize user_agent");
+        assert!(
+            reply.is_err(),
+            "user_agent of {len} bytes must not receive handshake reply, got {reply:?}"
+        );
+        wait_no_peers(Arc::clone(&node.peers)).await;
+    }
+
+    let ua_cap = ua_of(MAX_SUBVERSION_LENGTH, 'b');
+    let stream = TcpStream::connect(node.local_addr).await.unwrap();
+    let (mut r, mut w, _, _) = open_v2(stream, Magic::REGTEST, false).await.unwrap();
+    let ver_cap = make_ver(node.local_addr, ua_cap.clone(), 103);
+    write_v2_contents(&mut w, raw_v2_version(&ver_cap))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+            if framed_cmd(&frame) == "verack" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("256-byte user_agent must receive verack");
+    let pre_verack_over = make_ver(node.local_addr, ua_of(MAX_SUBVERSION_LENGTH + 1, 'f'), 107);
+    write_v2_contents(&mut w, raw_v2_version(&pre_verack_over))
+        .await
+        .unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Verack).await.unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Ping(42)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+            if matches!(frame.decode().payload(), NetworkMessage::Pong(42)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("256-byte peer must answer ping");
+    let live = node.peers.snapshot();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].subver, ua_cap);
+
+    let ver_over = make_ver(node.local_addr, ua_of(MAX_SUBVERSION_LENGTH + 1, 'c'), 104);
+    write_v2_contents(&mut w, raw_v2_version(&ver_over))
+        .await
+        .unwrap();
+    write_v2_msg(&mut w, NetworkMessage::Ping(43))
+        .await
+        .unwrap();
+    let got_pong = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match read_v2_frame(&mut r, Magic::REGTEST).await {
+                Ok(frame) => {
+                    if matches!(frame.decode().payload(), NetworkMessage::Pong(43)) {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .expect("server must keep answering after redundant oversize version");
+    assert!(
+        got_pong,
+        "oversize redundant version must be ignored and keep the live peer up"
+    );
+    let live = node.peers.snapshot();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].subver, ua_cap);
+    drop((r, w));
+    wait_no_peers(Arc::clone(&node.peers)).await;
+
+    let mut v1_conn = TcpStream::connect(v1_bind).await.unwrap();
+    let v1_bytes = v1_frame(
+        Magic::REGTEST,
+        *b"version\0\0\0\0\0",
+        &serialize(&make_ver(v1_bind, ua_of(MAX_SUBVERSION_LENGTH + 1, 'd'), 105)),
+    )
+    .unwrap();
+    v1_conn.write_all(&v1_bytes).await.unwrap();
+    v1_conn.flush().await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), v1_conn.read(&mut buf))
+        .await
+        .expect("v1 listener must close on oversize user_agent")
+        .unwrap_or(0);
+    assert_eq!(
+        n, 0,
+        "v1 listener must close without reply on oversize user_agent"
+    );
+    wait_no_peers(Arc::clone(&node.peers)).await;
+
+    let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_listener.local_addr().unwrap();
+    let fake_payload = raw_v2_version(&make_ver(
+        fake_addr,
+        ua_of(MAX_SUBVERSION_LENGTH + 1, 'e'),
+        106,
+    ));
+    let fake_peer = tokio::spawn(async move {
+        let (srv, _) = fake_listener.accept().await.unwrap();
+        let (mut r, mut w, _, _) = open_v2(srv, Magic::REGTEST, true).await.unwrap();
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await.unwrap();
+        write_v2_contents(&mut w, fake_payload).await.unwrap();
+        let _ = read_v2_frame(&mut r, Magic::REGTEST).await;
+    });
+    let out_stream = TcpStream::connect(fake_addr).await.unwrap();
+    let local_out = out_stream.local_addr().unwrap();
+    let out_peers = rbitcoin_net::peers::PeerHub::new();
+    let prov = out_peers.register_connecting(
+        fake_addr,
+        local_out,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let out_res = connect_and_handshake_timed(
+        Duration::from_secs(5),
+        out_stream,
+        Magic::REGTEST,
+        local_out,
+        fake_addr,
+        0,
+        false,
+        "/rbitcoin:test/",
+        HandshakePolicy {
+            hub: None,
+            peers: Some(out_peers.as_ref()),
+            session: Some(prov.as_ref()),
+            conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        },
+    )
+    .await;
+    fake_peer.await.unwrap();
+    match out_res {
+        Err(NetError::MessageTooLarge(n)) if n == MAX_SUBVERSION_LENGTH + 1 => {}
+        Ok((v, ..)) => panic!(
+            "outbound handshake must reject oversize user_agent, accepted {} bytes",
+            v.user_agent.len()
+        ),
+        Err(e) => panic!(
+            "expected MessageTooLarge({}), got {e}",
+            MAX_SUBVERSION_LENGTH + 1
+        ),
+    }
+    assert!(
+        out_peers.snapshot().is_empty(),
+        "rejected outbound provisional session must be disconnected"
+    );
+
+    node.shutdown().await;
 }

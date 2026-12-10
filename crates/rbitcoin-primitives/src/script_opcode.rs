@@ -54,7 +54,7 @@ pub const OP_CHECKMULTISIG: u8 = 0xae;
 pub const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
 
 /// BIP341 pay-to-anchor witness program (`Ns`).
-pub const P2A_PROGRAM: [u8; 2] = [b'N', b's'];
+pub const P2A_PROGRAM: [u8; 2] = *b"Ns";
 
 /// `OP_1 OP_PUSHBYTES_2 Ns`.
 pub const P2A_SCRIPT: [u8; 4] = [OP_TRUE, OP_PUSHBYTES_2, P2A_PROGRAM[0], P2A_PROGRAM[1]];

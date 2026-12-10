@@ -83,7 +83,12 @@ pub fn thin_join_txids_and_loc(
         let span_fks: Vec<Fk> = (first_id..=last_id).map(Fk).collect();
         let all_loc = store.tx_create_loc_range_batch(&span_fks)?;
         let n = (last_id - first_id + 1) as usize;
-        if all_txids.len() != n || all_loc.len() != n {
+        if all_txids.len() != n {
+            return Err(StoreError::Corrupt(
+                "invariant: thin tweak dense join length mismatch",
+            ));
+        }
+        if all_loc.len() != n {
             return Err(StoreError::Corrupt(
                 "invariant: thin tweak dense join length mismatch",
             ));
@@ -151,11 +156,12 @@ pub fn thin_tweak_height_plans(
     let mut elig_total = 0usize;
     for (i, elig) in eligs.into_iter().enumerate() {
         let add = elig.len();
-        if !plans.is_empty()
-            && limits.max_eligible != usize::MAX
-            && elig_total.saturating_add(add) > limits.max_eligible
-        {
-            break;
+        if !plans.is_empty() {
+            if limits.max_eligible != usize::MAX {
+                if elig_total.saturating_add(add) > limits.max_eligible {
+                    break;
+                }
+            }
         }
         elig_total = elig_total.saturating_add(add);
         plans.push(HeightPlan {
@@ -192,7 +198,7 @@ impl Query {
     }
 
     /// Next height the table will accept, or `origin` when no table exists.
-    fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
+    pub(crate) fn tweak_watermark(&self, origin: Height) -> Result<u32, QueryError> {
         if let Some(h) = self.sptweaks_next_height() {
             return Ok(h.0.max(origin.0));
         }
@@ -215,10 +221,10 @@ impl Query {
         if tip.is_none_or(|t| t < origin.0) {
             return Ok(());
         }
-        if self.tweak_watermark_covers(origin, self.witnessed_pruneheight())? {
+        if self.tweak_watermark_covers(origin, self.witnessed_pruneheight()?)? {
             return Ok(());
         }
-        Err(self.tweak_prune_miss())
+        Err(self.tweak_prune_miss(origin))
     }
 
     /// Prune is on, this process is not sealing tweaks, and an index is loaded.
@@ -233,17 +239,38 @@ impl Query {
             next,
             self.tip_height().map(|h| h.0),
             self.pruneheight().map(|h| h.0),
+            self.seqsigwit_keep_heights(),
         ))
     }
 
     /// Height `prune_seqsigwit_below` will record for the current tip.
-    /// Tip 288 drops height 0. A shorter chain drops nothing.
+    /// Tip equal to the keep depth drops height 0. A shorter chain drops nothing.
     pub(crate) fn predicted_pruneheight(&self) -> Option<u32> {
         let tip = self.tip_height().map(|h| h.0)?;
-        if tip >= Self::SEQSIGWIT_KEEP_HEIGHTS {
-            Some(tip - Self::SEQSIGWIT_KEEP_HEIGHTS)
+        let keep = self.seqsigwit_keep_heights();
+        if tip >= keep {
+            Some(tip - keep)
         } else {
             None
+        }
+    }
+
+    /// Height this cut would drop.
+    ///
+    /// While the locator still names rows, a watermark already on disk is a
+    /// floor. A wider keep does not lower it, so the gate cannot use the
+    /// prediction alone.
+    fn pruneheight_this_cut_would_drop(&self) -> Option<u32> {
+        let predicted = self.predicted_pruneheight();
+        if self.store.txs.seqsigwit_loc.count() == 0 {
+            return predicted;
+        }
+        match self.pruneheight() {
+            Some(ph) => Some(match predicted {
+                Some(p) => p.max(ph.0),
+                None => ph.0,
+            }),
+            None => predicted,
         }
     }
 
@@ -252,7 +279,7 @@ impl Query {
     /// the stem cut cannot be undone. An index that already covers every
     /// height the cut will drop keeps serving from `sp_tweaks` and `txout`.
     pub fn refuse_adding_prune_with_tweaks(&self, origin: Height) -> Result<(), QueryError> {
-        let ph = self.predicted_pruneheight();
+        let ph = self.pruneheight_this_cut_would_drop();
         let present =
             self.sptweaks_enabled() || SpTweaksTable::files_present(self.store.cold_files_dir())?;
         if present {
@@ -275,21 +302,75 @@ impl Query {
         if self.tweak_watermark_covers(origin, pruneheight)? {
             Ok(())
         } else {
-            Err(self.tweak_prune_miss())
+            Err(self.tweak_prune_miss(origin))
         }
+    }
+
+    /// A wider keep can still save the index only when the stem names rows
+    /// and the recorded watermark is below this start's prediction. A
+    /// watermark that is already too high is not lowered by any keep.
+    fn uncut_wider_keep_can_repair(&self, origin: Height) -> Result<bool, QueryError> {
+        if !(self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() > 0) {
+            return Ok(false);
+        }
+        let Some(ph) = self.pruneheight() else {
+            return Ok(true);
+        };
+        let Some(predicted) = self.predicted_pruneheight() else {
+            return Ok(false);
+        };
+        if ph.0 >= predicted {
+            return Ok(false);
+        }
+        self.tweak_watermark_covers(origin, Some(ph.0))
+    }
+
+    /// The stem is already cut. A higher keep can still avoid this start's
+    /// drop when nothing is recorded yet, or when the index still covers the
+    /// recorded height and this start would raise it.
+    fn finished_cut_keep_can_still_save(&self, origin: Height) -> Result<bool, QueryError> {
+        if !(self.prune_seqsigwit() && self.store.txs.seqsigwit_loc.count() == 0) {
+            return Ok(false);
+        }
+        let Some(predicted) = self.predicted_pruneheight() else {
+            return Ok(false);
+        };
+        let ph = match self.pruneheight() {
+            Some(ph) => ph,
+            None => match self.witnessed_pruneheight()? {
+                Some(ph) => Height(ph),
+                None => return Ok(true),
+            },
+        };
+        if predicted <= ph.0 {
+            return Ok(false);
+        }
+        self.tweak_watermark_covers(origin, Some(ph.0))
     }
 
     /// A missing index still has to start before taproot. An index that is
     /// already on disk, and does not cover the drop, is a hole. Prune cannot
     /// be turned off, so that datadir only hears the delete remedy.
-    fn tweak_prune_miss(&self) -> QueryError {
+    fn tweak_prune_miss(&self, origin: Height) -> QueryError {
         let present = self.sptweaks_enabled()
             || match SpTweaksTable::files_present(self.store.cold_files_dir()) {
                 Ok(on) => on,
                 Err(e) => return e,
             };
+        let wider = match self.uncut_wider_keep_can_repair(origin) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let raise = match self.finished_cut_keep_can_still_save(origin) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let msg = if !present {
             SP_TWEAKS_PRUNE_BEFORE_TAPROOT
+        } else if wider {
+            SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT
+        } else if raise {
+            SP_TWEAKS_PRUNE_INDEX_SHORT_ADVANCE
         } else if self.prune_seqsigwit() {
             SP_TWEAKS_PRUNE_INDEX_SHORT_ON
         } else {
@@ -300,28 +381,37 @@ impl Query {
 
     /// Prune height the tweak gate should trust.
     ///
-    /// `None` after the stem is already cut, on a tip of at least 288, is
+    /// `None` after the stem is already cut, on a tip at least the keep depth, is
     /// the crash between that cut and the sidecar write when the window file
     /// is gone. Those heights are gone. A held prune keeps that file and has
     /// dropped nothing. A shorter chain really has dropped nothing.
-    pub(crate) fn witnessed_pruneheight(&self) -> Option<u32> {
+    pub(crate) fn witnessed_pruneheight(&self) -> Result<Option<u32>, QueryError> {
         if let Some(ph) = self.pruneheight() {
-            return Some(ph.0);
+            return Ok(Some(ph.0));
         }
         if !self.prune_seqsigwit() {
-            return None;
+            return Ok(None);
         }
-        let tip = self.tip_height()?.0;
-        if tip < Self::SEQSIGWIT_KEEP_HEIGHTS {
-            return None;
-        }
-        let txs = &self.store.txs;
-        let predicted = tip - Self::SEQSIGWIT_KEEP_HEIGHTS;
-        if txs.seqsigwit_loc.count() < txs.count() && !self.unset_prune_is_held(predicted) {
-            Some(predicted)
+        let Some(tip) = self.tip_height() else {
+            return Ok(None);
+        };
+        let keep = self.seqsigwit_keep_heights();
+        let predicted = if tip.0 >= keep {
+            Some(tip.0 - keep)
         } else {
             None
+        };
+        let txs = &self.store.txs;
+        if txs.seqsigwit_loc.count() >= txs.count() {
+            return Ok(None);
         }
+        if self.finished_stem_is_held(predicted)? {
+            return Ok(None);
+        }
+        // The sidecar was lost after the cut. Trust the files: a wider keep
+        // must not claim heights already gone, and a shorter keep must not
+        // raise the drop before the advance.
+        self.window_floor_or_predicted(predicted)
     }
 
     fn tweak_watermark_covers(
@@ -332,11 +422,13 @@ impl Query {
         let next = self.tweak_watermark(origin)?;
         let ph = match pruneheight {
             Some(ph) => Some(ph),
-            None => self.witnessed_pruneheight(),
+            None => self.witnessed_pruneheight()?,
         };
         Ok(match ph {
-            Some(ph) => next > ph,
-            // The keep window is still the whole chain.
+            Some(ph) if next > ph => true,
+            // A pin is not a hole and not an index. Every height the index
+            // has not sealed, through the drop, has to be pinned.
+            Some(ph) => self.seqsigwit_pins_cover(next, ph),
             None => true,
         })
     }
@@ -349,10 +441,11 @@ impl Query {
         let Some(tip) = tip else {
             return Ok(false);
         };
-        if tip.0 < Self::SEQSIGWIT_KEEP_HEIGHTS {
+        let keep = self.seqsigwit_keep_heights();
+        if tip.0 < keep {
             return Ok(false);
         }
-        let next_ph = tip.0 - Self::SEQSIGWIT_KEEP_HEIGHTS;
+        let next_ph = tip.0 - keep;
         if self.pruneheight().is_some_and(|ph| next_ph < ph.0) {
             return Ok(false);
         }
@@ -368,7 +461,7 @@ impl Query {
         if self.tweak_watermark_covers(self.sptweaks_origin(), self.predicted_pruneheight())? {
             return Ok(());
         }
-        Err(self.tweak_prune_miss())
+        Err(self.tweak_prune_miss(self.sptweaks_origin()))
     }
 }
 
@@ -379,12 +472,24 @@ pub(crate) const SP_TWEAKS_PRUNE_BEFORE_TAPROOT: &str =
 /// Index files exist, prune is not on yet, and the next height is not past
 /// the cut. Callers match `does not cover`. This text does not say `taproot`.
 pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT: &str =
-    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index, or run without --prune-seqsigwit and with --sp-tweaks until the index catches up, then turn --prune-seqsigwit on";
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index, or run without --prune-seqsigwit and with --sp-tweaks until the index catches up, then turn --prune-seqsigwit on, or raise --prune-seqsigwit-keep-heights until the index covers the drop";
+
+/// The stem still names rows. Restarting with a wider keep keeps the index.
+/// Deleting the index is the other remedy. Prune is already recorded.
+pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_UNCUT: &str =
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; the witness stem is still the archive, so restart with a wider --prune-seqsigwit-keep-heights, or delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
 
 /// Same hole on a datadir that is already pruned. Prune cannot be turned
 /// off, so the unpruned catch-up is not a remedy.
 pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_ON: &str =
     "silent payment tweak index does not cover every height --prune-seqsigwit would drop; delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
+
+/// The stem is already cut, and the witness this shorter keep would drop is
+/// still on disk. Raising the keep avoids that drop. Deleting the index is
+/// the other remedy. Witness the recorded prune height already dropped is
+/// not in this text: that datadir only hears [`SP_TWEAKS_PRUNE_INDEX_SHORT_ON`].
+pub(crate) const SP_TWEAKS_PRUNE_INDEX_SHORT_ADVANCE: &str =
+    "silent payment tweak index does not cover every height --prune-seqsigwit would drop; witness this keep would drop is still on disk, so raise --prune-seqsigwit-keep-heights until the index covers the drop and start again, or delete store/sp_tweaks.idx and store/sp_tweaks.body to prune without that index";
 
 /// What startup logs when prune is on, tweak files exist, and this start
 /// left `--sp-tweaks` off.
@@ -412,24 +517,41 @@ impl SpTweaksOmitWarning {
 
 /// Blocks that can still be confirmed with `--sp-tweaks` off.
 ///
-/// A caught-up index (`next = tip + 1`, prune height `tip - 288`) has 288.
-/// The next block after that makes `next <= pruneheight`. Nothing dropped
-/// (`pruneheight` none) stays resumable through tip `next + 287`.
+/// A caught-up index (`next = tip + 1`, prune height `tip - keep`) has `keep`
+/// blocks left. The next block after that makes `next <= pruneheight`. A
+/// larger keep does not lower a prune height that is already set, so the
+/// count is how far the tip can move before `tip - keep` reaches `next`,
+/// not the gap under the old watermark. Nothing dropped (`pruneheight`
+/// none) stays resumable through tip `next + keep - 1`.
 pub fn sp_tweaks_omit_warning(
     next: u32,
     tip: Option<u32>,
     pruneheight: Option<u32>,
+    keep: u32,
 ) -> SpTweaksOmitWarning {
-    if let Some(ph) = pruneheight {
+    // `prune_seqsigwit_below` records `tip - keep` when that is at least the
+    // current watermark. Count from that height, which is where the next
+    // confirm leaves the index.
+    let ph = pruneheight.map(|ph| match tip {
+        Some(tip) if tip >= keep => ph.max(tip.saturating_sub(keep)),
+        _ => ph,
+    });
+    if let Some(ph) = ph {
         if next <= ph {
             return SpTweaksOmitWarning::Stranded;
         }
-        return SpTweaksOmitWarning::BlocksLeft(next - ph - 1);
+        if tip.is_none() {
+            return SpTweaksOmitWarning::BlocksLeft(next - ph - 1);
+        }
     }
     let Some(tip) = tip else {
-        return SpTweaksOmitWarning::BlocksLeft(next.saturating_add(288));
+        return SpTweaksOmitWarning::BlocksLeft(next.saturating_add(keep));
     };
-    SpTweaksOmitWarning::BlocksLeft(next.saturating_add(287).saturating_sub(tip))
+    SpTweaksOmitWarning::BlocksLeft(
+        next.saturating_add(keep)
+            .saturating_sub(tip)
+            .saturating_sub(1),
+    )
 }
 
 impl Query {

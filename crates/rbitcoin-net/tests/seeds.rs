@@ -348,13 +348,13 @@ fn take_dial_net_paced_ip_adds_one_overlay_row() {
             port: 8333,
         });
     }
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[0], NetAddr::from_socket(b));
     assert!(got[1].is_overlay());
 
     am.inject([slash16(45, 3, 1)]);
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 5, "a fresh IP row and every onion row: {got:?}");
 }
 
@@ -911,7 +911,7 @@ fn peers_file_roundtrip_preserves_flags() {
     assert!(loaded.flags(&a).is_fast());
     assert!(loaded.flags(&b).is_incompatible());
 
-    // merge does not wipe flags when re-adding seed
+    // Re-adding a loaded row keeps its flags.
     let mut merged = loaded;
     merged.add(a);
     assert!(merged.flags(&a).is_fast());
@@ -1010,8 +1010,8 @@ fn dns_seed_query_host_matches_core_x_filter() {
     assert!(bits.has(ServiceFlags::P2P_V2));
     assert_eq!(bits.to_u64(), 0x809);
     assert_eq!(
-        dns_seed_query_host("seed.mainnet.achownodes.xyz.", bits),
-        "x809.seed.mainnet.achownodes.xyz."
+        dns_seed_query_host("seed.mainnet.achownodes.org.", bits),
+        "x809.seed.mainnet.achownodes.org."
     );
     assert_eq!(
         dns_seed_query_host("seed.signet.bitcoin.sprovoost.nl", bits),
@@ -1322,7 +1322,7 @@ fn onion() -> NetAddr {
 fn i2p() -> NetAddr {
     NetAddr::I2p {
         dest: [7u8; 32],
-        port: 8333,
+        port: 0,
     }
 }
 
@@ -1331,6 +1331,66 @@ fn cjdns() -> NetAddr {
         ip: "fc00::1".parse().unwrap(),
         port: 8333,
     }
+}
+
+#[test]
+fn startup_reachability_preserves_loaded_available_overlays() {
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-peers-reachable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("peers");
+    let ip = NetAddr::from_socket(addr(1));
+    let unsupported_i2p = NetAddr::I2p {
+        dest: [8; 32],
+        port: 8333,
+    };
+    let rows = [onion(), i2p(), unsupported_i2p, cjdns(), ip];
+    let mut saved = AddrMan::new();
+    for row in rows {
+        saved.remember(row, PeerFlags::empty());
+    }
+    saved.save(&path).unwrap();
+
+    let mut loaded = AddrMan::load(&path).unwrap();
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        HashSet::from(rows),
+        "restored rows remain until startup applies process reachability"
+    );
+    loaded.set_reachable_networks(&[OnlyNet::I2p, OnlyNet::Cjdns]);
+    let retained = HashSet::from([i2p(), cjdns(), ip]);
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        retained,
+        "available I2P and CJDNS rows survive while unavailable Tor is removed"
+    );
+
+    loaded.save(&path).unwrap();
+    assert_eq!(
+        AddrMan::load(&path)
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|e| e.addr)
+            .collect::<HashSet<_>>(),
+        retained,
+        "the retained rows survive another restart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1404,7 +1464,7 @@ fn full_clearnet_batch_does_not_reserve_an_unreachable_overlay() {
     }
     am.add_addr(onion());
     am.add_addr(i2p());
-    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(8, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 8, "{got:?}");
     assert!(
         got.iter().all(|a| matches!(a, NetAddr::Ip(_))),
@@ -1413,18 +1473,20 @@ fn full_clearnet_batch_does_not_reserve_an_unreachable_overlay() {
 }
 
 #[test]
-fn one_peer_batch_takes_the_overlay_slot_only_without_a_live_overlay() {
+fn one_peer_batch_draws_between_missing_ip_and_onion() {
     let mut am = AddrMan::new();
     am.set_onion_reachable(true);
     am.add(addr(1));
     am.add(addr(2));
     am.add_addr(onion());
-    assert_eq!(
-        am.take_dial_candidates_net(1, &HashSet::new(), &[], false),
-        vec![onion()],
-        "no live overlay outbound: the single redial replaces it"
-    );
-    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], true);
+    let mut seen = HashSet::new();
+    for _ in 0..128 {
+        let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]);
+        assert_eq!(got.len(), 1);
+        seen.insert(OnlyNet::of(got[0]));
+    }
+    assert_eq!(seen, HashSet::from([OnlyNet::Ipv4, OnlyNet::Onion]));
+    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[onion()]);
     assert!(matches!(got.as_slice(), [NetAddr::Ip(_)]), "{got:?}");
 }
 
@@ -1440,12 +1502,12 @@ fn one_peer_batch_skips_a_recently_attempted_overlay() {
     am.add_addr(onion());
     am.note_attempt_addr(onion());
     am.note_connect_failed_addr(onion(), false);
-    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(1, &HashSet::new(), &[], &[]);
     assert_eq!(got, vec![NetAddr::Ip(addr(1))], "{got:?}");
 }
 
 #[test]
-fn dns_seeds_match_core_v32() {
+fn dns_seeds_match_core() {
     assert_eq!(
         dns_seeds(Network::Mainnet),
         [
@@ -1455,7 +1517,7 @@ fn dns_seeds_match_core_v32() {
             "seed.bitcoin.sprovoost.nl.",
             "dnsseed.emzy.de.",
             "seed.bitcoin.wiz.biz.",
-            "seed.mainnet.achownodes.xyz.",
+            "seed.mainnet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1464,14 +1526,14 @@ fn dns_seeds_match_core_v32() {
             "testnet-seed.bitcoin.jonasschnelli.ch.",
             "seed.tbtc.petertodd.net.",
             "testnet-seed.bluematt.me.",
-            "seed.testnet.achownodes.xyz.",
+            "seed.testnet.achownodes.org.",
         ]
     );
     assert_eq!(
         dns_seeds(Network::Signet),
         [
             "seed.signet.bitcoin.sprovoost.nl.",
-            "seed.signet.achownodes.xyz.",
+            "seed.signet.achownodes.org.",
         ]
     );
     assert_eq!(
@@ -1630,10 +1692,309 @@ fn onion_only_fixed_seed_fallback_never_offers_clearnet() {
     am.set_only_net(vec![OnlyNet::Onion]);
     assert_eq!(am.add_fixed_seeds(Network::Mainnet), 512);
     assert_eq!(per_net(am.dial_order().iter().copied()), [0, 0, 512, 0, 0]);
-    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], false);
+    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], &[]);
     assert_eq!(got.len(), 16);
     assert!(
         got.iter().all(|a| matches!(a, NetAddr::Onion { .. })),
         "{got:?}"
     );
+}
+
+/// Network opportunities do not collapse IPv6, CJDNS, Tor and I2P into IPv4
+/// or a single privacy bucket. Existing journey owns the dial behavior.
+#[test]
+fn full_batch_offers_each_distinct_reachable_network() {
+    let mut am = AddrMan::new();
+    am.set_reachable_networks(&OnlyNet::ALL);
+    for i in 1..=16 {
+        am.add(slash16(45, i, 1));
+    }
+    let ipv6: NetAddr = "[2606:4700::1111]:8333".parse().unwrap();
+    let cjdns: NetAddr = "[fc00::1234]:8333".parse().unwrap();
+    for addr in [ipv6, cjdns, onion(), i2p()] {
+        am.add_addr(addr);
+    }
+    let got = am.take_dial_candidates_net(16, &HashSet::new(), &[], &[]);
+    assert_eq!(got.len(), 16);
+    for net in OnlyNet::ALL {
+        assert!(
+            got.iter().any(|a| OnlyNet::of(*a) == net),
+            "missing {net:?}: {got:?}"
+        );
+    }
+}
+
+/// A fresh missing network can displace a failed pick, but not the sole
+/// fresh pick for another network. Failed rows remain usable as fallback.
+#[test]
+fn full_batch_fresh_network_replaces_last_resort() {
+    let ips = [NetAddr::Ip(addr(1)), net_addr("[2606:4700::1111]:8333")];
+    for failed in [false, true] {
+        let mut am = AddrMan::new();
+        am.set_onion_reachable(true);
+        for ip in ips {
+            am.add_addr(ip);
+            if failed {
+                am.note_connect_failed_addr(ip, false);
+                am.note_attempt_at(
+                    ip.socket_addr().unwrap(),
+                    Instant::now() - Duration::from_secs(3600),
+                );
+            }
+        }
+        assert_eq!(
+            am.take_dial_candidates_net(2, &HashSet::new(), &[], &[])
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from(ips),
+            "both IP rows remain fallback candidates"
+        );
+        am.add_addr(onion());
+        let got = am.take_dial_candidates_net(2, &HashSet::new(), &[], &[]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.contains(&onion()), failed, "failed={failed}: {got:?}");
+        assert!(got.iter().any(|a| ips.contains(a)), "{got:?}");
+        if failed {
+            for ip in ips {
+                am.note_attempt_addr(ip);
+            }
+            am.set_i2p_reachable(true);
+            am.add_addr(NetAddr::I2p {
+                dest: [8; 32],
+                port: 0,
+            });
+            let paced = am.take_dial_candidates_net(2, &HashSet::new(), &[], &[]);
+            assert_eq!(paced.len(), 2);
+            assert!(
+                paced.iter().any(|a| ips.contains(a)),
+                "the paced IP redial keeps its slot with multiple fresh overlays: {paced:?}"
+            );
+        }
+    }
+}
+
+/// Neighborhood of AddrMan flags, gossip times, overlay host equality, and
+/// dial picks the seed journeys already reach.
+#[test]
+#[allow(clippy::cognitive_complexity)] // one addrman fixture, many flag and dial arms
+fn addrman_flags_times_hosts_and_dial_neighborhood() {
+    use std::net::Ipv6Addr;
+    use std::time::Duration;
+
+    let mut f = PeerFlags::empty();
+    assert!(f.is_untried());
+    f.insert(PeerFlags::HAS_CONNECTED);
+    assert!(!f.is_untried(), "a connected row is not untried");
+    f.apply_speed_sample(99, 1_250_001);
+    assert!(f.is_fast(), "99ms and 1_250_001 B/s is FAST");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(100, 1_250_001);
+    assert!(!f.is_fast(), "100ms is not under the FAST latency");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 1_250_000);
+    assert!(!f.is_fast(), "exactly 10 Mbps is not above FAST_BPS_MIN");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(251, 200_000);
+    assert!(f.is_slow(), "251ms is SLOW");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(250, 200_000);
+    assert!(!f.is_slow(), "250ms with mid throughput is not SLOW");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 124_999);
+    assert!(f.is_slow(), "124_999 B/s is under 1 Mbps");
+    f = PeerFlags::empty();
+    f.apply_speed_sample(50, 125_000);
+    assert!(!f.is_slow(), "exactly 1 Mbps is not under SLOW_BPS_MAX");
+
+    let t0 = Instant::now();
+    assert!(attempt_is_recent(t0, t0 + Duration::from_secs(599)));
+    assert!(!attempt_is_recent(t0, t0 + Duration::from_secs(600)));
+
+    let now = 1_700_000_000u64;
+    assert_eq!(
+        learned_addr_time((now + 600) as u32, now),
+        (now + 600) as u32,
+        "exactly ten minutes ahead is kept"
+    );
+    assert_ne!(
+        learned_addr_time((now + 601) as u32, now),
+        (now + 601) as u32,
+        "one past ten minutes is backdated"
+    );
+    assert_ne!(
+        row_reply_time(0, now),
+        0,
+        "a missing time is backdated, not left at 0"
+    );
+    assert_eq!(row_reply_time((now + 600) as u32, now), (now + 600) as u32);
+    assert_ne!(row_reply_time((now + 601) as u32, now), (now + 601) as u32);
+
+    let onion_a = NetAddr::Onion {
+        pk: [1; 32],
+        port: 8333,
+    };
+    let onion_b = NetAddr::Onion {
+        pk: [1; 32],
+        port: 8334,
+    };
+    let onion_c = NetAddr::Onion {
+        pk: [2; 32],
+        port: 8333,
+    };
+    assert!(same_host(onion_a, onion_b));
+    assert!(!same_host(onion_a, onion_c));
+    let i2p_a = NetAddr::I2p {
+        dest: [3; 32],
+        port: 0,
+    };
+    let i2p_b = NetAddr::I2p {
+        dest: [3; 32],
+        port: 1,
+    };
+    let i2p_c = NetAddr::I2p {
+        dest: [4; 32],
+        port: 0,
+    };
+    assert!(same_host(i2p_a, i2p_b));
+    assert!(!same_host(i2p_a, i2p_c));
+    let cjdns_a = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+        port: 8333,
+    };
+    let cjdns_b = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1),
+        port: 8334,
+    };
+    let cjdns_c = NetAddr::Cjdns {
+        ip: Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 2),
+        port: 8333,
+    };
+    assert!(same_host(cjdns_a, cjdns_b));
+    assert!(!same_host(cjdns_a, cjdns_c));
+    let name_a = NetAddr::name("seed.example", 8333).unwrap();
+    let name_b = NetAddr::name("seed.example", 8334).unwrap();
+    let name_c = NetAddr::name("other.example", 8333).unwrap();
+    assert!(same_host(name_a, name_b));
+    assert!(!same_host(name_a, name_c));
+
+    let mut am = AddrMan::new();
+    am.set_asmap(Some(std::sync::Arc::new(
+        rbitcoin_net::AsMap::from_bytes(rbitcoin_net::LOOPBACK_ASMAP.to_vec()).unwrap(),
+    )));
+    assert!(am.asmap().is_some());
+    let public = addr(40);
+    am.add(public);
+    assert!(am.is_dialable(NetAddr::from_socket(public)));
+    assert!(!am.is_dialable(NetAddr::from_socket(addr(41))));
+    assert!(am.take_dial_candidates(0, &HashSet::new(), &[]).is_empty());
+    assert!(am.take_outbound_offset_occupied(0, 0, &[]).is_empty());
+
+    let mut am = AddrMan::new();
+    am.add(addr(50));
+    am.add(addr(51));
+    am.add(addr(52));
+    let wrap = am.take_outbound_offset_occupied(1, 3, &[]);
+    let first = am.take_outbound_offset_occupied(1, 0, &[]);
+    assert_eq!(wrap, first, "offset 3 of 3 wraps");
+    let two = am.take_dial_candidates(2, &HashSet::new(), &[]);
+    assert_eq!(two.len(), 2);
+
+    let mut am = AddrMan::new();
+    let row = NetAddr::from_socket(addr(60));
+    am.add_learned_addr_at(row, row, 1_690_000_000, 0, 1_700_000_000, 8);
+    am.note_disconnected_addr(row, 1_690_000_000 + 20 * 60);
+    assert_eq!(
+        am.last_seen_of(&row),
+        1_690_000_000,
+        "exactly 20 minutes is not a refresh"
+    );
+    am.note_disconnected_addr(row, 1_690_000_000 + 20 * 60 + 1);
+    assert_eq!(am.last_seen_of(&row), 1_690_000_000 + 20 * 60 + 1);
+
+    let mut am = AddrMan::new();
+    am.add(addr(61));
+    let a = NetAddr::from_socket(addr(61));
+    am.stamp_missing_seen_for(&[a], now);
+    assert_ne!(am.last_seen_of(&a), 0);
+    let mut am = AddrMan::new();
+    am.add_learned_addr_at(a, a, (now + 600) as u32, 0, now, 8);
+    let kept = am.last_seen_of(&a);
+    am.stamp_missing_seen_for(&[a], now);
+    assert_eq!(
+        am.last_seen_of(&a),
+        kept,
+        "exactly ten minutes ahead is kept"
+    );
+
+    let mut a = AddrMan::new();
+    let mut b = AddrMan::new();
+    let row = NetAddr::from_socket(addr(62));
+    a.add_learned_addr_at(row, row, 1_700_000_000, 0, 1_700_000_000, 8);
+    b.add_learned_addr_at(row, row, 1_700_000_000, 0, 1_700_000_000, 8);
+    let before = a.last_seen_of(&row);
+    a.merge_seen_from(&b, row);
+    assert_eq!(a.last_seen_of(&row), before, "equal times do not refresh");
+    let mut newer = AddrMan::new();
+    newer.add_learned_addr_at(row, row, 1_700_000_001, 0, 1_700_000_001, 8);
+    a.merge_seen_from(&newer, row);
+    assert_eq!(a.last_seen_of(&row), 1_700_000_001);
+
+    let mut am = AddrMan::new();
+    let row = NetAddr::from_socket(addr(63));
+    am.add_learned_addr_at(row, row, 1_600_000_000, 0, 1_600_000_000, 8);
+    am.add_gossiped_addr(row, row, 1_600_004_000, 1_600_004_000 + 24 * 60 * 60, 8);
+    assert_eq!(
+        am.last_seen_of(&row),
+        1_600_000_000,
+        "exactly one day uses the offline interval"
+    );
+}
+
+#[test]
+fn merge_seen_from_takes_a_normalized_older_time() {
+    let now = 1_700_000_000u64;
+    let future = (now + 601) as u32;
+    let mut a = AddrMan::new();
+    let mut b = AddrMan::new();
+    let row = NetAddr::from_socket(addr(70));
+    a.add_learned_addr_at(row, row, future, 0, now, 8);
+    b.add_learned_addr_at(row, row, future, 0, now, 8);
+    assert_eq!(a.last_seen_of(&row), future);
+    b.stamp_missing_seen_for(&[row], now);
+    let backdated = b.last_seen_of(&row);
+    assert!(backdated < future, "the stamp must replace the future time");
+    a.merge_seen_from(&b, row);
+    assert_eq!(
+        a.last_seen_of(&row),
+        backdated,
+        "a normalized replacement is taken even when it is older"
+    );
+
+    let mut newer = AddrMan::new();
+    let later = future.saturating_add(1);
+    newer.add_learned_addr_at(row, row, later, 0, now, 8);
+    a.merge_seen_from(&newer, row);
+    assert_eq!(
+        a.last_seen_of(&row),
+        later,
+        "a strictly newer time is taken without a normalized mark"
+    );
+}
+
+#[test]
+fn pick_dial_candidates_max_zero_is_not_paced() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    am.note_attempt_addr(NetAddr::from_socket(addr(1)));
+    let (got, paced) = am.pick_dial_candidates(0, &HashSet::new(), &[]);
+    assert!(got.is_empty());
+    assert!(
+        !paced,
+        "max 0 must not report a paced redial of a recent attempt"
+    );
+    let empty = AddrMan::new();
+    let (got, paced) = empty.pick_dial_candidates(3, &HashSet::new(), &[]);
+    assert!(got.is_empty());
+    assert!(!paced);
+    assert!(empty.take_outbound_offset_occupied(3, 0, &[]).is_empty());
 }

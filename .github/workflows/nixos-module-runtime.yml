@@ -42,6 +42,8 @@ jobs:
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
+          # Only master saves; other refs restore master's cache.
+          save: ${{ github.ref == 'refs/heads/master' }}
           primary-key: nixos-module-runtime-${{ runner.os }}-${{ hashFiles('flake.lock') }}
           restore-prefixes-first-match: nixos-module-runtime-${{ runner.os }}-
           gc-max-store-size-linux: 4G

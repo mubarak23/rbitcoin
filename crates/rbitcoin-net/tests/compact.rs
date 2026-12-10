@@ -340,6 +340,7 @@ fn apply_cmpct_blocktxn_moves_fill() {
             orphan: Default::default(),
         }),
         since: std::time::Instant::now(),
+        height: 0,
     };
     let txn = BlockTransactions {
         block_hash: block.block_hash(),
@@ -364,6 +365,7 @@ fn apply_cmpct_blocktxn_keeps_fill_when_the_body_is_wrong() {
         partial,
         fill: Some(CmpctFillSets::default()),
         since: std::time::Instant::now(),
+        height: 0,
     };
     let txn = BlockTransactions {
         block_hash: block.block_hash(),
@@ -897,8 +899,6 @@ fn cmpct_wtxid_shortid_collision_held_fork_journey() {
     ));
     assert_eq!(hub.tip_hash(), Some(honest.block_hash()));
     assert!(!hub.is_block_invalid(&block.block_hash()));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

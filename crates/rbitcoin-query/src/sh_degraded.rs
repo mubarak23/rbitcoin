@@ -613,7 +613,6 @@ impl Query {
         if take_injected_failure(&self.sh_degraded.fail_rebuilds) {
             return Err(StoreError::Corrupt("injected rebuild failure"));
         }
-        // The flag is set, so no new reader is admitted; wait out the others.
         self.drain_sh_readers(cancel)?;
         {
             let _appender = self.sh.appender.lock().unwrap();

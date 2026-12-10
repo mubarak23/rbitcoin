@@ -28,11 +28,12 @@ member (`Cargo.lock`, `fuzz/Cargo.lock`, `script-oracle/Cargo.lock`),
 `nix/rbitcoin.nix` `version`, `CHANGELOG.md`
 `## [X.Y.Z]` with a **`### Highlights`** subsection (1–11 bullets,
 operator-facing, then the thanks paragraph when this release has one).
+
 `./scripts/release-gate.sh` checks the bullets. `./scripts/release.sh`
 refuses to tag when a workspace member's lock entry disagrees or the root
 lock is missing. Narrative banners
 (README, SECURITY, `docs/operator/mainnet.md`)
-are edited on the same bump PR; the scripts do not rewrite them.
+are edited on the same bump PR. The scripts do not rewrite them.
 
 `./scripts/release-cut.sh` folds [`changelog.d/`](../changelog.d/) into
 `## [Unreleased]`, moves that section into `## [X.Y.Z] — date`, and inserts
@@ -85,7 +86,7 @@ GitHub merge creates the ship SHA. The tag must point at **that** SHA, not
 the topic-branch tip (squash/rebase would move it). Closest sequence:
 
 1. Version-bump PR reaches required checks **plus** `release-extra`
-   (below).
+   (below), including `consensus-spec` on a ship PR.
 2. Merge (`gh pr merge --merge` — merge commit, not squash).
 3. **Immediately** tag `vX.Y.Z` on `mergeCommit.oid` and push **only the
    tag** (`./scripts/release.sh --tag-only` or `./scripts/release-post.sh`).
@@ -147,6 +148,7 @@ An operator with SSH `pushurl` may omit `--no-push`.
 | `musl-x86_64`, `musl-aarch64` | `.#rbitcoin-musl` natively on `ubuntu-latest` / `ubuntu-24.04-arm` |
 | `docker-amd64`, `docker-arm64` | Image from that arch's binaries on a native runner, then `docker-smoke.sh`. No push |
 | `windows`, `macos`, `nixos-module-runtime` | Native snapshots; NixOS VM test |
+| `consensus-spec` | `consensus-spec.yml` with `gate: true` on the tagged commit: the [bitcoin-consensus-spec](./consensus-tests.md#bitcoin-consensus-spec) vectors, corpus and interop suites. peer-sync is weekly, not here |
 | `github-release` | Needs all of the above. Creates the Release with every asset |
 | `docker-publish` | After the Release. One multi-arch manifest (`linux/amd64`, `linux/arm64`) to GHCR, and to Docker Hub when `vars.DOCKERHUB_REPOSITORY` is set. Tags from `docker-tags.sh` |
 
@@ -155,9 +157,25 @@ aarch64 binary before it ships. `docker-publish` rebuilds the image in one
 call from the same staged binaries (the Dockerfile has no `RUN`, so no
 emulation) and `sha256sum -c`s them first.
 
-`workflow_dispatch` without **nightly** runs both builds and both smoke
-legs and never publishes. If `docker-publish` fails after a good Release, rerun that job:
+`workflow_dispatch` with **nightly** off rehearses the release checks,
+including vectors, corpus and interop, without publishing. For a tag
+that predates the conformance harness, select that tag's workflow. For
+example, `gh workflow run release.yml --ref v0.10.0` builds and smokes
+v0.10.0 with its own release workflow. The optional `-f ref=<sha>` input
+changes the source revision to build. The CLI's `--ref` selects the
+workflow revision.
+
+If `docker-publish` fails after a good Release, rerun that job:
 the same tag gives the same platform manifests.
+
+If a gate fails after the tag is pushed, rerun the original tag workflow
+for a transient failure. If the fix needs a code change, keep the spent
+tag at its original commit and ship the fix under a higher version.
+`docker-tags.sh` ranks all Git release tags, including unpublished ones.
+A successful lower release still gets its exact `X.Y.Z` image tag. Only
+the highest tag overall can move `latest`, and only the highest patch on
+each line can move `X.Y`. Until an eligible version publishes, use the
+exact image tag for the release you need.
 
 ### Nightly image
 
@@ -191,22 +209,23 @@ waits its turn instead of cancelling the one already pending.
 ## CI gates on a ship PR
 
 A **ship PR** is one whose tree version is not `.99` (detect job reads
-Cargo.toml). Those PRs run Core functional, overlay functional, and the
-Warnet example even without a label. [`release-gate.yml`](../.github/workflows/release-gate.yml)
+Cargo.toml). Those PRs run Core functional, overlay functional, the
+Warnet example, and consensus-spec even without a label. [`release-gate.yml`](../.github/workflows/release-gate.yml)
 owns ship detection. On a ship PR or label **`release`** it calls
-`core-functional.yml`, `overlay-functional.yml`, and `warnet-example.yml`
-(`workflow_call`) so `release-extra` can `needs:` all three. Those checks
-show as `core-functional / core-functional` and so on.
+`core-functional.yml`, `overlay-functional.yml`, `warnet-example.yml`, and
+`consensus-spec.yml` (`workflow_call`) so `release-extra` can `needs:` all
+four. Those checks show as `core-functional / core-functional` and so on.
 
 | Check | Who |
 |-------|-----|
-| `qc` `test` `windows` `macos` `coverage` `pread-release` `toolchains` `nixos-module-eval` `macos-test` | Every PR (`ci.yml`). `qc` runs fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, deny, script self-tests, then clippy. `pread-release` is `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query` on Ubuntu, then `cargo check --release` and `cargo doc`. `toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets` on the channel in `rust-forward.toml`. `pread-release`, `toolchains`, and `nixos-module-eval` `need` `qc` only. They read no suite artifact. `coverage` still `needs` `qc` and `test`. The module eval does not gate `coverage`. It is not a Protected status check until the ruleset names `nixos-module-eval`. `macos-test` is `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes` on `macos-26`. It starts with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names `macos-test`. The `test` job runs the workspace suite once (`./scripts/coverage.sh`, write-probe on), leaves `RBITCOIN_IO` unset (io_uring), and uses rustc 1.95. The `coverage` job checks that lcov and does not run the suite again. `macos-test` sets `TMPDIR` to a ram disk so store flushes stay real. |
+| `qc` `test` `windows` `macos` `coverage` `pread-release` `toolchains` `nixos-module-eval` `macos-test` | Every PR (`ci.yml`). `qc` runs fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, deny, script self-tests, then clippy. `pread-release` is `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query` on Ubuntu, then `cargo check --release` and `cargo doc`. `toolchains` is the fuzz-run self-test, then `cargo check --workspace --all-targets`, `cargo clippy`, `cargo doc`, and `cargo test --workspace --doc` on the channel in `rust-forward.toml`; the forward workspace suite is nightly (`forward-suite.yml`). `pread-release`, `toolchains`, and `nixos-module-eval` `need` `qc` only. They read no suite artifact. `coverage` still `needs` `qc` and `test`. The module eval does not gate `coverage`. It is not a Protected status check until the ruleset names `nixos-module-eval`. `macos-test` is `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes` on `macos-26`. It starts with the other jobs, not after `qc` and `test`. It is not a Protected status check until the ruleset names `macos-test`. The `test` job runs the workspace suite once (`./scripts/coverage.sh`, write-probe on), leaves `RBITCOIN_IO` unset (io_uring), and uses rustc 1.99. The `test` job stops before the gates (`COVERAGE_SKIP_GATES=1`). The `coverage` job runs the floor and CRAP on that lcov and does not run the suite again. `macos-test` sets `TMPDIR` to a ram disk so store flushes stay real. |
 | `mutants` | Nightly `47 0 * * *` (17:47 Pacific during PDT) and `workflow_dispatch` (`mutants.yml`). Workspace tests. New mutants until half of the first job's budget, then the backlog; the second job does not open another new window. 8 hour budget in two jobs. Not required. Cursor and `MISSED` lines are on the `mutants-state` branch. |
 | `core-functional` | Nightly, `workflow_dispatch`, label **`core-functional`**; via `release-gate.yml` on label **`release`** **or** ship version |
 | `overlay-functional` | Nightly (`42 6`), `workflow_dispatch`, label **`overlay-functional`**; via `release-gate.yml` on label **`release`** **or** ship version |
 | `warnet-example` | Label **`warnet`**, `workflow_dispatch`; via `release-gate.yml` on label **`release`** **or** ship version. Two-tank Docker lab. |
 | `nixos-module-runtime` | Label **`nixos-module-runtime`**, `workflow_dispatch`, **or** GitHub Release tags (`release.yml`). Not required. |
-| `release-extra` | Every PR (`release-gate.yml`). **Fails** if the PR is ship and any of `core-functional`, `overlay-functional`, `warnet-example` is not success |
+| `consensus-spec` | Via `release-gate.yml` on label **`release`** **or** ship version; GitHub Release tags (`release.yml`; `publish` needs it): vectors, corpus and interop. Weekly (`53 7 * * 1`, Mondays), `workflow_dispatch`, label **`consensus-spec`** (`consensus-spec.yml`): those three and peer-sync. Not required on other PRs. What it runs: [`consensus-tests.md`](./consensus-tests.md#bitcoin-consensus-spec) |
+| `release-extra` | Every PR (`release-gate.yml`). **Fails** if the PR is ship and any of `core-functional`, `overlay-functional`, `warnet-example`, `consensus-spec` is not success |
 | `zizmor` | Every PR, push to `master` / `main`, and Monday 05:23 UTC (`zizmor.yml`). Audits Actions workflows. The job stays green when it finds issues. Merge blocking is the Protected ruleset code-scanning tool, which must be `zizmor` (security alerts high or higher, other alerts errors). Not a required status check. `v*.*.x` is in that same ruleset, so those branches need `zizmor.yml` before the tool name changes |
 
 Label ship PRs **`release`**. The detect job is the backstop if the label
@@ -241,32 +260,34 @@ From current `origin/master` at `X.Y.99`:
 1. Worktree `release/X.(Y+1).0`. `./scripts/release-cut.sh --minor`.
 2. Write **`### Highlights`** (brief, operator-facing; at most eleven bullets).
    Leave the thanks paragraph from `changelog.d/thanks.md` at the end of
-   that section. `release-notes.sh` keeps thanks in Highlights. When a
-   commit since the newest release tag the ship commit descends from (not
-   its own tag) is by someone other than `reardencode` and
+   that section. `release-notes.sh` keeps thanks in Highlights.
+3. When a commit since the newest release tag the ship commit descends from
+   (not its own tag) is by someone other than `reardencode` and
    `rearden-grok[bot]`, and that login is not already named there, the
    notes add `Thanks to @login for changes in this release.` in the same
    block. A login counts when its commit email is a GitHub noreply address,
    or when a merge commit says `from login/`. The maintainer, the bot, and
-   dependabot stay out. Edit narrative
-   banners to the new **X.(Y+1).0** (and that `vX.(Y+1).x` will be the
-   patch line). Keep the detailed Unreleased body under the new heading.
-3. `./scripts/release-gate.sh` and `./scripts/release-notes.sh` must
+   dependabot stay out.
+4. Edit narrative banners to the new **X.(Y+1).0** (and that `vX.(Y+1).x`
+   will be the patch line). Keep the detailed Unreleased body under the new
+   heading.
+5. `./scripts/release-gate.sh` and `./scripts/release-notes.sh` must
    succeed (preview the GitHub Release text).
-4. PR → `master`. Label `release`. Poll **required +
+6. PR → `master`. Label `release`. Poll **required +
    `core-functional` + `overlay-functional` + `warnet-example` +
-   `release-extra`**. Also run `release.yml` on the ship branch
-   (`gh workflow run release.yml --ref release/X.(Y+1).0`, `nightly`
-   off) and wait for it to pass. It builds and smokes the Windows,
-   Darwin, image, and NixOS VM jobs the tag's Release needs, and
-   publishes nothing. A job that only fails after the tag leaves a
-   pushed tag with no Release.
-5. `gh pr merge --merge`. Fetch. Create a throwaway branch at
+   `consensus-spec` + `release-extra`**. Also run `release.yml` on the
+   ship branch (`gh workflow run release.yml --ref release/X.(Y+1).0`,
+   `nightly` off) and wait for it to pass. It builds and smokes the
+   Windows, Darwin, image, and NixOS VM jobs and runs the
+   `consensus-spec` gate the tag's Release needs, and publishes nothing.
+   A job that only fails after the tag leaves a pushed tag with no
+   Release.
+7. `gh pr merge --merge`. Fetch. Create a throwaway branch at
    `origin/master` (or `origin/vX.Y.x`) — do not steal `master` from
    another worktree (`git switch -C tag/vX.Y.Z origin/master`).
-6. `./scripts/release-post.sh --no-push --allow-branch tag/vX.Y.Z` then
+8. `./scripts/release-post.sh --no-push --allow-branch tag/vX.Y.Z` then
    HTTPS-push the tag and `vX.(Y+1).x`. Confirm `release.yml` started.
-7. New worktree from that master: `./scripts/release-cut.sh --dev-next`.
+9. New worktree from that master: `./scripts/release-cut.sh --dev-next`.
    Narrative banners → **X.(Y+1).99**. PR → `master` (no ship labels).
    Merge when required checks are green.
 

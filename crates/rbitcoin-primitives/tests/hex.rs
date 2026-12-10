@@ -49,6 +49,15 @@ fn display_hash_roundtrips_known_internal_bytes() {
     internal[31] = 0xcd;
     let display = "cd000000000000000000000000000000000000000000000000000000000000ab";
     assert_eq!(display_hash_hex(internal), display);
+    assert_eq!(display_hash_hex_bytes(internal), display.as_bytes());
+    let mut seq = [0u8; 32];
+    for (i, b) in seq.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    assert_eq!(
+        display_hash_hex_bytes(seq).as_slice(),
+        display_hash_hex(seq).as_bytes()
+    );
     assert_eq!(parse_display_hash32(display).unwrap(), internal);
     assert_eq!(
         parse_display_hash32(&format!("0x{display}")).unwrap(),

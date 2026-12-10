@@ -2,23 +2,25 @@
 
 ## Status
 
-BIP324 v2 P2P (v1 only on an opt-in wallet-sync listener), cluster mempool (Libre admission + **consensus script checks on accept**),
-Electrum confirmed + unconfirmed (TLS via reverse proxy). Mainnet is safe to
+BIP324 v2 P2P (v1 only on an opt-in wallet-sync listener). Cluster mempool
+with Libre admission and **consensus script checks on accept**. Electrum
+serves confirmed + unconfirmed (TLS via reverse proxy). Mainnet is safe to
 run. A consensus split is vanishingly unlikely. The runbook is
 [`mainnet.md`](mainnet.md). **1.0** is the release planned for further
-hardening, a support window, and signed binaries. Default mainnet milestone
-is block **966143**
+hardening, a support window, and signed binaries.
+
+The default mainnet milestone is block **966143**
 (`00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3`,
-Bitcoin Core 32.1 `defaultAssumeValid`): script
-and signature checks skip only when that hash and the block being connected
-are the header-path occupants at their heights. Explicit `--milestone HEIGHT`
-is height-only. `--milestone 0` checks every script. Signet, testnet4, and
-testnet5 default to **0**.
+Bitcoin Core 32.1 `defaultAssumeValid`). Script and signature checks skip
+only when that hash and the block being connected are the header-path
+occupants at their heights. Explicit `--milestone HEIGHT` is height-only.
+`--milestone 0` checks every script. Signet, testnet4, and testnet5 default to
+**0**.
 
 Architecture and confirm pipeline: [`docs/architecture.md`](../../docs/architecture.md),
 [`docs/concurrency.md`](../../docs/concurrency.md). Download defaults to **1024**
-concurrent getdata (not a tip-distance cap), max **64** blocks in transit per
-peer (a 16 MiB payload cap stops one peer holding 64 large bodies).
+concurrent getdata (not a tip-distance cap). At most **64** blocks are in
+transit per peer; a 16 MiB payload cap stops one peer holding 64 large bodies.
 
 ## Build
 
@@ -31,8 +33,8 @@ install -m 755 result/bin/rbitcoin-node result/bin/rbitcoin-cli target/release/
 ./target/release/rbitcoin-node --help
 ```
 
-Do not use `cargo build --release` under `nix-shell` for the operator binary —
-that produces a Nix-glibc dynamic link that fails outside the store. Release on
+Do not use `cargo build --release` under `nix-shell` for the operator binary.
+It produces a Nix-glibc dynamic link that fails outside the store. Release on
 Linux is always musl static. Compiling the tree as a contributor (rustup, no
 Nix, macOS/Windows): [`CONTRIBUTING.md`](../../CONTRIBUTING.md). See
 [`docs/reproducible-builds.md`](../../docs/reproducible-builds.md).
@@ -73,6 +75,7 @@ The service defaults to mainnet, uses the flake's static musl operator package,
 and leaves the firewall closed. It creates the configured data directory for
 the `rbitcoin` service account without changing ownership below that directory.
 Importing the module does not replace or overlay the NixOS system's `nixpkgs`.
+
 Use the store-native glibc build instead when wanted:
 
 ```nix
@@ -87,18 +90,20 @@ rebuild the package against the NixOS system's `nixpkgs`.
 
 RPC, Electrum, and Esplora listeners are disabled by default. Their module
 options bind to loopback unless changed. Enabling Electrum or Esplora also
-enables the required scripthash index. `p2p.openFirewall`,
-`electrum.openFirewall`, and `esplora.openFirewall` are separate opt-ins.
-`p2p.openFirewall` does not open a `v1` `netPermissionBind` port. Open that
-port on the interface with
+enables the required scripthash index.
+
+`p2p.openFirewall`, `electrum.openFirewall`, and `esplora.openFirewall` are
+separate opt-ins. `p2p.openFirewall` does not open a `v1` `netPermissionBind`
+port. Open that port on the interface with
 `networking.firewall.interfaces.<name>.allowedTCPPorts`.
+
 JSON-RPC has no firewall option; expose it only through an explicitly managed
 firewall or tunnel.
 
 `health.enable` binds `--health-listen` (default `127.0.0.1:9332`) for
 `/healthz`, `/readyz`, and `/progress`. `metrics` adds `--metrics` on that
-listener and, when `services.prometheus.enable` is set, a scrape job for
-the health address. Leave `health.openFirewall` off: the listener is
+listener and, when `services.prometheus.enable` is set, a scrape job for the
+health address. Leave `health.openFirewall` off: the listener is
 unauthenticated.
 
 The default module is a validating listener. `services.rbitcoin.trustPeer`
@@ -150,28 +155,31 @@ Replace the hostname and email, then apply authentication and network policy to
 RPC for your deployment. nginx `virtualHosts` proxy HTTP; `streamConfig`
 proxies the Electrum TCP protocol.
 
-Use `coldDataDir` to place the append-only store (`seqsigwit`, `txstat`, `input`, and the block-filter and tweak indexes) on another volume. The
-service creates the directory but does not mount or size the volume. Set `datadirHdd` when the main datadir is spinning rust. Use
-`environment` for documented advanced `RBITCOIN_*` settings.
+Use `coldDataDir` to place the append-only store (`seqsigwit`, `txstat`,
+`input`, and the block-filter and tweak indexes) on another volume. The service
+creates the directory but does not mount or size the volume. Set `datadirHdd`
+when the main datadir is spinning rust. Use `environment` for documented
+advanced `RBITCOIN_*` settings.
 
-The module options cover the operator flags in
-[`operations.md`](operations.md). A null number omits the flag and leaves
-the node default. A bool that defaults on passes `=0` when set false
-(`proxyRandomize`, `mempool.persist`, `mempool.prefillCompact`,
-`netPermissionRelay`). `p2p.maxInbound` defaults to 200 and omits
-`--max-inbound` at that value. `electrum.hiddenService` and
-`esplora.hiddenService` (and their `i2p` twins) default off and pass only the
-positive flag. An onion flag with `tor.control`
+The module options cover the operator flags in [`operations.md`](operations.md).
+A null number omits the flag and leaves the node default. A bool that defaults
+on passes `=0` when set false (`proxyRandomize`, `mempool.persist`,
+`mempool.prefillCompact`, `netPermissionRelay`). `p2p.maxInbound` defaults to
+200 and omits `--max-inbound` at that value.
+
+`electrum.hiddenService` and `esplora.hiddenService` (and their `i2p` twins)
+default off and pass only the positive flag. An onion flag with `tor.control`
 unset enables `services.tor`, opens `127.0.0.1:9051`, and writes a
-group-readable `/run/tor/control.authcookie`. An explicit `tor.control` is
-left to the operator's daemon. `rpc.unixSocket` passes `--rpc`
-for `{dataDir}/rpc.sock` without TCP. `extraArgs` remains for `--conf`,
-test knobs (`--smoke`, `--mock-time`, `--max-run-secs`,
-`--test-activation-height`, `--test`, `--regtest-pow-bits`, `--regtest-block-time`,
-`--regtest-retarget-interval`), and the two secrets that
+group-readable `/run/tor/control.authcookie`. An explicit `tor.control` is left
+to the operator's daemon.
+
+`rpc.unixSocket` passes `--rpc` for `{dataDir}/rpc.sock` without TCP. `extraArgs`
+remains for `--conf`, test knobs (`--smoke`, `--mock-time`, `--max-run-secs`,
+`--test-activation-height`, `--version-bits-params`, `--test`, `--regtest-pow-bits`,
+`--regtest-block-time`, `--regtest-retarget-interval`), and the two secrets that
 stay off the unit (`--tor-control-password`, `--sv2-tp-authority-sec`; use
-`tor.controlCookie` and `sv2.tp.authoritySecretFile`). `extraArgs` is
-appended last.
+`tor.controlCookie` and `sv2.tp.authoritySecretFile`). `extraArgs` is appended
+last.
 
 **GitHub Release** (`v*.*.*` tags) is the operator snapshot: Linux musl
 (x86_64 and aarch64) + Windows CRT-static PE + Darwin aarch64 binaries +
@@ -183,10 +191,10 @@ tag, and `vX.Y.x` / `.99` follow-up: [`docs/releases.md`](../../docs/releases.md
 ./scripts/release.sh --dry-run
 ```
 
-Retry from Actions → **release** → Run workflow (artifacts only, no tag).
-PR `ci` **windows** / **macos** jobs run `./scripts/ci-os-smoke.sh` (native
-store IO, mmap sealed fuse, a few-block query confirm, `--smoke`);
-they do not upload binaries. Local Linux `target/release/` install is still
+Retry from Actions → **release** → Run workflow (artifacts only, no tag). PR
+`ci` **windows** / **macos** jobs run `./scripts/ci-os-smoke.sh` (native store
+IO, mmap sealed fuse, a few-block query confirm, `--smoke`); they do not upload
+binaries. Local Linux `target/release/` install is still
 `nix build .#rbitcoin-musl` on a clean master tree. Windows IoRing is not
 supported. Darwin/Windows are not Nix packages — see
 [`docs/reproducible-builds.md`](../reproducible-builds.md).
@@ -203,8 +211,10 @@ xattr -d com.apple.quarantine rbitcoin-node rbitcoin-cli
 create/open/grow use positional `ReadFile`/`WriteFile` +
 `SetFileInformationByHandle`, not std `Read`/`Write`/`Seek`. Mixed
 `./datadir\store\...` in logs is display only — not a path bug.
-Default `--datadir` is cwd-relative `datadir` via `PathBuf::from(".").join("datadir")`
-(`./datadir` on Unix, `.\datadir` on Windows).
+
+Default `--datadir` is cwd-relative `datadir` via
+`PathBuf::from(".").join("datadir")` (`./datadir` on Unix, `.\datadir` on
+Windows).
 
 ### Container image
 
@@ -273,15 +283,18 @@ TimeoutStopSec=5min
 
 Initial block download (IBD) sustains CPU and storage work for a long time. On
 a workstation or multipurpose server, running the service at low priority can
-keep interactive work and latency-sensitive services responsive while letting
-rbitcoin use otherwise-idle resources. This is an opt-in host policy, not a
-performance setting: sync can slow substantially under contention, and an idle
-I/O class can starve while higher-priority storage work continues.
+keep interactive work and latency-sensitive services responsive, while letting
+rbitcoin use otherwise-idle resources.
 
-Idle `IOSchedulingClass` (and some filesystems, including bcachefs) can
-starve `io_uring` completions. Expect `store: io_uring drain slow` then at most
-one recover per ~1000 heights. If the node aborts (`store: completion session unusable`),
-restart as-is or with `RBITCOIN_IO=pread`. There is no mid-IBD libc fallback.
+This is an opt-in host policy, not a performance setting. Sync can slow
+substantially under contention, and an idle I/O class can starve while
+higher-priority storage work continues.
+
+Idle `IOSchedulingClass` (and some filesystems, including bcachefs) can starve
+`io_uring` completions. Expect `store: io_uring drain slow`, then at most one
+recover per ~1000 heights. If the node aborts
+(`store: completion session unusable`), restart as-is or with
+`RBITCOIN_IO=pread`. There is no mid-IBD libc fallback.
 
 For a regular systemd installation, create a service drop-in with
 `systemctl edit rbitcoin.service`:
@@ -321,9 +334,11 @@ These controls cover different layers:
 Weights divide resources only when eligible cgroups compete; they are not
 bandwidth caps. On an otherwise idle host, these settings still allow rbitcoin
 to use the available CPU and storage. They do not limit process memory or
-network traffic. Add memory limits only from a separate, host-specific capacity
-plan; an undersized limit can terminate the node or make IBD impractically slow.
-The scripthash extract and `tx.head` rebuild size their worker pools from the
+network traffic.
+
+Add memory limits only from a separate, host-specific capacity plan. An
+undersized limit can terminate the node or make IBD impractically slow. The
+scripthash extract and `tx.head` rebuild size their worker pools from the
 smaller of `MemAvailable` and the cgroup v2 headroom (`MemoryMax=`,
 `MemoryHigh=`), so a limit lowers parallelism instead of inviting the OOM
 killer. One extract worker still needs about 1.5 GiB.
@@ -333,14 +348,16 @@ per-process I/O priorities in the `bfq` and `mq-deadline` schedulers; `none`
 does not make `IOSchedulingClass=idle` effective. `mq-deadline` honors that
 process class but does not implement cgroup weights. `IOWeight` needs BFQ group
 scheduling or a configured kernel I/O cost controller; accepting the systemd
-setting alone does not prove that the storage stack enforces it. rbitcoin uses
-multiple OS threads and bulk `io_uring` or positional I/O, but systemd places
-all service tasks in the same cgroup; the kernel and active device scheduler
-still decide how strongly these requests are separated from other workloads.
+setting alone does not prove that the storage stack enforces it.
+
+rbitcoin uses multiple OS threads and bulk `io_uring` or positional I/O, but
+systemd places all service tasks in the same cgroup. The kernel and active
+device scheduler still decide how strongly these requests are separated from
+other workloads.
 
 #### Select the block-device I/O scheduler
 
-Identify every physical device that backs `dataDir` and `coldDataDir`; layered
+Identify every physical device that backs `dataDir` and `coldDataDir`. Layered
 storage such as LVM, RAID, dm-crypt, or multi-device filesystems may involve
 more than the mount's immediate block device:
 
@@ -359,10 +376,12 @@ none [mq-deadline] kyber
 When the goal is to honor the idle I/O class, `mq-deadline` is a conservative
 choice when the device offers it. BFQ also implements process priorities and
 cgroup weights, and may improve latency isolation, but its fairness machinery
-can reduce throughput or add overhead on fast devices. Do not prescribe BFQ
-solely because a device is rotational or NVMe; test the tradeoff on the actual
-host. If maximum throughput matters more than isolation, leaving `none` active
-may be correct even though process I/O priority will not apply.
+can reduce throughput or add overhead on fast devices.
+
+Do not prescribe BFQ solely because a device is rotational or NVMe; test the
+tradeoff on the actual host. If maximum throughput matters more than isolation,
+leaving `none` active may be correct, even though process I/O priority will not
+apply.
 
 Test a supported scheduler until reboot:
 
@@ -381,7 +400,7 @@ ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", \
 ```
 
 Check the property first with
-`udevadm info --query=property --name=/dev/nvme0n1`; use another stable property
+`udevadm info --query=property --name=/dev/nvme0n1`. Use another stable property
 such as `ID_SERIAL` if the device exports no `ID_WWN`. NixOS can persist the
 same exact-device rule:
 

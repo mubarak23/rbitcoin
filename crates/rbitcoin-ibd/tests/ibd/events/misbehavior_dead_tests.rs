@@ -84,3 +84,29 @@ fn onion_death_and_explicit_disconnect_cool_the_actual_identity() {
         );
     }
 }
+
+#[test]
+fn i2p_mutated_sender_does_not_inherit_the_placeholder_noban_grant() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_ibd::ibd::events::punish_mutated_sender;
+    use rbitcoin_net::net_permissions::{parse_whitelist, NetPermTable};
+
+    let mut slot = dummy_slot(1);
+    slot.net = rbitcoin_net::NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    };
+    slot.addr = "0.0.0.0:0".parse().unwrap();
+    let mut st = IbdWorkState::new(vec![slot], None, Some(0));
+    let peers = rbitcoin_net::PeerHub::new();
+    peers.set_net_perms(NetPermTable {
+        whitelist: vec![parse_whitelist("noban,out@0.0.0.0/0").unwrap()],
+        ..Default::default()
+    });
+    st.perms = Some(peers);
+    assert!(
+        punish_mutated_sender(&mut st, 1, bitcoin::BlockHash::from_byte_array([1; 32])),
+        "an I2P sender is not exempted by its VERSION socket placeholder"
+    );
+    assert!(!st.slots[0].alive);
+}

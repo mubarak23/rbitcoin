@@ -16,9 +16,8 @@ fn tmp(name: &str) -> PathBuf {
     p
 }
 
-fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
-    let dir = tmp("seed");
-    let t = TxTable::create_tiny(&dir).unwrap();
+fn fill_table(dir: &std::path::Path, n: u8) -> (TxTable, Vec<[u8; 32]>) {
+    let t = TxTable::create_tiny(dir).unwrap();
     let mut items = Vec::new();
     let mut txids = Vec::new();
     for i in 0..n {
@@ -42,6 +41,12 @@ fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
         ));
     }
     let _fks = t.put_full_batch_indexed(&items, true).unwrap();
+    (t, txids)
+}
+
+fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
+    let dir = tmp("seed");
+    let (t, txids) = fill_table(&dir, n);
     (dir, t, txids)
 }
 
@@ -104,6 +109,37 @@ fn resolve_uring_unavailable_falls_back_to_pread() {
     .unwrap();
     assert_eq!(pread_hits, 1);
     assert_eq!(out.len(), 1);
+}
+
+/// Neighborhood of `is_uring_unavailable` io_uring path match.
+#[test]
+fn io_uring_path_is_unavailable() {
+    let e = StoreError::io("io_uring", std::io::Error::other("ring"));
+    assert!(is_uring_unavailable(&e));
+    let other = StoreError::io("tx.body", std::io::Error::other("io"));
+    assert!(!is_uring_unavailable(&other));
+}
+
+/// Neighborhood of leftover probe rel/local cells a Tiny head already reaches.
+#[test]
+fn diagnose_txid_probe_rel_and_body_match() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("head-res-diag").unwrap();
+    let (t, txids) = fill_table(dir.path(), 4);
+    let d = diagnose_txid_probe(&t, &txids[0]).unwrap();
+    assert_eq!(d.txid, txids[0]);
+    let hit = d
+        .cands
+        .iter()
+        .find(|c| c.body_match && c.abs_fk == 1 && c.rel == 1)
+        .expect("body match");
+    let mixed = t.secret.mix_txid(&txids[0]);
+    let h1 = rbitcoin_store::address_head::h1_in_page(&mixed, t.head.bits());
+    let h2 = rbitcoin_store::address_head::h2_in_page(&mixed, t.head.bits());
+    let local = h1.wrapping_add(u64::from(hit.depth).wrapping_mul(h2))
+        & (rbitcoin_store::address_head::PAGE_SLOTS - 1);
+    assert_eq!(hit.local, local);
+    let miss = diagnose_txid_probe(&t, &[0xff; 32]).unwrap();
+    assert!(miss.cands.iter().all(|c| !c.body_match));
 }
 
 /// Uring machine returns same (fk, body_range) as sequential pread path.

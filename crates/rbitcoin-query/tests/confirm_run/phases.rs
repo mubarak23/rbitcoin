@@ -32,7 +32,7 @@ fn tiny() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
 
 #[test]
 fn signet_challenge_applies_above_genesis() {
-    let (path, q) = tiny();
+    let (_path, q) = tiny();
     let mut params = ChainParams::regtest();
     params.signet_challenge = Some(ScriptBuf::from_bytes(vec![0x51]));
     let genesis = constants::genesis_block(bitcoin::Network::Regtest);
@@ -86,5 +86,80 @@ fn signet_challenge_applies_above_genesis() {
         msg.contains("signet"),
         "height 1 with a challenge must check the solution, got {msg}"
     );
-    let _ = std::fs::remove_dir_all(&path);
+}
+
+fn prepared_at(height: u32, hash: [u8; 32]) -> Prepared {
+    Prepared {
+        height: Height(height),
+        header_fk: Fk(u64::from(height)),
+        tx_fks: Vec::new(),
+        jobs: Vec::new(),
+        spends: Vec::new(),
+        fees: 0,
+        check_scripts: false,
+        time: 0,
+        bits: bitcoin::CompactTarget::from_consensus(0),
+        hash,
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }
+}
+
+/// The BIP34 header is the in-write block at that height, inclusive on both
+/// ends. Below or above the span is a miss.
+#[test]
+fn bip34_header_in_write_neighborhood() {
+    let params = ChainParams::mainnet();
+    let h = params.btc.bip34_height;
+    let hash = [0x34u8; 32];
+    let at = prepared_at(h, hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&at)),
+        Some(bitcoin::BlockHash::from_byte_array(hash))
+    );
+    let below = prepared_at(h.saturating_sub(1), hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&below)),
+        None
+    );
+    let above = prepared_at(h.saturating_add(1), hash);
+    assert_eq!(
+        bip34_header_in_write(&params, std::slice::from_ref(&above)),
+        None
+    );
+    let span = [
+        prepared_at(h.saturating_sub(1), [1; 32]),
+        prepared_at(h, hash),
+    ];
+    assert_eq!(
+        bip34_header_in_write(&params, &span),
+        Some(bitcoin::BlockHash::from_byte_array(hash))
+    );
+    let empty: [Prepared; 0] = [];
+    assert_eq!(bip34_header_in_write(&params, &empty), None);
+}
+
+/// Either side of the ancestor gate returns `None`. Deleting one `if` would
+/// look up a hash this write does not own.
+#[test]
+fn bip34_ancestor_for_write_none_on_either_side() {
+    let (_dir, q) = tiny();
+    let main = ChainParams::mainnet();
+    q.remember_bip34_ancestor(
+        main.btc.bip34_height,
+        Some(bitcoin::BlockHash::from_byte_array([0x34; 32])),
+    );
+    let none = ChainParams::regtest();
+    let above = prepared_at(2, [2; 32]);
+    assert_eq!(
+        bip34_ancestor_for_write(&q, &none, std::slice::from_ref(&above)),
+        None,
+        "regtest has no BIP34 hash, so the remembered ancestor is not read"
+    );
+    let below = prepared_at(0, [3; 32]);
+    assert_eq!(
+        bip34_ancestor_for_write(&q, &main, std::slice::from_ref(&below)),
+        None,
+        "a write at or below BIP34 does not read the ancestor"
+    );
 }

@@ -52,7 +52,10 @@ fn fixed_tor_backend_reports_configured_tcp_collisions() {
             cfg.apply_kv(flag, addr).unwrap();
             let error = cfg.validate().expect_err(flag).to_string();
             assert!(error.contains(&format!("--{flag} {addr}")), "{error}");
-            assert!(error.contains("implicit Tor listener 127.0.0.1:18445"), "{error}");
+            assert!(
+                error.contains("implicit Tor listener 127.0.0.1:18445"),
+                "{error}"
+            );
             assert!(error.contains("--listen 127.0.0.1:18444"), "{error}");
         }
 
@@ -88,7 +91,10 @@ fn fixed_tor_backend_ipv6_wildcard_follows_the_socket_policy() {
     if dual_stack {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("--rpc-listen [::]:18445"), "{error}");
-        assert!(error.contains("implicit Tor listener 127.0.0.1:18445"), "{error}");
+        assert!(
+            error.contains("implicit Tor listener 127.0.0.1:18445"),
+            "{error}"
+        );
     } else {
         result.unwrap();
     }
@@ -189,7 +195,10 @@ fn onion_only_does_not_socks_clearnet() {
         } => {
             assert!(proxy.is_none());
             assert_eq!(onion, Some("127.0.0.1:9051".parse().unwrap()));
-            assert!(randomize, "isolated broadcast always randomizes SOCKS creds");
+            assert!(
+                randomize,
+                "isolated broadcast always randomizes SOCKS creds"
+            );
         }
         other => panic!("expected onion-only isolated dialer, got {other:?}"),
     }
@@ -205,8 +214,8 @@ fn hidden_services_and_cjdns(c: &mut NodeConfig) {
     assert_eq!(c.listen.i2p_sam, Some("127.0.0.1:7656".parse().unwrap()));
     let mut quiet = c.clone();
     quiet.apply_kv("listen", "0").unwrap();
-    let err = quiet.validate().unwrap_err().to_string();
-    assert!(err.contains("--listen") && err.contains("i2p"), "{err}");
+    quiet.validate().unwrap();
+    assert_eq!(quiet.listen.start_p2p_bind(Network::Regtest), None);
     quiet.apply_kv("listen_onion", "1").unwrap();
     assert_eq!(
         quiet.listen.start_p2p_bind(Network::Regtest),
@@ -223,6 +232,12 @@ fn hidden_services_and_cjdns(c: &mut NodeConfig) {
     c.validate().unwrap();
     let mut inbound = c.clone();
     inbound.apply_kv("max_inbound", "0").unwrap();
+    let err = inbound.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("i2p-accept-incoming") && err.contains("max-inbound"),
+        "{err}"
+    );
+    inbound.apply_kv("i2p_accept_incoming", "0").unwrap();
     let err = inbound.validate().unwrap_err().to_string();
     assert!(
         err.contains("listen-onion") && err.contains("max-inbound"),
@@ -244,8 +259,7 @@ fn hidden_services_and_cjdns(c: &mut NodeConfig) {
     let err = c.validate().unwrap_err().to_string();
     assert!(err.contains("cjdns-reachable"), "{err}");
     c.apply_kv("cjdns_reachable", "1").unwrap();
-    c.apply_kv("connect", "[fc00:1:2:3:4:5:6:7]:8333")
-        .unwrap();
+    c.apply_kv("connect", "[fc00:1:2:3:4:5:6:7]:8333").unwrap();
     c.apply_kv("listen", "[fc00:1:2:3:4:5:6:7]:8333").unwrap();
     c.validate().unwrap();
     match c.listen.p2p {

@@ -17,7 +17,7 @@
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, PAGE};
-use rbitcoin_primitives::{bytes, le_u64, Fk, TableKind};
+use rbitcoin_primitives::{bytes, le_u64, DisjointBits, Fk, TableKind};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ pub fn pack_sole(fk: Fk) -> u64 {
 #[doc(hidden)]
 pub fn pack_multi(list_head: Fk) -> u64 {
     debug_assert!(!list_head.is_null());
-    list_head.0 | MULTI_BIT
+    DisjointBits::with_top_bit(list_head.0)
 }
 
 #[inline]
@@ -78,9 +78,13 @@ pub fn unpack_value(v: u64) -> (bool, Fk) {
         (false, Fk(v))
     }
 }
-/// Max chunks held in the insert cache (~1.25 MiB).
+/// Max chunks held in the insert cache (~6 MiB). A full cache flushes, and
+/// a flush is one mark and its syncs. The header table inserts up to 2,000
+/// rows at once, each in its own chunk in a large head, so the cache holds
+/// one such batch. A batch whose probes cross into more chunks than this
+/// still flushes more than once.
 #[doc(hidden)]
-pub const CHUNK_CACHE_MAX: usize = 256;
+pub const CHUNK_CACHE_MAX: usize = 2_048;
 
 pub const HASH_HEAD_FULL: &str = "invariant: hash head full";
 
@@ -88,7 +92,7 @@ pub const HASH_HEAD_FULL: &str = "invariant: hash head full";
 ///
 /// Chosen at store create/open ([`crate::StoreLayout`]). Production default is
 /// [`HeadScale::Mainnet`]. Tests pass [`HeadScale::Tiny`] so they do not
-/// allocate multi‑GiB sparse files. Not selected by process env, `cfg(test)`,
+/// reserve multi‑GiB files. Not selected by process env, `cfg(test)`,
 /// or cargo-test `/deps/` sniffing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadScale {
@@ -443,7 +447,8 @@ fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[
 }
 
 impl HashHead {
-    /// Create with an explicit power-of-two slot count (sparse-allocated).
+    /// Create with an explicit power-of-two slot count. The file is new, so
+    /// its reserved slot table reads as zeros: every slot starts empty.
     pub fn create_with_slots(
         path: impl Into<std::path::PathBuf>,
         slots: u64,
@@ -456,7 +461,6 @@ impl HashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         // Each header is two pwrites, unordered without a sync. The first
         // insert keeps the length, so its mark need not image page 0, and
         // `.mlt` gets no sync until a row lands. Sync both, then their names,
@@ -470,7 +474,7 @@ impl HashHead {
         if slots > DEFAULT_SLOTS {
             rbitcoin_log::trace!(
                 Store,
-                "hash-head create path={} slots={} (~{:.2} GiB sparse)",
+                "hash-head create path={} slots={} (~{:.2} GiB reserved)",
                 file.path().display(),
                 slots,
                 body_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -819,7 +823,6 @@ impl HashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         Ok(Self {
             file,
             multi,
@@ -1109,7 +1112,7 @@ impl<'a> SlotPageCache<'a> {
                 ));
             }
             let mut writes = 0u32;
-            for (_, chunk) in self.chunks.iter_mut() {
+            for chunk in self.chunks.values_mut() {
                 if chunk.dirty {
                     let off = HashHead::slot_file_off(chunk.base_slot);
                     self.head.file.write_at(off, &chunk.data)?;

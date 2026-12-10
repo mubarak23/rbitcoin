@@ -1,15 +1,15 @@
-//! I2P SAM v3 STREAM CONNECT / FORWARD (system router, not SOCKS).
+//! Native P2P I2P streams and wallet-service forwarding through SAM v3.
 
-use crate::error::NetError;
+use crate::error::{NetError, SamResult};
 use bitcoin::hashes::{sha256, Hash};
 use rbitcoin_log::{debug, info, warn};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
 /// Pause before a SAM retry. Thirty-two session attempts are about 16s, so a
 /// router that is not accepting yet still comes up. Callers pass this into
@@ -19,21 +19,54 @@ pub const SAM_RETRY: std::time::Duration = std::time::Duration::from_millis(500)
 #[doc(hidden)]
 pub const SAM_RETRY_TEST: std::time::Duration = std::time::Duration::from_millis(50);
 
-#[doc(hidden)]
-pub static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
+static NATIVE: Mutex<Option<Arc<NativeSession>>> = Mutex::new(None);
 
-#[doc(hidden)]
-pub struct Installed {
-    pub dialer: I2pDialer,
-    rebuild: mpsc::Sender<RebuildAsk>,
+/// A native SAM data stream with router-authenticated logical endpoints.
+#[derive(Debug)]
+pub struct I2pConnection {
+    pub stream: TcpStream,
+    pub local: crate::NetAddr,
+    pub peer: crate::NetAddr,
+    pub session: Option<I2pSession>,
 }
 
-struct RebuildAsk {
-    failed: String,
-    reply: oneshot::Sender<Option<I2pDialer>>,
+/// The transient control session owned by one data connection.
+pub struct I2pSession {
+    _live: Arc<NativeLive>,
+}
+
+impl std::fmt::Debug for I2pSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("I2pSession").finish_non_exhaustive()
+    }
+}
+
+/// Connect with the node's persistent or connection-owned transient identity.
+pub async fn connect_installed(peer: crate::NetAddr) -> Result<I2pConnection, NetError> {
+    let native = NATIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    native.ok_or_else(no_dialer)?.connect(peer).await
+}
+
+/// Native P2P follows Core's SAM 3.1 contract; wallet forwarding retains 3.1–3.3.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamMode {
+    Wallet,
+    P2pPersistent,
+    P2pTransient,
+}
+
+impl SamMode {
+    fn tunnels(self) -> usize {
+        match self {
+            Self::P2pPersistent => 3,
+            Self::Wallet | Self::P2pTransient => 1,
+        }
+    }
 }
 
 pub struct I2pSam {
+    pub mode: SamMode,
     pub sam_addr: SocketAddr,
     pub session_id: String,
     pub destination: String,
@@ -46,6 +79,7 @@ pub struct I2pSam {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct I2pDialer {
+    pub mode: SamMode,
     pub sam_addr: SocketAddr,
     pub session_id: String,
     pub destination: String,
@@ -54,73 +88,20 @@ pub struct I2pDialer {
     pub retry: std::time::Duration,
 }
 
-fn install_kept(dialer: I2pDialer, rebuild: mpsc::Sender<RebuildAsk>) {
-    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Installed { dialer, rebuild });
-}
-
-pub async fn stream_connect_installed(dest_b32: &str) -> Result<TcpStream, NetError> {
-    let (first, rebuild) = {
-        let installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = installed.as_ref().ok_or_else(no_dialer)?;
-        (kept.dialer.clone(), kept.rebuild.clone())
-    };
-    match first.stream_connect(dest_b32).await {
-        Ok(s) => Ok(s),
-        Err(e) if session_dead(&e) => {
-            let (reply, answer) = oneshot::channel();
-            let ask = RebuildAsk {
-                failed: first.session_id.clone(),
-                reply,
-            };
-            if rebuild.send(ask).await.is_err() {
-                return Err(e);
-            }
-            match answer.await {
-                Ok(Some(fresh)) => fresh.stream_connect(dest_b32).await,
-                _ => Err(e),
-            }
-        }
-        Err(e) => Err(e),
-    }
-}
-
 fn no_dialer() -> NetError {
     NetError::Encode("i2p dial requires SAM (--i2p-sam)".into())
 }
 
+/// A router status that explicitly invalidates the SAM session ID.
 #[doc(hidden)]
-pub fn installed() -> Result<I2pDialer, NetError> {
-    INSTALLED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|s| s.dialer.clone())
-        .ok_or_else(no_dialer)
-}
-
-/// Error from the SAM TCP connect that opens a stream. A refused local
-/// port uses this text. It must not contain `STREAM CONNECT:`, which
-/// `session_dead` treats as a dead installed session.
-#[doc(hidden)]
-pub fn sam_dial_error(err: &std::io::Error) -> NetError {
-    NetError::Encode(format!("i2p sam dial: {err}"))
-}
-
-#[doc(hidden)]
-pub fn session_dead(err: &NetError) -> bool {
-    if stream_socket_dead(err) {
-        return true;
-    }
-    match err {
-        NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let up = s.to_ascii_uppercase();
-            up.contains("INVALID_ID")
-                || up.contains("CONNECTION CLOSED")
-                || up.contains("STREAM CONNECT:")
+pub fn session_invalid(err: &NetError) -> bool {
+    matches!(
+        err,
+        NetError::SamStatus {
+            result: SamResult::InvalidId,
+            ..
         }
-        _ => false,
-    }
+    )
 }
 
 /// i2pd closed the SAM TCP socket. The session id is gone; retrying
@@ -128,10 +109,12 @@ pub fn session_dead(err: &NetError) -> bool {
 #[doc(hidden)]
 pub fn stream_socket_dead(err: &NetError) -> bool {
     match err {
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("broken pipe") || l.contains("connection reset")
-        }
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
         _ => false,
     }
 }
@@ -140,15 +123,17 @@ pub fn stream_socket_dead(err: &NetError) -> bool {
 pub fn sam_retry(err: &NetError) -> bool {
     match err {
         NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("broken pipe")
-                || l.contains("connection reset")
-                || l.contains("connection closed")
-                || l.contains("i2p sam connect")
-                || l.contains("early eof")
-                || l.contains("unexpected eof")
-        }
+        NetError::SamIo {
+            operation: "connect",
+            ..
+        } => true,
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
         _ => false,
     }
 }
@@ -157,16 +142,18 @@ pub fn sam_retry(err: &NetError) -> bool {
 pub fn stream_retry(err: &NetError) -> bool {
     match err {
         NetError::Io(_) | NetError::Disconnected => true,
-        NetError::Encode(s) => {
-            let l = s.to_ascii_lowercase();
-            l.contains("early eof")
-                || l.contains("unexpected eof")
-                || l.contains("broken pipe")
-                || l.contains("connection reset")
-                || l.contains("connection closed")
-                || l.contains("cant_reach")
-                || l.contains("timeout")
-        }
+        NetError::SamIo { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::TimedOut
+        ),
+        NetError::SamStatus {
+            result: SamResult::CantReachPeer | SamResult::Timeout,
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -174,7 +161,10 @@ pub fn stream_retry(err: &NetError) -> bool {
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn clear_installed() {
-    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let native = NATIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(native) = native {
+        native.shutdown();
+    }
 }
 
 impl I2pSam {
@@ -247,24 +237,50 @@ impl I2pSam {
         dest: Option<&str>,
         retry: std::time::Duration,
     ) -> Result<(Self, String), NetError> {
+        Self::create_session(sam_addr, dest, retry, SamMode::Wallet).await
+    }
+
+    async fn create_session(
+        sam_addr: SocketAddr,
+        dest: Option<&str>,
+        retry: std::time::Duration,
+        mode: SamMode,
+    ) -> Result<(Self, String), NetError> {
         let mut control = TcpStream::connect(sam_addr)
             .await
-            .map_err(|e| NetError::Encode(format!("i2p sam connect {sam_addr}: {e}")))?;
-        hello(&mut control).await?;
+            .map_err(|source| NetError::SamIo {
+                operation: "connect",
+                source,
+            })?;
+        hello(&mut control, mode).await?;
         let session_id = fresh_session_id();
         let dest_arg = dest.unwrap_or("TRANSIENT");
-        write_line(&mut control, &session_create_line(&session_id, dest_arg)).await?;
-        let reply = read_line(&mut control).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam session: {reply}")));
+        write_line(
+            &mut control,
+            &session_create_line(&session_id, dest_arg, mode.tunnels()),
+        )
+        .await?;
+        let reply = SamControl::default().reply(&mut control).await?;
+        require_status(&reply, ["SESSION", "STATUS"], "session")?;
+        let mut supplied = None;
+        for field in (SamFields { rest: &reply }) {
+            let (key, value) =
+                field.map_err(|()| NetError::Protocol("malformed SAM session reply"))?;
+            if key.eq_ignore_ascii_case("DESTINATION")
+                && (value.is_empty() || supplied.replace(value).is_some())
+            {
+                return Err(NetError::Protocol("invalid SAM session DESTINATION"));
+            }
         }
-        let destination = sam_kv(&reply, "DESTINATION")
+        let destination = dest
+            .or(supplied)
             .ok_or_else(|| {
-                NetError::Encode(format!("i2p sam session missing DESTINATION: {reply}"))
+                NetError::Encode("i2p sam session: missing or invalid DESTINATION".into())
             })?
             .to_string();
         Ok((
             Self {
+                mode,
                 sam_addr,
                 session_id,
                 destination: destination.clone(),
@@ -283,6 +299,7 @@ impl I2pSam {
 
     pub fn dialer(&self) -> I2pDialer {
         I2pDialer {
+            mode: self.mode,
             sam_addr: self.sam_addr,
             session_id: self.session_id.clone(),
             destination: self.destination.clone(),
@@ -296,23 +313,16 @@ impl I2pSam {
         i2p_addr_from_sam_b64(&self.destination)
     }
 
-    async fn closed(&mut self) {
+    async fn closed(&mut self, control_state: &mut SamControl, forward_state: &mut SamControl) {
         let (control, forward) = (&mut self._control, &mut self._forward);
-        let mut control_buf = [0u8; 256];
-        let mut forward_buf = [0u8; 256];
-        loop {
-            let open = tokio::select! {
-                read = control.read(&mut control_buf) => matches!(read, Ok(n) if n > 0),
-                read = async {
-                    match forward.as_mut() {
-                        Some(forward) => forward.read(&mut forward_buf).await,
-                        None => std::future::pending().await,
-                    }
-                } => matches!(read, Ok(n) if n > 0),
-            };
-            if !open {
-                return;
-            }
+        tokio::select! {
+            _ = control_state.reply(control) => {},
+            _ = async {
+                match forward.as_mut() {
+                    Some(forward) => forward_state.reply(forward).await,
+                    None => std::future::pending().await,
+                }
+            } => {},
         }
     }
 
@@ -348,8 +358,11 @@ impl I2pSam {
     pub async fn stream_forward_once(&self, port: u16) -> Result<TcpStream, NetError> {
         let mut s = TcpStream::connect(self.sam_addr)
             .await
-            .map_err(|e| NetError::Encode(format!("i2p sam forward connect: {e}")))?;
-        hello(&mut s).await?;
+            .map_err(|source| NetError::SamIo {
+                operation: "forward connect",
+                source,
+            })?;
+        hello(&mut s, self.mode).await?;
         write_line(
             &mut s,
             &format!(
@@ -358,10 +371,8 @@ impl I2pSam {
             ),
         )
         .await?;
-        let reply = read_line(&mut s).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam forward: {reply}")));
-        }
+        let reply = SamControl::default().reply(&mut s).await?;
+        require_status(&reply, ["STREAM", "STATUS"], "forward")?;
         Ok(s)
     }
 }
@@ -386,8 +397,11 @@ impl I2pDialer {
     pub async fn stream_connect_once(&self, dest_b32: &str) -> Result<TcpStream, NetError> {
         let mut s = TcpStream::connect(self.sam_addr)
             .await
-            .map_err(|e| sam_dial_error(&e))?;
-        hello(&mut s).await?;
+            .map_err(|source| NetError::SamIo {
+                operation: "dial",
+                source,
+            })?;
+        hello(&mut s, self.mode).await?;
         write_line(
             &mut s,
             &format!(
@@ -396,10 +410,8 @@ impl I2pDialer {
             ),
         )
         .await?;
-        let reply = read_line(&mut s).await?;
-        if !reply.to_ascii_uppercase().contains("RESULT=OK") {
-            return Err(NetError::Encode(format!("i2p sam stream: {reply}")));
-        }
+        let reply = SamControl::default().reply(&mut s).await?;
+        require_status(&reply, ["STREAM", "STATUS"], "stream")?;
         Ok(s)
     }
 }
@@ -424,40 +436,552 @@ pub fn next_i2p_retry(wait: std::time::Duration, backoff: I2pBackoff) -> std::ti
     (wait + backoff.first).min(backoff.max)
 }
 
-pub enum I2pRole {
-    Listen(std::sync::Arc<crate::PeerHub>),
-    Dial,
-    Wallet,
-}
-
 pub struct I2pKeeper {
     task: tokio::task::JoinHandle<()>,
+    native: Option<Arc<NativeSession>>,
 }
 
 impl Drop for I2pKeeper {
     fn drop(&mut self) {
+        if let Some(native) = &self.native {
+            native.shutdown();
+        }
         self.task.abort();
     }
 }
 
 impl I2pKeeper {
-    pub fn spawn(sam: I2pSam, role: I2pRole, backoff: I2pBackoff) -> Self {
-        let (asks, rx) = mpsc::channel(8);
-        if !matches!(role, I2pRole::Wallet) {
-            install_kept(sam.dialer(), asks.clone());
-        }
-        let task = tokio::spawn(keep(sam, role, asks, rx, backoff));
-        Self { task }
+    pub fn spawn_wallet(sam: I2pSam, backoff: I2pBackoff) -> Self {
+        let task = tokio::spawn(keep_wallet(sam, backoff));
+        Self { task, native: None }
     }
 }
 
-async fn keep(
-    sam: I2pSam,
-    role: I2pRole,
-    asks_tx: mpsc::Sender<RebuildAsk>,
-    mut asks: mpsc::Receiver<RebuildAsk>,
-    backoff: I2pBackoff,
+/// SAM replies can take minutes while the router builds tunnels (Core's reply bound).
+pub(crate) const SAM_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Once an incoming header starts, a peer must finish that one line promptly.
+const SAM_PEER_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct NativeLive {
+    dialer: I2pDialer,
+    local: crate::NetAddr,
+    alive: watch::Sender<bool>,
+    control: tokio::task::JoinHandle<()>,
+    own_source: Option<Arc<crate::PeerHub>>,
+}
+
+impl Drop for NativeLive {
+    fn drop(&mut self) {
+        if let Some(peers) = &self.own_source {
+            peers.release_i2p_source(self.local);
+        }
+        self.control.abort();
+    }
+}
+
+struct NativeSession {
+    sam_addr: SocketAddr,
+    dest_path: Option<PathBuf>,
+    peers: Arc<crate::PeerHub>,
+    live: Arc<tokio::sync::Mutex<Option<Arc<NativeLive>>>>,
+    generation: Arc<Mutex<Option<String>>>,
+    stop: watch::Sender<bool>,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static READY_PAUSE: std::cell::RefCell<Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+    static SHUTDOWN_LOCK: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Observe this thread reaching native shutdown's generation lock once.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn observe_native_shutdown_lock() -> std::sync::mpsc::Receiver<()> {
+    let (reached, entered) = std::sync::mpsc::channel();
+    SHUTDOWN_LOCK.with(|slot| *slot.borrow_mut() = Some(reached));
+    entered
+}
+
+/// Pause this thread immediately before and after the next native readiness publication.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn pause_native_ready() -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
 ) {
+    let (entered, reached) = std::sync::mpsc::sync_channel(0);
+    let (resume, released) = std::sync::mpsc::sync_channel(0);
+    READY_PAUSE.with(|pause| *pause.borrow_mut() = Some((entered, released)));
+    (reached, resume)
+}
+
+#[cfg(debug_assertions)]
+fn native_ready_checkpoint() {
+    READY_PAUSE.with(|pause| {
+        let mut pause = pause.borrow_mut();
+        if let Some((entered, resume)) = pause.as_ref() {
+            if entered.send(()).is_err() || resume.recv().is_err() {
+                *pause = None;
+            }
+        }
+    });
+}
+
+/// Distinguishes an unusable session from a failed incoming data stream.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AcceptFailure {
+    Data(NetError),
+    Session(NetError),
+}
+
+impl From<NetError> for AcceptFailure {
+    fn from(error: NetError) -> Self {
+        Self::Data(error)
+    }
+}
+
+impl I2pKeeper {
+    /// Configure P2P SAM without waiting for the router. A saved path enables
+    /// native incoming acceptance; otherwise each dial owns a transient session.
+    pub fn spawn_p2p_for_node(
+        sam_addr: SocketAddr,
+        dest_path: Option<PathBuf>,
+        peers: Arc<crate::PeerHub>,
+        mut node_stop: watch::Receiver<bool>,
+    ) -> (Self, mpsc::Receiver<I2pConnection>) {
+        peers.set_p2p_i2p_down(true);
+        let native = Arc::new(NativeSession {
+            sam_addr,
+            dest_path,
+            peers,
+            live: Arc::new(tokio::sync::Mutex::new(None)),
+            generation: Arc::new(Mutex::new(None)),
+            stop: watch::channel(false).0,
+        });
+        *NATIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(native.clone());
+        let (incoming, accepted) = mpsc::channel(8);
+        let service = native.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = node_stop.wait_for(|stopped| *stopped) => {},
+                () = async {
+                    if service.dest_path.is_some() {
+                        service.accept_loop(incoming).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {},
+            }
+            service.shutdown();
+        });
+        (
+            Self {
+                task,
+                native: Some(native),
+            },
+            accepted,
+        )
+    }
+}
+
+impl NativeSession {
+    fn shutdown(self: &Arc<Self>) {
+        {
+            #[cfg(debug_assertions)]
+            SHUTDOWN_LOCK.with(|slot| {
+                if let Some(reached) = slot.borrow_mut().take() {
+                    let _ = reached.send(());
+                }
+            });
+            let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop.send_replace(true);
+            self.peers.set_p2p_i2p_down(true);
+            *generation = None;
+        }
+        let mut installed = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if installed.as_ref().is_some_and(|s| Arc::ptr_eq(s, self)) {
+            *installed = None;
+        }
+    }
+
+    async fn operation<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, NetError>>,
+    ) -> Result<T, NetError> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => Err(NetError::Disconnected),
+            result = tokio::time::timeout(SAM_REPLY_TIMEOUT, future) => {
+                result.map_err(|_| NetError::Timeout)?
+            }
+        }
+    }
+
+    async fn session(&self) -> Result<Arc<NativeLive>, NetError> {
+        let mut live = self.live.clone().lock_owned().await;
+        if let Some(session) = live.as_ref().filter(|s| *s.alive.borrow()) {
+            return Ok(session.clone());
+        }
+        *live = None;
+        let path = self
+            .dest_path
+            .clone()
+            .ok_or(NetError::Protocol("incoming I2P is disabled"))?;
+        let read_path = path.clone();
+        let mut file_read = tokio::task::JoinSet::new();
+        file_read.spawn_blocking(move || {
+            let _blocking = crate::BlockingRegion::enter();
+            (live, read_p2p_destination(&read_path))
+        });
+        let (mut live, stored) = self
+            .operation(async {
+                Ok(crate::reactor::finish_join(
+                    file_read.join_next().await.expect("saved-key read job"),
+                    "saved I2P key read cancelled",
+                ))
+            })
+            .await?;
+        let stored = stored?;
+        if let Some(key) = &stored {
+            self.peers.set_p2p_i2p(i2p_addr_from_sam_b64(key)?);
+        }
+        self.peers.set_p2p_i2p_down(true);
+        let (mut sam, key) = self
+            .operation(I2pSam::create_session(
+                self.sam_addr,
+                stored.as_deref(),
+                SAM_RETRY,
+                SamMode::P2pPersistent,
+            ))
+            .await?;
+        let local = sam.local_netaddr()?;
+        if stored.is_none() {
+            let mut file_write = tokio::task::JoinSet::new();
+            file_write.spawn_blocking(move || {
+                let _blocking = crate::BlockingRegion::enter();
+                (live, write_dest_file(&path, &key))
+            });
+            let (returned_live, written) = self
+                .operation(async {
+                    Ok(crate::reactor::finish_join(
+                        file_write.join_next().await.expect("saved-key write job"),
+                        "saved I2P key write cancelled",
+                    ))
+                })
+                .await?;
+            live = returned_live;
+            written?;
+        }
+        self.peers.set_p2p_i2p(local);
+        let dialer = sam.dialer();
+        let generation = dialer.session_id.clone();
+        *self.generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation.clone());
+        let alive = watch::channel(true).0;
+        let dead = alive.clone();
+        let current = self.generation.clone();
+        let peers = self.peers.clone();
+        let mut stop = self.stop.subscribe();
+        let control = tokio::spawn(async move {
+            let mut control_state = SamControl::default();
+            let mut forward_state = SamControl::default();
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => {},
+                () = sam.closed(&mut control_state, &mut forward_state) => {},
+            }
+            dead.send_replace(false);
+            let mut registered = current.lock().unwrap_or_else(|e| e.into_inner());
+            if registered.as_deref() == Some(&generation) {
+                peers.set_p2p_i2p_down(true);
+                *registered = None;
+            }
+        });
+        let session = Arc::new(NativeLive {
+            dialer,
+            local,
+            alive,
+            control,
+            own_source: None,
+        });
+        *live = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn disconnect(&self, session: &Arc<NativeLive>) {
+        session.alive.send_replace(false);
+        session.control.abort();
+        self.withdraw(session);
+        let mut live = self.live.lock().await;
+        if live.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+            *live = None;
+        }
+    }
+
+    fn withdraw(&self, session: &NativeLive) {
+        let current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(&session.dialer.session_id) {
+            self.peers.set_p2p_i2p_down(true);
+        }
+    }
+
+    async fn transient_session(&self) -> Result<Arc<NativeLive>, NetError> {
+        let (mut sam, _) = self
+            .operation(I2pSam::create_session(
+                self.sam_addr,
+                None,
+                SAM_RETRY,
+                SamMode::P2pTransient,
+            ))
+            .await?;
+        let local = sam.local_netaddr()?;
+        let dialer = sam.dialer();
+        let alive = watch::channel(true).0;
+        let dead = alive.clone();
+        let mut stop = self.stop.subscribe();
+        let control = tokio::spawn(async move {
+            let mut control_state = SamControl::default();
+            let mut forward_state = SamControl::default();
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => {},
+                () = sam.closed(&mut control_state, &mut forward_state) => {},
+            }
+            dead.send_replace(false);
+        });
+        self.peers.retain_i2p_source(local);
+        Ok(Arc::new(NativeLive {
+            dialer,
+            local,
+            alive,
+            control,
+            own_source: Some(self.peers.clone()),
+        }))
+    }
+
+    async fn connect(&self, peer: crate::NetAddr) -> Result<I2pConnection, NetError> {
+        if !matches!(peer, crate::NetAddr::I2p { .. }) {
+            return Err(NetError::Protocol("SAM requires an I2P destination"));
+        }
+        if peer.port() != 0 {
+            return Err(NetError::Protocol("I2P destination port must be 0"));
+        }
+        let transient = self.dest_path.is_none();
+        let session = if transient {
+            self.transient_session().await?
+        } else {
+            self.session().await?
+        };
+        match self
+            .operation(session.dialer.stream_connect(&peer.host_str()))
+            .await
+        {
+            Ok(stream) => Ok(I2pConnection {
+                stream,
+                local: session.local,
+                peer,
+                session: transient.then(|| I2pSession {
+                    _live: session.clone(),
+                }),
+            }),
+            Err(error) => {
+                // Like Core CheckControlSock: a data error alone does not kill shared control.
+                if !*session.alive.borrow() || session_invalid(&error) {
+                    self.disconnect(&session).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn listen(&self, session: &Arc<NativeLive>) -> Result<TcpStream, AcceptFailure> {
+        let stream = self
+            .operation(async {
+                let mut stream = TcpStream::connect(self.sam_addr).await?;
+                hello(&mut stream, session.dialer.mode).await?;
+                write_line(
+                    &mut stream,
+                    &format!(
+                        "STREAM ACCEPT ID={} SILENT=false",
+                        session.dialer.session_id,
+                    ),
+                )
+                .await?;
+                let reply = SamControl::default().reply(&mut stream).await?;
+                require_status(&reply, ["STREAM", "STATUS"], "accept")?;
+                Ok(stream)
+            })
+            .await
+            .map_err(|error| match &error {
+                NetError::SamStatus {
+                    result: SamResult::InvalidId,
+                    ..
+                } => AcceptFailure::Session(error),
+                _ => AcceptFailure::Data(error),
+            })?;
+        {
+            let current = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            if *self.stop.borrow()
+                || !*session.alive.borrow()
+                || current.as_deref() != Some(&session.dialer.session_id)
+            {
+                return Err(AcceptFailure::Session(NetError::Disconnected));
+            }
+            #[cfg(debug_assertions)]
+            native_ready_checkpoint();
+            let was_ready = self.peers.announced_p2p_i2p().is_some();
+            self.peers.set_p2p_i2p_down(false);
+            if !was_ready {
+                info!(
+                    "i2p SAM {}: P2P incoming ready at {}",
+                    self.sam_addr, session.local
+                );
+            }
+        }
+        #[cfg(debug_assertions)]
+        native_ready_checkpoint();
+        Ok(stream)
+    }
+
+    async fn accept(&self) -> Result<I2pConnection, NetError> {
+        let session = self.session().await?;
+        let result = async {
+            let mut stream = self.listen(&session).await?;
+            let mut stop = self.stop.subscribe();
+            let mut alive = session.alive.subscribe();
+            let peer = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => return Err(AcceptFailure::Data(NetError::Disconnected)),
+                _ = alive.wait_for(|alive| !*alive) => return Err(AcceptFailure::Session(NetError::Disconnected)),
+                peer = read_accepted_peer(&mut stream) => peer?,
+            };
+            Ok(I2pConnection { stream, local: session.local, peer, session: None })
+        }.await;
+        match result {
+            Ok(connection) => Ok(connection),
+            Err(failure) => {
+                self.withdraw(&session);
+                let error = match failure {
+                    AcceptFailure::Session(error) => {
+                        self.disconnect(&session).await;
+                        error
+                    }
+                    AcceptFailure::Data(error) => {
+                        if !*session.alive.borrow() {
+                            self.disconnect(&session).await;
+                        }
+                        error
+                    }
+                };
+                Err(error)
+            }
+        }
+    }
+
+    async fn accept_loop(&self, incoming: mpsc::Sender<I2pConnection>) {
+        let mut stop = self.stop.subscribe();
+        let mut wait = I2pBackoff::CORE.first;
+        loop {
+            match self.accept().await {
+                Ok(connection) => {
+                    wait = I2pBackoff::CORE.first;
+                    if incoming.send(connection).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    if *stop.borrow() {
+                        break;
+                    }
+                    warn!(
+                        "i2p SAM {}: incoming unavailable: {error}; retry in {wait:?}",
+                        self.sam_addr
+                    );
+                }
+            }
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => break,
+                () = tokio::time::sleep(wait) => {},
+            }
+            wait = next_i2p_retry(wait, I2pBackoff::CORE);
+        }
+    }
+}
+
+/// Read the saved persistent identity before router setup; never replace a damaged key.
+pub fn load_p2p_address(path: &Path) -> Result<Option<crate::NetAddr>, NetError> {
+    read_p2p_destination(path)?
+        .as_deref()
+        .map(i2p_addr_from_sam_b64)
+        .transpose()
+}
+
+fn read_p2p_destination(path: &Path) -> Result<Option<String>, NetError> {
+    match std::fs::read_to_string(path) {
+        Ok(key) => {
+            let key = key.trim().to_owned();
+            i2p_addr_from_sam_b64(&key)?;
+            Ok(Some(key))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(NetError::Encode(format!(
+            "i2p dest {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Read the authenticated peer header; idle waits have no deadline until its first byte.
+#[doc(hidden)]
+pub async fn read_accepted_peer(stream: &mut TcpStream) -> Result<crate::NetAddr, AcceptFailure> {
+    let mut first = [0];
+    stream
+        .read_exact(&mut first)
+        .await
+        .map_err(NetError::from)?;
+    if matches!(first[0], b'\n' | b'\r') {
+        return Err(NetError::Protocol("empty SAM peer").into());
+    }
+    let line = tokio::time::timeout(
+        SAM_PEER_HEADER_TIMEOUT,
+        SamControl::default().read_line(stream),
+    )
+    .await
+    .map_err(|_| NetError::Timeout)??;
+    let line = format!("{}{line}", first[0] as char);
+    if line.len() > SAM_LINE_LIMIT {
+        return Err(NetError::Protocol("SAM peer header too long").into());
+    }
+    if line.starts_with("STREAM STATUS") {
+        return match require_status(&line, ["STREAM", "STATUS"], "accept") {
+            Err(
+                error @ NetError::SamStatus {
+                    result: SamResult::InvalidId | SamResult::I2pError,
+                    ..
+                },
+            ) => Err(AcceptFailure::Session(error)),
+            Err(error) => Err(error.into()),
+            Ok(()) => Err(NetError::Protocol("expected SAM peer Destination").into()),
+        };
+    }
+    let destination = line
+        .split_ascii_whitespace()
+        .next()
+        .ok_or(NetError::Protocol("empty SAM peer"))?;
+    let raw = decode_i2p_b64(destination)?;
+    if i2p_public_destination(&raw)?.len() != raw.len() {
+        return Err(NetError::Protocol("SAM peer must be a public Destination").into());
+    }
+    i2p_addr_from_sam_b64(destination).map_err(AcceptFailure::Data)
+}
+
+async fn keep_wallet(sam: I2pSam, backoff: I2pBackoff) {
     let (sam_addr, destination, forward_port, retry) = (
         sam.sam_addr,
         sam.destination.clone(),
@@ -468,66 +992,31 @@ async fn keep(
     let mut up_since = tokio::time::Instant::now();
     let mut wait = backoff.first;
     let mut retry_at = up_since;
+    let mut control_state = SamControl::default();
+    let mut forward_state = SamControl::default();
     loop {
-        let ask = match live.as_mut() {
-            Some(sam) => tokio::select! {
-                () = sam.closed() => {
-                    warn!("i2p sam {sam_addr}: session {} closed; rebuilding it", sam.session_id);
-                    went_down(&role);
-                    live = None;
-                    let sleep = wait_after_loss(wait, backoff, up_since);
-                    retry_at = tokio::time::Instant::now() + sleep;
-                    wait = next_i2p_retry(sleep, backoff);
-                    continue;
-                }
-                ask = asks.recv() => ask,
-            },
-            None => tokio::select! {
-                () = tokio::time::sleep_until(retry_at) => {
-                    live = restore(sam_addr, destination.clone(), forward_port, retry, &role, asks_tx.clone()).await;
-                    if live.is_some() {
-                        up_since = tokio::time::Instant::now();
-                    } else {
-                        retry_at = tokio::time::Instant::now() + wait;
-                        wait = next_i2p_retry(wait, backoff);
-                    }
-                    continue;
-                }
-                ask = asks.recv() => ask,
-            },
-        };
-        let Some(ask) = ask else {
-            continue;
-        };
-        if live
-            .as_ref()
-            .is_some_and(|sam| sam.session_id == ask.failed)
-        {
+        if let Some(sam) = live.as_mut() {
+            sam.closed(&mut control_state, &mut forward_state).await;
             warn!(
-                "i2p sam {sam_addr}: session {} is gone; rebuilding it",
-                ask.failed
+                "i2p sam {sam_addr}: session {} closed; rebuilding it",
+                sam.session_id
             );
-            went_down(&role);
             live = None;
             let sleep = wait_after_loss(wait, backoff, up_since);
             retry_at = tokio::time::Instant::now() + sleep;
             wait = next_i2p_retry(sleep, backoff);
-        }
-        if live.is_none() {
-            live = restore(
-                sam_addr,
-                destination.clone(),
-                forward_port,
-                retry,
-                &role,
-                asks_tx.clone(),
-            )
-            .await;
+        } else {
+            tokio::time::sleep_until(retry_at).await;
+            control_state = SamControl::default();
+            forward_state = SamControl::default();
+            live = restore(sam_addr, destination.clone(), forward_port, retry).await;
             if live.is_some() {
                 up_since = tokio::time::Instant::now();
+            } else {
+                retry_at = tokio::time::Instant::now() + wait;
+                wait = next_i2p_retry(wait, backoff);
             }
         }
-        let _ = ask.reply.send(live.as_ref().map(I2pSam::dialer));
     }
 }
 
@@ -544,19 +1033,11 @@ pub fn wait_after_loss(
     }
 }
 
-fn went_down(role: &I2pRole) {
-    if let I2pRole::Listen(peers) = role {
-        peers.set_p2p_i2p_down(true);
-    }
-}
-
 async fn restore(
     sam_addr: SocketAddr,
     destination: String,
     forward_port: Option<u16>,
     retry: std::time::Duration,
-    role: &I2pRole,
-    asks_tx: mpsc::Sender<RebuildAsk>,
 ) -> Option<I2pSam> {
     let sam = match rebuild_session(sam_addr, &destination, forward_port, retry).await {
         Ok(sam) => sam,
@@ -565,12 +1046,6 @@ async fn restore(
             return None;
         }
     };
-    if !matches!(role, I2pRole::Wallet) {
-        install_kept(sam.dialer(), asks_tx);
-    }
-    if let I2pRole::Listen(peers) = role {
-        peers.set_p2p_i2p_down(false);
-    }
     info!("i2p sam {sam_addr}: session {} rebuilt", sam.session_id);
     Some(sam)
 }
@@ -596,7 +1071,7 @@ async fn rebuild_session(
 // No tunnel length: the router's setting applies (three hops by default), as
 // in Core. A one-hop tunnel lets a single relay link our IP to a destination.
 #[doc(hidden)]
-pub fn session_create_line(session_id: &str, dest_arg: &str) -> String {
+pub fn session_create_line(session_id: &str, dest_arg: &str, tunnels: usize) -> String {
     let sig = if dest_arg.eq_ignore_ascii_case("TRANSIENT") {
         " SIGNATURE_TYPE=7"
     } else {
@@ -604,7 +1079,7 @@ pub fn session_create_line(session_id: &str, dest_arg: &str) -> String {
     };
     format!(
         "SESSION CREATE STYLE=STREAM ID={session_id} DESTINATION={dest_arg}{sig} \
-         i2cp.leaseSetEncType=6,4 inbound.quantity=1 outbound.quantity=1"
+         i2cp.leaseSetEncType=6,4 inbound.quantity={tunnels} outbound.quantity={tunnels}"
     )
 }
 
@@ -700,33 +1175,74 @@ pub fn i2p_b64_encode(raw: &[u8]) -> String {
 
 #[doc(hidden)]
 pub fn sam_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("{key}=");
-    line.split_whitespace().find_map(|tok| {
-        // Router text: a char across the `=` index is no key, not a panic.
-        let (k, v) = tok.split_at_checked(prefix.len())?;
-        k.eq_ignore_ascii_case(&prefix).then_some(v)
-    })
+    let mut found = None;
+    for field in (SamFields { rest: line }) {
+        let (candidate, value) = field.ok()?;
+        if candidate.eq_ignore_ascii_case(key) && found.replace(value).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+struct SamFields<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for SamFields<'a> {
+    type Item = Result<(&'a str, &'a str), ()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.rest = self.rest.trim_ascii_start();
+            if self.rest.is_empty() {
+                return None;
+            }
+            let mut quoted = false;
+            let mut escaped = false;
+            let mut end = self.rest.len();
+            for (index, byte) in self.rest.bytes().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if quoted && byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = !quoted;
+                } else if !quoted && byte.is_ascii_whitespace() {
+                    end = index;
+                    break;
+                }
+            }
+            if quoted {
+                self.rest = "";
+                return Some(Err(()));
+            }
+            let (field, rest) = self.rest.split_at(end);
+            self.rest = rest;
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            let value = match value.strip_prefix('"') {
+                Some(quoted) => match quoted.strip_suffix('"') {
+                    Some(value) => value,
+                    None => return Some(Err(())),
+                },
+                None => value,
+            };
+            return Some(Ok((key, value)));
+        }
+    }
 }
 
 #[doc(hidden)]
 pub fn write_dest_file(path: &Path, dest: &str) -> Result<(), NetError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| NetError::Encode(format!("i2p dest dir {}: {e}", parent.display())))?;
+    let written = rbitcoin_store::file::write_private_synced_tmp_file(path, |file| {
+        writeln!(file, "{dest}").map_err(|error| rbitcoin_store::StoreError::io(path, error))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(rbitcoin_store::file::tmp_sidecar_path(path));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| NetError::Encode(format!("i2p dest {}: {e}", path.display())))?;
-    writeln!(f, "{dest}")
-        .map_err(|e| NetError::Encode(format!("i2p dest {}: {e}", path.display())))?;
-    Ok(())
+    written.map_err(|error| NetError::Encode(format!("i2p dest {}: {error}", path.display())))
 }
 
 #[doc(hidden)]
@@ -740,14 +1256,57 @@ pub fn fresh_session_id() -> String {
     id
 }
 
-pub async fn hello(s: &mut TcpStream) -> Result<(), NetError> {
-    write_line(s, "HELLO VERSION MIN=3.1 MAX=3.3").await?;
-    let reply = read_line(s).await?;
-    let up = reply.to_ascii_uppercase();
-    if !up.starts_with("HELLO REPLY") || !up.contains("RESULT=OK") {
-        return Err(NetError::Encode(format!("i2p sam hello: {reply}")));
+pub async fn hello(s: &mut TcpStream, mode: SamMode) -> Result<(), NetError> {
+    let max = match mode {
+        SamMode::Wallet => "3.3",
+        SamMode::P2pPersistent | SamMode::P2pTransient => "3.1",
+    };
+    write_line(s, &format!("HELLO VERSION MIN=3.1 MAX={max}")).await?;
+    let reply = SamControl::default().reply(s).await?;
+    require_status(&reply, ["HELLO", "REPLY"], "hello")?;
+    let supported = match mode {
+        SamMode::Wallet => matches!(sam_kv(&reply, "VERSION"), Some("3.1" | "3.2" | "3.3")),
+        SamMode::P2pPersistent | SamMode::P2pTransient => sam_kv(&reply, "VERSION") == Some("3.1"),
+    };
+    if !supported {
+        return Err(NetError::Encode(
+            "i2p sam hello: missing or unsupported VERSION".into(),
+        ));
     }
     Ok(())
+}
+
+fn require_status(reply: &str, prefix: [&str; 2], command: &'static str) -> Result<(), NetError> {
+    let mut words = reply.split_ascii_whitespace();
+    if !prefix.into_iter().all(|expected| {
+        words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
+    }) {
+        return Err(NetError::Encode(format!(
+            "i2p sam {command}: unexpected reply"
+        )));
+    }
+    let Some(result) = sam_kv(reply, "RESULT") else {
+        return Err(NetError::Encode(format!(
+            "i2p sam {command}: missing, duplicate or malformed RESULT"
+        )));
+    };
+    let result = match result.to_ascii_uppercase().as_str() {
+        "OK" => return Ok(()),
+        "CANT_REACH_PEER" => SamResult::CantReachPeer,
+        "DUPLICATED_DEST" => SamResult::DuplicatedDest,
+        "DUPLICATED_ID" => SamResult::DuplicatedId,
+        "I2P_ERROR" => SamResult::I2pError,
+        "INVALID_ID" => SamResult::InvalidId,
+        "INVALID_KEY" => SamResult::InvalidKey,
+        "KEY_NOT_FOUND" => SamResult::KeyNotFound,
+        "PEER_NOT_FOUND" => SamResult::PeerNotFound,
+        "TIMEOUT" => SamResult::Timeout,
+        "NOVERSION" => SamResult::NoVersion,
+        _ => SamResult::Unknown,
+    };
+    Err(NetError::SamStatus { command, result })
 }
 
 pub async fn write_line(s: &mut TcpStream, line: &str) -> Result<(), NetError> {
@@ -759,28 +1318,102 @@ pub async fn write_line(s: &mut TcpStream, line: &str) -> Result<(), NetError> {
     framed.push(b'\n');
     s.write_all(&framed)
         .await
-        .map_err(|e| NetError::Encode(format!("i2p sam write: {e}")))?;
-    s.flush()
-        .await
-        .map_err(|e| NetError::Encode(format!("i2p sam write: {e}")))
+        .map_err(|source| NetError::SamIo {
+            operation: "write",
+            source,
+        })?;
+    s.flush().await.map_err(|source| NetError::SamIo {
+        operation: "write",
+        source,
+    })
 }
 
-pub async fn read_line(s: &mut TcpStream) -> Result<String, NetError> {
-    let mut buf = Vec::new();
-    loop {
-        let mut b = [0u8; 1];
-        s.read_exact(&mut b)
-            .await
-            .map_err(|e| NetError::Encode(format!("i2p sam read: {e}")))?;
-        if b[0] == b'\n' {
-            break;
-        }
-        if b[0] != b'\r' {
-            buf.push(b[0]);
-        }
-        if buf.len() > 16 * 1024 {
-            return Err(NetError::Encode("i2p sam read: line too long".into()));
+/// Maximum bytes before the newline, including every byte of a keepalive payload.
+const SAM_LINE_LIMIT: usize = 16 * 1024;
+
+/// Bounded SAM framing state, retained when a keeper read or write is cancelled.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SamControl {
+    line: Vec<u8>,
+    response: Vec<u8>,
+    written: usize,
+}
+
+impl SamControl {
+    /// Reads one newline-terminated line without consuming subsequent stream bytes.
+    #[doc(hidden)]
+    pub async fn read_line(&mut self, socket: &mut TcpStream) -> Result<String, NetError> {
+        loop {
+            let mut byte = [0];
+            let count = socket
+                .read(&mut byte)
+                .await
+                .map_err(|source| NetError::SamIo {
+                    operation: "read",
+                    source,
+                })?;
+            if count == 0 {
+                return Err(NetError::SamIo {
+                    operation: "read",
+                    source: std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+                });
+            }
+            if byte[0] == b'\n' {
+                return String::from_utf8(std::mem::take(&mut self.line))
+                    .map_err(|_| NetError::Encode("i2p sam read: invalid UTF-8".into()));
+            }
+            self.line.push(byte[0]);
+            if self.line.len() > SAM_LINE_LIMIT {
+                return Err(NetError::Encode("i2p sam read: line too long".into()));
+            }
         }
     }
-    String::from_utf8(buf).map_err(|e| NetError::Encode(format!("i2p sam read: {e}")))
+
+    async fn reply(&mut self, socket: &mut TcpStream) -> Result<String, NetError> {
+        loop {
+            self.flush_response(socket).await?;
+            let line = self.read_line(socket).await?;
+            if let Some(payload) = keepalive_payload(&line, "PING") {
+                self.response.extend_from_slice(b"PONG");
+                self.response.extend_from_slice(payload.as_bytes());
+                self.response.push(b'\n');
+                continue;
+            }
+            if keepalive_payload(&line, "PONG").is_some() {
+                continue;
+            }
+            return Ok(line);
+        }
+    }
+
+    async fn flush_response(&mut self, socket: &mut TcpStream) -> Result<(), NetError> {
+        while self.written < self.response.len() {
+            let count = socket
+                .write(&self.response[self.written..])
+                .await
+                .map_err(|source| NetError::SamIo {
+                    operation: "write",
+                    source,
+                })?;
+            if count == 0 {
+                return Err(NetError::SamIo {
+                    operation: "write",
+                    source: std::io::Error::from(std::io::ErrorKind::WriteZero),
+                });
+            }
+            self.written += count;
+        }
+        self.response.clear();
+        self.written = 0;
+        Ok(())
+    }
+}
+
+fn keepalive_payload<'a>(line: &'a str, command: &str) -> Option<&'a str> {
+    if !line.get(..command.len())?.eq_ignore_ascii_case(command) {
+        return None;
+    }
+    let payload = &line[command.len()..];
+    (payload.is_empty() || payload.starts_with(' ') || payload == "\r").then_some(payload)
 }

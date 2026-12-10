@@ -56,7 +56,9 @@ impl ElectrumClient {
         Ok((jsonrpc::result_ok(&resp)?, nanos))
     }
 
-    /// Write `reqs` lines then read that many responses. Wall is start-write to last-read.
+    /// Write one request per entry in `methods`, then read that many responses.
+    /// Wall starts before request construction/serialization and ends after
+    /// the last response is parsed.
     pub async fn call_batch(
         &mut self,
         methods: &[(&str, Value)],

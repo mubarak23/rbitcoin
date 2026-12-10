@@ -40,8 +40,21 @@ pub const MAX_HEADERS_CONTENTS: usize = 1 + 12 + 3 + MAX_HEADERS_RESULTS * HEADE
 /// Bitcoin Core `MAX_LOCATOR_SZ` — max block locator hashes.
 pub const MAX_LOCATOR_SZ: usize = 101;
 
+/// Bitcoin Core `MAX_SUBVERSION_LENGTH` — max `version` `user_agent` bytes.
+pub use rbitcoin_primitives::MAX_SUBVERSION_LENGTH;
+
+/// Fixed `version` header bytes before the `user_agent` compact-size:
+/// version (4) + services (8) + timestamp (8) + addr_recv (26) + addr_from (26) + nonce (8).
+const VERSION_USER_AGENT_OFFSET: usize = 80;
+
 /// Header batches at or under this stay on the writer. Not a configuration knob.
 const INLINE_HEADER_BATCH: usize = 8;
+
+/// Inv/getdata/notfound batches at or under this stay on the caller.
+const INLINE_INV_ITEMS: usize = 64;
+
+/// Wire size of [`INLINE_INV_ITEMS`] inventory entries (1-byte count + 36 B each).
+const INLINE_INV_BYTES: usize = 1 + INLINE_INV_ITEMS * 36;
 
 /// Whether encoding this payload is heavy enough to keep off async I/O workers.
 #[inline]
@@ -50,7 +63,7 @@ pub fn encode_is_cpu_heavy(payload: &NetworkMessage) -> bool {
         NetworkMessage::Headers(h) if h.len() <= INLINE_HEADER_BATCH => false,
         NetworkMessage::Block(_) | NetworkMessage::Headers(_) => true,
         NetworkMessage::Inv(v) | NetworkMessage::GetData(v) | NetworkMessage::NotFound(v) => {
-            v.len() > 64
+            v.len() > INLINE_INV_ITEMS
         }
         _ => false,
     }
@@ -69,6 +82,11 @@ pub struct FramedMessage {
 }
 
 impl FramedMessage {
+    #[inline]
+    pub fn is_version(&self) -> bool {
+        self.command == *b"version\0\0\0\0\0"
+    }
+
     #[inline]
     pub fn is_block(&self) -> bool {
         self.command == *b"block\0\0\0\0\0\0\0"
@@ -119,9 +137,9 @@ impl FramedMessage {
     /// Block hash from the wire header (first 80 payload bytes) — no full deserialize.
     ///
     /// Used so IBD can free getdata in-flight as soon as the TCP frame is complete,
-    /// while `block` payload decode still runs on the blocking pool. Waiting for
-    /// full deserialize to free slots made healthy peers look stalled (socket idle
-    /// with `in_flight` still full).
+    /// while `block` payload decode still runs on the blocking pool. Freeing slots
+    /// only after full deserialize leaves healthy peers looking stalled: the socket
+    /// is idle with `in_flight` still full.
     pub fn block_hash_from_header(&self) -> Option<bitcoin::BlockHash> {
         if !self.is_block() || self.payload.len() < 80 {
             return None;
@@ -134,7 +152,8 @@ impl FramedMessage {
 
     /// Extra bytes (after anything but a block) or an unknown command →
     /// [`NetworkMessage::Unknown`]. Oversize `headers` (`n > MAX_HEADERS_RESULTS`), oversize inv-like
-    /// messages, a `tx` / `block` / `cmpctblock` / `blocktxn` whose
+    /// messages, a `version` whose `user_agent` length exceeds
+    /// [`MAX_SUBVERSION_LENGTH`], a `tx` / `block` / `cmpctblock` / `blocktxn` whose
     /// compact-size count cannot fit in the remaining bytes, and a
     /// [`count_too_large`] message are [`NetError::MessageTooLarge`] before
     /// `consensus_decode` allocates.
@@ -155,6 +174,11 @@ impl FramedMessage {
                 if n > MAX_INV_SIZE {
                     return Err(crate::error::NetError::MessageTooLarge(n));
                 }
+            }
+        }
+        if self.is_version() {
+            if let Some(n) = version_user_agent_too_large(&self.payload) {
+                return Err(crate::error::NetError::MessageTooLarge(n));
             }
         }
         if let Some(n) = tx_family_too_large(&self.command, &self.payload) {
@@ -192,7 +216,10 @@ impl FramedMessage {
     /// Commands whose decode cost should never run on an async I/O worker.
     #[inline]
     pub fn decode_is_cpu_heavy(&self) -> bool {
-        self.is_block() || self.is_headers() || self.is_notfound()
+        self.is_block()
+            || self.is_headers()
+            || self.is_notfound()
+            || (self.is_inv_like() && self.payload.len() > INLINE_INV_BYTES)
     }
 }
 
@@ -232,6 +259,10 @@ pub const MIN_OUTPUT_BYTES: u64 = 9;
 /// Marker, flag, empty input list, empty output list, and locktime.
 #[doc(hidden)]
 pub const MIN_TX_BYTES: u64 = 12;
+/// Core's null tx: version, empty input list, flags 0, and locktime. A
+/// `cmpctblock` prefill decodes with `decode_tx_with_witness`, which reads it.
+#[doc(hidden)]
+pub const MIN_PREFILLED_TX_BYTES: u64 = 10;
 
 #[doc(hidden)]
 pub enum Bound {
@@ -449,7 +480,7 @@ pub fn walk_cmpctblock(data: &mut &[u8]) -> Bound {
     let Some(prefills) = read_compact_size(data) else {
         return Bound::Undecided;
     };
-    if exceeds(prefills, 1 + MIN_TX_BYTES, data.len()) {
+    if exceeds(prefills, 1 + MIN_PREFILLED_TX_BYTES, data.len()) {
         return Bound::TooLarge(too_large_n(prefills));
     }
     let Some(n) = usize::try_from(prefills).ok() else {
@@ -485,6 +516,12 @@ const COUNTED: [(&[u8; 12], usize, u64); 10] = [
     (b"cfcheckpt\0\0\0", 33, 32),
     (b"getblocktxn\0", 32, 1),
 ];
+
+fn version_user_agent_too_large(payload: &[u8]) -> Option<usize> {
+    let mut data = payload.get(VERSION_USER_AGENT_OFFSET..)?;
+    let n = read_compact_size(&mut data)?;
+    (n > MAX_SUBVERSION_LENGTH as u64).then(|| too_large_n(n))
+}
 
 /// `Some(count)` when an `addr`, `addrv2`, inv-like, locator, `cfheaders`,
 /// `cfcheckpt` or `getblocktxn` payload declares more items than its

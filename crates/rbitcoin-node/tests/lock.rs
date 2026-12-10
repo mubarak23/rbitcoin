@@ -9,6 +9,14 @@ fn tmp() -> PathBuf {
     p
 }
 
+#[cfg(unix)]
+#[test]
+fn exclusive_lock_flags_add_nonblock_above_exclusive() {
+    assert_eq!(libc::LOCK_EX, 2);
+    assert_eq!(libc::LOCK_NB, 4);
+    assert_eq!(exclusive_nonblock_flags(), libc::LOCK_EX + libc::LOCK_NB);
+}
+
 #[test]
 fn lock_file_does_not_follow_a_symlink() {
     let dir = tmp();

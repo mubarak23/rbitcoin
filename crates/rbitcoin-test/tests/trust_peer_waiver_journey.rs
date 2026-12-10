@@ -32,7 +32,7 @@ async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
 }
 
 fn spawn_trusting_node(dir: &Path, peer: SocketAddr) -> JourneyNode {
-    // Cargo 1.95 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.
+    // Cargo 1.99 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_journey-node"));
     cmd.arg("--datadir")
         .arg(dir)

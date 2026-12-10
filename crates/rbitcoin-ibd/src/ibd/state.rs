@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use super::peer_io::PeerSlot;
 
-/// O(1) occupancy of [`IbdWorkState`] retain structures (for `ibd: sizes`).
+/// O(1) occupancy of [`IbdWorkState`] retain structures (for the perf sample).
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct WorkStructureSizes {
     pub ordered: usize,
@@ -361,12 +361,17 @@ pub struct IbdWorkState {
     /// Best peer-advertised tip (version.start_height + learned header heights).
     pub max_peer_height: u32,
     /// Highest claim-ready / offered body height on the work path (body queue
-    /// densify + confirm offer bookkeeping; not a dual-track Class A HWM).
+    /// densify + confirm offer bookkeeping).
     pub max_ready_height: u32,
     /// Highest header height currently on the ordered work path.
     pub max_ordered_height: u32,
     pub headers_done: bool,
+    /// The hub's `--min-chain-work` floor, read when the walk publishes. The
+    /// genesis exit checks it, because a network with a floor and no
+    /// milestone anchor (Testnet4) proves a walk at genesis.
+    pub min_chain_work: Option<[u8; 32]>,
     pub empty_header_streak: u32,
+    pub(crate) empty_header_peers: HashSet<usize>,
     pub header_req_seq: u32,
     /// Rotates which peer is offered work first.
     pub assign_rot: usize,
@@ -383,6 +388,10 @@ pub struct IbdWorkState {
     pub relative_slow_last_kick_ms: u64,
     /// Process-local invalid apply marks for most-work reorg (IBD run only).
     pub reorg: IbdReorgState,
+    /// Peers the last assign left with nothing in flight while the request
+    /// window had room: it cannot fill them now. They do not count as
+    /// starved until an assign has given them work again.
+    pub unfilled: HashSet<usize>,
     /// First height ≥ path_lo densify should walk (filled prefix skip).
     pub densify_scan_lo: u32,
     /// Last Full-assign `path_lo`; drop watermark when the tip shrinks.
@@ -481,6 +490,17 @@ impl IbdWorkState {
         self.confirm_quiesce = ConfirmQuiesce::Refund;
     }
 
+    pub(crate) fn unlatch_headers_done(&mut self) {
+        self.headers_done = false;
+        self.empty_header_peers.clear();
+    }
+
+    pub(crate) fn reset_empty_headers(&mut self) {
+        self.headers_done = false;
+        self.empty_header_streak = 0;
+        self.empty_header_peers.clear();
+    }
+
     pub fn new(slots: Vec<PeerSlot>, tip_hash: Option<BlockHash>, tip_height: Option<u32>) -> Self {
         let mut known_headers = BlockHashSet::default();
         let mut hash_height = BlockHashMap::default();
@@ -516,7 +536,9 @@ impl IbdWorkState {
             max_ready_height: start_tip,
             max_ordered_height: start_tip,
             headers_done: false,
+            min_chain_work: None,
             empty_header_streak: 0,
+            empty_header_peers: HashSet::new(),
             header_req_seq: 0,
             assign_rot: 0,
             addr_cooldown: HashMap::new(),
@@ -525,6 +547,7 @@ impl IbdWorkState {
             relative_slow_suspect: None,
             relative_slow_last_kick_ms: 0,
             reorg: IbdReorgState::new(),
+            unfilled: HashSet::new(),
             densify_scan_lo: 0,
             assign_path_lo: 0,
             engine_fault_seen: HashSet::new(),
@@ -549,10 +572,6 @@ impl IbdWorkState {
         }
     }
 
-    /// Record `hash` at chain height `ht` (keeps inverse map in sync).
-    ///
-    /// Tests / reorg gather may plant a slot. Header intake uses
-    /// [`Self::try_set_path_slot`] (first-wins, prev-anchored).
     /// Hashes that left `inflight` without arriving. Densify skips forward past
     /// requested heights and never walks below `densify_scan_lo`, so move the
     /// cursor back to the lowest of them or densify will not request them again.
@@ -567,6 +586,10 @@ impl IbdWorkState {
         }
     }
 
+    /// Record `hash` at chain height `ht` (keeps inverse map in sync).
+    ///
+    /// Tests / reorg gather may plant a slot. Header intake uses
+    /// [`Self::try_set_path_slot`] (first-wins, prev-anchored).
     pub fn record_height(&mut self, hash: BlockHash, ht: u32) {
         if let Some(old) = self.hash_height.insert(hash, ht) {
             if old != ht && self.height_to_hash.get(&old) == Some(&hash) {
@@ -576,16 +599,20 @@ impl IbdWorkState {
         self.height_to_hash.insert(ht, hash);
     }
 
-    /// Admit `hash` to the work-path slot `ht` only if it chains onto the
-    /// occupant of `ht-1` (or onto the store tip for tip+1). First-wins:
-    /// a competing header never displaces a connected occupant.
-    ///
-    /// Always records `hash_height`. Returns whether the path slot was set
-    /// to `hash`.
     pub fn note_path_prev(&mut self, hash: BlockHash, prev: BlockHash) {
         self.path_prev.insert(hash, prev);
     }
 
+    /// First-wins work-path admission for `hash` at `ht`.
+    ///
+    /// The header must chain onto the occupant of `ht-1`, or onto the store
+    /// tip when `ht` is tip+1. A competing header never displaces a connected
+    /// occupant.
+    ///
+    /// `hash_height` is recorded either way. Returns true only when `hash`
+    /// is anchored at `ht` and `ht` names `hash` after the call. A failed
+    /// anchor returns false even though `hash_height` still records `hash`;
+    /// an anchored slot naming another hash also returns false.
     pub fn try_set_path_slot(
         &mut self,
         hash: BlockHash,
@@ -637,7 +664,7 @@ impl IbdWorkState {
         }
     }
 
-    /// Cheap occupancy of work-path maps/deques (for `ibd: sizes`; all O(1) lens).
+    /// Cheap occupancy of work-path maps/deques (for the perf sample; all O(1) lens).
     pub fn structure_sizes(&self) -> WorkStructureSizes {
         let peer_inflight: usize = self.slots.iter().map(|s| s.in_flight.len()).sum();
         WorkStructureSizes {

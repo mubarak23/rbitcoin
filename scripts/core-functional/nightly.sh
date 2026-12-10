@@ -17,6 +17,12 @@ cd "$ROOT"
 "$HERE/map_debuglog_test.sh"
 "$HERE/rpc_util_validateaddress.test.sh"
 "$HERE/check_inventory_test.sh"
+"$HERE/check_core_release.test.sh"
+"$HERE/create_cache.test.sh"
+"$HERE/rpc_proxy.test.sh"
+"$HERE/rpc_util_asm.test.sh"
+"$HERE/run.sh.test.sh"
+"$HERE/sync-core-fixtures.test.sh"
 python3 "$HERE/check_inventory.py" \
   --tests-dir "$ROOT/third_party/bitcoin/test/functional"
 # Warn-only: a newer Core release must not red the job.

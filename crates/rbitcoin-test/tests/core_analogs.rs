@@ -227,14 +227,8 @@ fn pin_restart_catchup_then_tip_purge(
         }
         hub.flush().expect("persist leftover pool");
         hub.set_relay_enabled(false);
-        let _ = q.confirm_stats().take_window();
         accept_and_connect_block(q.as_ref(), params, Height(h), &blk, Milestone::NONE)
             .expect("catch-up connect");
-        let w = q.confirm_stats().take_window();
-        assert_eq!(
-            w.arch_write_spend_ns, 0,
-            "Class A must not put_spend_batch; spentness is post_commit abs-meta"
-        );
         let same_coin = chain.blocks[2].txdata[0].compute_txid();
         let parent_coin = chain.blocks[4].txdata[0].compute_txid();
         assert!(

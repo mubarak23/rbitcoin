@@ -15,7 +15,7 @@ use bitcoin::{Transaction, TxOut, Weight};
 /// Minimum relay feerate: **0.1 sat/vB** = 100 sat/kvB.
 pub const MIN_RELAY_FEE_RATE_SAT_PER_KVB: u64 = 100;
 
-/// Absolute weight cap for a single transaction (4_000_000 = block weight).
+/// Core `MAX_STANDARD_TX_WEIGHT` (400_000 WU, one tenth of the block weight).
 pub const MAX_STANDARD_TX_WEIGHT: u64 = 400_000;
 
 /// `getmempoolinfo.maxdatacarriersize`: Core 32.1's default cap
@@ -102,13 +102,18 @@ pub fn meets_min_relay_fee_at(fee_sat: u64, weight: u64, sat_kvb: u64) -> bool {
     fee_sat.saturating_mul(1000) >= vsize.saturating_mul(sat_kvb)
 }
 
+/// Modified fee in satoshis (`fee_sat + fee_delta`), clamped to `[0, u64::MAX]`.
+pub fn modified_fee_sat(fee_sat: u64, fee_delta: i64) -> u64 {
+    fee_sat.saturating_add_signed(fee_delta)
+}
+
 /// Feerate in sat/kvB for diagnostics (floors).
 pub fn fee_rate_sat_per_kvb(fee_sat: u64, weight: u64) -> u64 {
     let vsize = vbytes_ceil(weight);
     if vsize == 0 {
         return 0;
     }
-    fee_sat.saturating_mul(1000) / vsize
+    ((u128::from(fee_sat) * 1000) / u128::from(vsize)).min(u128::from(u64::MAX)) as u64
 }
 
 /// Libre annex rule ([`IsAnnexStandard`](https://github.com/bitcoin/bitcoin) Libre Relay):
@@ -215,7 +220,7 @@ pub fn check_libre_fees_at(
     if (fee_sat != 0 || modified != 0) && dust_vouts(tx).next().is_some() {
         return PolicyResult::NonStandard("dust");
     }
-    let fee_sat = modified.max(0) as u64;
+    let fee_sat = modified_fee_sat(fee_sat, fee_delta);
     if !meets_min_relay_fee_at(fee_sat, weight, min_relay_sat_kvb) {
         return PolicyResult::NonStandard("min relay fee");
     }

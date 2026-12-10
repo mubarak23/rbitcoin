@@ -19,6 +19,7 @@
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
 use crate::io_session_pool::PoolEngine;
+use rbitcoin_primitives::DisjointBits;
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1207,6 +1208,8 @@ pub const KIND_MPHF_G: u8 = 15;
 pub const KIND_INDEX_BUILD: u8 = 16;
 /// Batched `sync_data` ([`crate::bulk_io::sync_data_batch`]).
 pub const KIND_BULK_FSYNC: u8 = 17;
+/// `gettxoutsetinfo` membership and live-coin reads.
+pub const KIND_TXOUTSET: u8 = 18;
 
 /// Pack `(kind, epoch, slot)` into `user_data`.
 ///
@@ -1214,7 +1217,8 @@ pub const KIND_BULK_FSYNC: u8 = 17;
 /// Used by multi-stage io_uring machines (head resolve, spend annotate, bulk).
 #[inline]
 pub fn pack_ud(kind: u8, epoch: u16, slot: u32) -> u64 {
-    ((kind as u64) << 56) | ((epoch as u64) << 40) | (slot as u64)
+    let slot_epoch = DisjointBits::place_above(u64::from(slot), u64::from(epoch), 40);
+    DisjointBits::place_above(slot_epoch, u64::from(kind), 56)
 }
 
 /// Unpack [`pack_ud`].

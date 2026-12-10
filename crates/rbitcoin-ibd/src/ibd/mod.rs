@@ -71,8 +71,8 @@ pub use assign::{assign_work_ordered, AssignDepth};
 use cadence::IbdLoopCadence;
 use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_batch, dial_blocked_addrs,
-    disconnect_relative_slow_block_peers, disconnect_stalled_block_peers, expire_addr_cooldown,
-    redial_want, release_peer_block_work,
+    dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
+    drop_banned_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -128,6 +128,84 @@ pub fn run_due_hygiene(st: &mut IbdWorkState, cadence: &mut IbdLoopCadence, now:
         st.deep_hygiene();
         cadence.mark_deep_hygiene(now);
     }
+}
+
+/// A late peer can send a second copy after another peer's block connected.
+/// Only the active chain proves that a residual body needs no more work.
+#[doc(hidden)]
+pub async fn close_received_bodies(
+    rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    hub: &Arc<ChainHub>,
+) -> bool {
+    rx.close();
+    let mut late = Vec::new();
+    // A sender can have reserved its slot without publishing the event yet.
+    // Only recv returning None proves every send that beat close has finished.
+    while let Some(event) = rx.recv().await {
+        match event {
+            PeerEvent::Dead { .. } | PeerEvent::NotFound { .. } => {}
+            PeerEvent::BlockFramed { hash, .. } => late.push(hash),
+            _ => return false,
+        }
+    }
+    if late.is_empty() {
+        return true;
+    }
+    // The published height index takes a read lock. Check it off the reactor.
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || {
+        let _region = rbitcoin_net::BlockingRegion::enter();
+        late.iter().all(|hash| hub.is_connected(hash))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// A tip read after a pong covers received bodies. Headers and outstanding
+/// getdata alone cannot hold it up, including at genesis or after a rejection.
+#[doc(hidden)]
+pub fn received_tip_idle(st: &IbdWorkState, hub: &ChainHub) -> bool {
+    match &st.confirm_feed {
+        Some(feed) => feed.tip_read_idle(|| received_tip_idle_snapshot(st, hub)),
+        None => received_tip_idle_snapshot(st, hub),
+    }
+}
+
+fn received_tip_idle_snapshot(st: &IbdWorkState, hub: &ChainHub) -> bool {
+    use bitcoin::hashes::Hash as _;
+    if st.halt.is_some() {
+        return false;
+    }
+    let next = hub.tip_height().unwrap_or(0).saturating_add(1);
+    if st.body.pending_hashes().any(|hash| {
+        st.hash_height
+            .get(hash)
+            .is_some_and(|&h| h >= next && st.is_on_path(hash, h))
+    }) {
+        return false;
+    }
+    // A pending marker can expire for re-download while its body is still
+    // queued behind a gap. Check the queue before claims that consume it.
+    if hub
+        .query
+        .block_queue_hashes_in_span(next, u32::MAX)
+        .into_iter()
+        .any(|(h, raw)| st.is_on_path(&bitcoin::BlockHash::from_byte_array(raw), h))
+        || st
+            .confirm_feed
+            .as_ref()
+            .is_some_and(|feed| feed.size_snap().1 != 0)
+    {
+        return false;
+    }
+    let Some(hash) = st.height_to_hash.get(&next) else {
+        return true;
+    };
+    !hub.query.lookup_already_taken(next)
+        && !st
+            .confirm_feed
+            .as_ref()
+            .is_some_and(|feed| feed.dropped_body(hash))
 }
 
 /// Coordinator hold of `shared`. The flag drops with the guard.
@@ -291,9 +369,6 @@ pub fn settle_disconnected_heavier_for_test(
 /// path; this only limits how many bodies we pull at once (backpressure + RAM).
 pub const DEFAULT_IBD_WINDOW: usize = 1024;
 
-/// Soft cap on `ordered` length while still requesting more headers.
-/// Keeps header sync from unbounded growth if peers never signal done; large
-/// enough for full signet / long mainnet catch-up in one run.
 /// Hard ceiling on the ordered work path (memory / hygiene bound).
 pub const MAX_ORDERED_HEADERS: usize = 500_000;
 /// Soft cap: stop **requesting** more headers once we have this many on the path.
@@ -333,7 +408,7 @@ pub const TIP_HOLE_MAX: usize = 32;
 /// not this race.
 pub const TIP_HOLE_MAX_PEERS: usize = 4;
 /// Max concurrent getdata peers for a **pre-hole** (first in-window gap after
-/// a claim-ready prefix). One extra racer vs the frozen-prefix cap of 4.
+/// a claim-ready prefix): one racer, or two when the pre-hole is raced.
 pub const PRE_HOLE_MAX_PEERS: usize = 2;
 /// Cap on IBD dial pool after getaddr learning (seeds + discovered).
 ///
@@ -567,11 +642,16 @@ pub fn publish_status_snap(
     });
 }
 
-/// Live outbound full-relay slots. A `--connect` slot is manual.
-fn full_outbound_slots(slots: &[peer_io::PeerSlot]) -> usize {
+/// Live outbound full-relay slots not already represented in the peer hub.
+#[doc(hidden)]
+pub fn full_outbound_slots(slots: &[peer_io::PeerSlot]) -> usize {
     slots
         .iter()
-        .filter(|s| s.alive && s.conn_type == rbitcoin_net::peers::PeerConnType::OutboundFullRelay)
+        .filter(|s| {
+            s.alive
+                && s.rpc_id.is_none()
+                && s.conn_type == rbitcoin_net::peers::PeerConnType::OutboundFullRelay
+        })
         .count()
 }
 
@@ -593,7 +673,15 @@ async fn sleep_unless_cancelled(delay: Duration, cancelled: impl Fn() -> bool) -
     true
 }
 
-#[allow(clippy::cognitive_complexity)] // IBD coordination: dial, confirm, headers, stall
+/// How IBD ended: the blocks it accepted, and whether it stopped because the
+/// node caught up with its peers. A cancelled run has not caught up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IbdOutcome {
+    pub accepted: u32,
+    pub caught_up: bool,
+}
+
+/// [`ibd_outcome_cancellable`], answering the accepted block count.
 pub async fn ibd_cancellable(
     hub: Arc<ChainHub>,
     magic: Magic,
@@ -603,6 +691,21 @@ pub async fn ibd_cancellable(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
 ) -> Result<u32, NetError> {
+    ibd_outcome_cancellable(hub, magic, local_addr, peers, cfg, cancel, perms)
+        .await
+        .map(|o| o.accepted)
+}
+
+#[allow(clippy::cognitive_complexity)] // IBD coordination: dial, confirm, headers, stall
+pub async fn ibd_outcome_cancellable(
+    hub: Arc<ChainHub>,
+    magic: Magic,
+    local_addr: SocketAddr,
+    peers: &[rbitcoin_net::NetAddr],
+    cfg: IbdConfig,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
+) -> Result<IbdOutcome, NetError> {
     struct IbdModeGuard(std::sync::Arc<rbitcoin_query::Query>);
     impl Drop for IbdModeGuard {
         fn drop(&mut self) {
@@ -637,12 +740,11 @@ pub async fn ibd_cancellable(
     let (body_tx, mut body_rx) = mpsc::unbounded_channel::<PeerEvent>();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<PeerEvent>();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
 
-    // Nested `ibd-net` runtime panicked on SIGINT (`Cannot drop a runtime in an
-    // async context`) when the outer select dropped this future.
     {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -678,7 +780,7 @@ pub async fn ibd_cancellable(
             initial_dial_n,
             tried.clone(),
             &alive_dial_addrs(&[], perms.as_deref()),
-            false,
+            &[],
             magic,
             local_addr,
             hub.tip_height(),
@@ -706,9 +808,28 @@ pub async fn ibd_cancellable(
                 let _ = s.cmd_tx.send(PeerCmd::Shutdown);
                 s.task.abort();
             }
-            return Ok(0);
+            return Ok(IbdOutcome {
+                accepted: 0,
+                caught_up: false,
+            });
         }
         slots.retain(|s| s.alive);
+        // A ban that landed while a dial was handshaking is not
+        // rechecked by the dial itself: drop those slots here, inside
+        // the wave, so a wave whose only success is banned dials the
+        // next wave instead of starting IBD with no peers.
+        if let Some(p) = perms.as_deref() {
+            slots.retain(|s| {
+                if p.net_banned(s.net) {
+                    warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
+                    let _ = s.cmd_tx.send(PeerCmd::Shutdown);
+                    s.task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if !slots.is_empty() {
             break slots;
         }
@@ -728,7 +849,10 @@ pub async fn ibd_cancellable(
             );
             if sleep_unless_cancelled(delay, &cancelled).await {
                 warn!("ibd: cancel during initial dial — stopping");
-                return Ok(0);
+                return Ok(IbdOutcome {
+                    accepted: 0,
+                    caught_up: false,
+                });
             }
             continue;
         }
@@ -766,6 +890,7 @@ pub async fn ibd_cancellable(
     tip_rate_tracker.push(Instant::now(), start_tip);
     let window = cfg.window;
 
+    let tip_readers = hub.register_ibd_tip_readers();
     let mut st = IbdWorkState::new(initial_slots, hub.tip_hash(), hub.tip_height());
     for hash in hub.invalid_blocks() {
         st.reorg
@@ -872,6 +997,7 @@ pub async fn ibd_cancellable(
     let mut rss_cadence = perf_log::RssCadence::default();
     let mut halt_err: Option<String> = None;
     let mut give_up: Option<&'static str> = None;
+    let mut caught_up = false;
     loop {
         if cancelled() {
             warn!("ibd: cancel requested — stopping IBD");
@@ -882,6 +1008,10 @@ pub async fn ibd_cancellable(
             tokio::task::yield_now().await;
         }
 
+        let turn_tick;
+        let refill_starved = |st: &IbdWorkState| {
+            assign::refill_starved(st, cfg.window) && hub.query.block_queue_count() < cfg.window
+        };
         let pending_redial = {
             let mut st_guard = HeldShared::lock(&shared);
             let now_cadence = Instant::now();
@@ -935,7 +1065,9 @@ pub async fn ibd_cancellable(
                 run_due_hygiene(st, &mut cadence, now_cadence);
             }
 
-            if cadence.assign_due(now_cadence, st_guard.inflight.is_empty()) {
+            let starved = refill_starved(&st_guard);
+            let assign = cadence.assign_due(now_cadence, st_guard.inflight.is_empty(), starved);
+            if assign {
                 let tip_rate_opt = tip_rate_tracker.eta_rate(now_cadence);
                 let _ = hub.query.block_queue_update_soft_pressure(tip_rate_opt);
                 let (bq_bytes, bq_count) = hub.query.block_queue_stats();
@@ -964,6 +1096,7 @@ pub async fn ibd_cancellable(
                     confirm_feed.clear(hub.tip_height().unwrap_or(0));
                 }
                 sample_peer_rates(&mut st_guard.slots, peer_io::ibd_mono_ms());
+                assign::note_unfilled(&mut st_guard, cfg.window);
                 cadence.mark_assign(now_cadence);
             }
 
@@ -1006,8 +1139,14 @@ pub async fn ibd_cancellable(
                 break;
             }
 
+            if let Some(readers) = &tip_readers {
+                readers.release_if_idle(|| {
+                    !cancelled() && body_rx.is_empty() && received_tip_idle(st, &hub)
+                });
+            }
+
             // Soft-cap `ordered_set` (not deque ghosts). Bypass only when the path is dense
-            // (sparse far-ready used to look empty forever → header flood / drain livelock).
+            // (sparse far-ready reads as empty → header flood / drain livelock).
             // Full-batch continuation still fires from apply_peer_event; this is the poll.
             let path_empty = header_path_empty(st.ordered.is_empty(), st.headers_done);
             // A block inv is not a queue-depth event. Ask on this turn, not
@@ -1037,7 +1176,7 @@ pub async fn ibd_cancellable(
                     st.header_walk.has_checkpoints(),
                 );
                 if should_unlatch_headers_done(st, hub.tip_height().unwrap_or(0)) {
-                    st.headers_done = false;
+                    st.unlatch_headers_done();
                 }
                 let tip_h = hub.tip_height().unwrap_or(0);
                 let lag = header_lag_behind_peers(st, tip_h);
@@ -1074,7 +1213,7 @@ pub async fn ibd_cancellable(
                     last_progress.elapsed(),
                     st.ordered.len()
                 );
-                st.headers_done = false;
+                st.unlatch_headers_done();
                 cadence.mark_headers(Instant::now());
                 last_progress = Instant::now();
             }
@@ -1130,6 +1269,7 @@ pub async fn ibd_cancellable(
                 cadence.mark_peer_slow(now);
             }
             st.slots.retain(|s| s.alive);
+            drop_banned_slots(st);
             if redial_handle
                 .as_ref()
                 .map(|h| h.is_finished())
@@ -1163,7 +1303,15 @@ pub async fn ibd_cancellable(
                             );
                             continue;
                         }
-                        st.max_peer_height = st.max_peer_height.max(s.peer_height);
+                        // A ban that landed while the dial was in
+                        // flight keeps the slot out now, not at the
+                        // next sweep: an installed slot takes header
+                        // and block work at once.
+                        if dial_result_banned(st.perms.as_deref(), s.net) {
+                            warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
+                            continue;
+                        }
+                        exit::note_peer_connected(st, s.peer_height, hub.tip_height().unwrap_or(0));
                         info!(
                             "ibd: peer[{}] {} connected (peer_height={})",
                             s.id, s.addr, s.peer_height
@@ -1216,7 +1364,8 @@ pub async fn ibd_cancellable(
                 let mut already = dial_blocked_addrs(&st.slots, &st.addr_cooldown, Instant::now());
                 let occupied = alive_dial_addrs(&st.slots, st.perms.as_deref());
                 let live: HashSet<_> = st.slots.iter().map(|s| s.net).collect();
-                let overlay_live = st.slots.iter().any(|s| s.alive && s.net.is_overlay());
+                let represented: Vec<_> =
+                    st.slots.iter().filter(|s| s.alive).map(|s| s.net).collect();
                 if let Some(addr) = admit_cooldown_fallback(
                     peer_sess.book(),
                     &mut already,
@@ -1247,7 +1396,7 @@ pub async fn ibd_cancellable(
                         want,
                         already,
                         &occupied,
-                        overlay_live,
+                        &represented,
                         magic,
                         local_addr,
                         tip_h,
@@ -1352,6 +1501,10 @@ pub async fn ibd_cancellable(
                 last_status = Instant::now();
             }
 
+            // A manual ban lands on IBD sessions too: hub sessions are
+            // disconnected by `ban_add`, IBD slots by this sweep.
+            drop_banned_slots(st);
+
             // Exit when the connected best chain has no remainder. Empty-EOF
             // (`headers_done`) means we do not chase advertised height (less-work
             // fork / bogus `version.start_height`). See `ibd_caught_up`.
@@ -1374,6 +1527,7 @@ pub async fn ibd_cancellable(
                     "ibd: catch-up complete tip={tip_h} max_peer_height={} max_ready={} headers_done={} — exiting IBD",
                     st.max_peer_height, st.max_ready_height, st.headers_done
                 );
+                    caught_up = true;
                     break;
                 }
             }
@@ -1386,6 +1540,7 @@ pub async fn ibd_cancellable(
                         "ibd: catch-up complete (no live peers) tip={tip_h} max_peer_height={} max_ready={} — exiting IBD",
                         st.max_peer_height, st.max_ready_height
                     );
+                        caught_up = true;
                         break;
                     }
                     AllPeersDead::GiveUpMidCatchup => {
@@ -1411,8 +1566,9 @@ pub async fn ibd_cancellable(
             if let Some(p) = st.perms.as_ref() {
                 p.set_catch_up_full_outbound(full_outbound_slots(&st.slots));
             }
+            turn_tick = IbdLoopCadence::turn_tick(refill_starved(st));
         }
-        let tick = tokio::time::sleep(Duration::from_millis(50));
+        let tick = tokio::time::sleep(turn_tick);
         tokio::pin!(tick);
         tokio::select! {
             biased;
@@ -1452,6 +1608,11 @@ pub async fn ibd_cancellable(
                     Some(confirm_feed.as_ref()),
                 );
             }
+            _ = async {
+                if let Some(readers) = &tip_readers {
+                    readers.requested().await;
+                }
+            }, if tip_readers.is_some() => {}
             _ = &mut tick => {
                 if cancelled() {
                     warn!("ibd: cancel requested — stopping IBD");
@@ -1488,9 +1649,8 @@ pub async fn ibd_cancellable(
                     halt_err = Some(msg);
                     break;
                 }
-                // Stall with an empty work path: only Ok-exit when truly caught up.
-                // Previously this bare `break` treated "no progress for 30s at tip=0
-                // while peers die" as success → node entered tip mode at height 0.
+                // Stall with an empty work path: exit only when truly caught up,
+                // so peer death at tip=0 is not success (tip mode at height 0).
                 if last_progress.elapsed() > cfg.stall
                     && st.ordered.is_empty()
                     && !best_chain_remainder(st, hub.tip_height().unwrap_or(0))
@@ -1501,6 +1661,7 @@ pub async fn ibd_cancellable(
                             "ibd: catch-up complete (stall, path empty) tip={tip_h} max_peer_height={} — exiting IBD",
                             st.max_peer_height
                         );
+                        caught_up = true;
                         break;
                     }
                     warn!(
@@ -1509,7 +1670,7 @@ pub async fn ibd_cancellable(
                         header_lag_behind_peers(st, tip_h),
                         st.slots.iter().filter(|s| s.alive).count()
                     );
-                    st.headers_done = false;
+                    st.unlatch_headers_done();
                     enqueue_header_cmd(st, HeaderCmd::Ask);
                     last_progress = Instant::now();
                 }
@@ -1529,7 +1690,10 @@ pub async fn ibd_cancellable(
         disconnect_all_peers(&mut st);
     }
     if let Some(h) = redial_handle.take() {
-        h.abort();
+        if !cancelled_exit {
+            h.abort();
+        }
+        let _ = h.await;
     }
     info!("ibd: peers disconnected in {:?}", t_teardown.elapsed());
     let _ = header_thread.join();
@@ -1542,19 +1706,16 @@ pub async fn ibd_cancellable(
         "ibd: waiting for confirm engine to stop ({:?})…",
         t_teardown.elapsed()
     );
-    let confirm_join = tokio::task::spawn_blocking(move || {
-        let _ = confirm_engine.join();
-    });
-    let mut confirm_join = confirm_join;
-    loop {
+    let mut confirm_join = tokio::task::spawn_blocking(move || confirm_engine.join().is_ok());
+    let engine_joined = loop {
         match tokio::time::timeout(Duration::from_secs(5), &mut confirm_join).await {
-            Ok(Ok(())) => {
+            Ok(Ok(joined)) => {
                 info!("ibd: confirm engine stopped ({:?})", t_teardown.elapsed());
-                break;
+                break joined;
             }
             Ok(Err(e)) => {
                 warn!("ibd: confirm join task: {e}");
-                break;
+                break false;
             }
             Err(_) => {
                 warn!(
@@ -1563,7 +1724,7 @@ pub async fn ibd_cancellable(
                 );
             }
         }
-    }
+    };
 
     let n = accepted.load(Ordering::SeqCst);
     info!(
@@ -1574,8 +1735,27 @@ pub async fn ibd_cancellable(
     if let Some(msg) = halt_err {
         return Err(NetError::Consensus(msg));
     }
+    if let Some(readers) = tip_readers {
+        // Tip-follow replaces an aborted reader gate on recoverable errors.
+        // Prove the drain even on those exits before permitting that handoff.
+        let drained = engine_joined
+            && confirm_queues.writer_joined.load(Ordering::Acquire)
+            && close_received_bodies(&mut body_rx, &hub).await
+            && received_tip_idle(&HeldShared::lock(&shared), &hub);
+        if !cancelled() {
+            if !drained {
+                return Err(NetError::IbdUndrained);
+            }
+            if give_up.is_none() {
+                readers.finish();
+            }
+        }
+    }
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
     }
-    Ok(n)
+    Ok(IbdOutcome {
+        accepted: n,
+        caught_up: caught_up && !cancelled_exit,
+    })
 }

@@ -338,9 +338,8 @@ impl QueuedHeights {
 
 /// Process-local FIFO of block payloads (append + delete-by-id).
 ///
-/// Same shape as the former on-disk queue (`id`, height, hash, header_fk,
-/// payload) but **never** writes rec files. `store_dir` is accepted for API
-/// compatibility and to optionally ignore/remove a legacy `block_queue/` dir.
+/// Never writes rec files. `store_dir` is accepted only to remove a legacy
+/// `block_queue/` dir.
 pub struct BlockQueue {
     pub next_id: AtomicU64,
     /// id → entry. A window from the oldest live id.

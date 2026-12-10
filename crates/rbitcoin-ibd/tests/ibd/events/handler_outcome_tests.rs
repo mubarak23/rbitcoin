@@ -58,6 +58,7 @@ fn peer(id: usize, peer_height: u32) -> (PeerSlot, mpsc::UnboundedReceiver<PeerC
     let (requested, solicited_bytes, solicited_ms) = rbitcoin_ibd::ibd::peer_io::solicit_track();
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),
@@ -168,48 +169,65 @@ fn empty_headers_latch_and_ask() {
     st.ordered.push_back(queued);
     st.ordered_set.insert(queued);
     st.empty_header_streak = 1;
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(!st.headers_done);
     assert!(!asked(&mut rx));
 
     let (mut st, _rx) = fresh_ask(&hub, 20, 10);
-    assert!(on_empty_headers(&mut st, &hub));
+    assert!(on_empty_headers(&mut st, &hub, 1));
     assert!(!st.headers_done);
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 2);
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(asked(&mut rx));
     assert!(!st.headers_done);
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 2);
     st.empty_header_streak = 6;
     st.inflight.insert(hash_n(23), InflightReq::new(1));
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(asked(&mut rx));
     assert!(!st.headers_done);
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 2);
     st.empty_header_streak = 7;
     st.inflight.insert(hash_n(21), InflightReq::new(1));
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(st.headers_done);
     assert!(!asked(&mut rx));
+
+    let (mut st, mut rx) = fresh_ask(&hub, 20, 2);
+    let (other, _other_rx) = peer(2, 20);
+    st.slots.push(other);
+    st.empty_header_streak = 7;
+    st.inflight.insert(hash_n(21), InflightReq::new(1));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
+    assert!(
+        !st.headers_done,
+        "one peer reaching streak 8 must not latch while another live peer never confirmed empty"
+    );
+    assert!(!asked(&mut rx));
+    assert!(!on_empty_headers(&mut st, &hub, 2));
+    assert!(
+        st.headers_done,
+        "confirming the second live peer latches at streak >= 8 and lag <= 2"
+    );
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 0);
     for i in 0..ORDERED_HEADERS_SOFT_CAP {
         st.ordered_set.insert(hash_n(1_000_000 + i as u32));
     }
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(!asked(&mut rx));
     assert!(!st.headers_done);
     st.ordered_set.insert(hash_n(2));
     st.empty_header_streak = 0;
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(!asked(&mut rx));
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 0);
     st.ordered_set.insert(hash_n(3));
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(asked(&mut rx));
 
     let (mut st, mut rx) = fresh_ask(&hub, 20, 0);
@@ -218,7 +236,7 @@ fn empty_headers_latch_and_ask() {
     }
     st.empty_header_streak = 6;
     st.inflight.insert(hash_n(22), InflightReq::new(1));
-    assert!(!on_empty_headers(&mut st, &hub));
+    assert!(!on_empty_headers(&mut st, &hub, 1));
     assert!(!st.headers_done);
     assert!(!asked(&mut rx));
     let _ = std::fs::remove_dir_all(dir);

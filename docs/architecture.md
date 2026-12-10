@@ -27,38 +27,44 @@ the linked owner docs.
                  Electrum joins   ◄────┘  Class A + SH + mempool
 ```
 
-**IBD height-ordered path (current):** peer **offers raw framed wire into the
-body queue** and notes readiness on the confirm feed; confirm **lookup** decodes,
-TipOnly-resolves, and **`take_raw` onto loadq**; **load** stamps with that
-`pres` then pins; **scripts** are pure CPU; **write** is the only Class A
-appender. Roles: [`concurrency.md`](./concurrency.md). Stage IO:
+**IBD height-ordered path (current):**
+
+1. A peer **offers raw framed wire into the body queue** and notes readiness
+   on the confirm feed.
+2. Confirm **lookup** decodes, TipOnly-resolves, and **`take_raw` onto loadq**.
+3. **Load** stamps with that `pres` then pins.
+4. **Scripts** are pure CPU.
+5. **Write** is the only Class A appender.
+
+Roles: [`concurrency.md`](./concurrency.md). Stage IO:
 [`invariants.md`](./invariants.md). RAM: [`ibd-memory.md`](./ibd-memory.md).
 
 **Invariant — Class A never leads tip:** there is no dual-track “archive Class A
 far ahead of confirmed tip.” Wire plan + Class A append + Class C tip advance
 are one confirm-write era on a clean run. A crash inside that era is the
-exception ([crash-recovery.md](./crash-recovery.md#class-a-archive)). Do not
-reintroduce plan-time “archive lead” heuristics (e.g. body
-`posix_fadvise(DONTNEED)` when body count ≫ tip) — under this path just-written
-body pages stay tip-hot. **No** ContigPark / archive-job fallback
-for unknown-height bodies (mark missing → re-getdata).
+exception ([crash-recovery.md](./crash-recovery.md#class-a-archive)).
 
-- **Storage center** is a **transaction-relational archive**, not a UTXO
-  set plus LevelDB chainstate. Class A bodies are pread/pwrite. `tx.head`
-  open-tail lookup hops a private slot table. Sealed `.fuse8` sidecars
-  are a read-only map. Packed MPHF `g` stays FdOnly.
-  IO modality: [`io-modality.md`](./io-modality.md).
+Do not reintroduce plan-time “archive lead” heuristics (e.g. body
+`posix_fadvise(DONTNEED)` when body count ≫ tip) — under this path just-written
+body pages stay tip-hot. **No** ContigPark / archive-job fallback for
+unknown-height bodies (mark missing → re-getdata).
+
+- **Storage center** is a **transaction-relational archive**, not a UTXO set
+  plus LevelDB chainstate. Class A bodies are pread/pwrite. `tx.head` open-tail
+  lookup hops a private slot table. Sealed `.fuse8` sidecars are a read-only
+  map. Packed MPHF `g` stays FdOnly. IO modality:
+  [`io-modality.md`](./io-modality.md).
 - **Consensus scripts** are verified in **pure Rust** (secp256k1 only as the
   crypto primitive via the rust-bitcoin stack — **no** `libbitcoinconsensus`
   dual-eval).
 - **Electrum** is **native** to the store (optional **scripthash** tables via
   `--sh-index`, default off), not a second process re-indexing blk files.
-  Tip-follow does **not** wait on SH materialize; Electrum and Esplora do.
-  SH tip materialize is unsorted per-shard files, then a unique sort.
-  Cold megakey pages stream into 4 KiB delta pages
-  ([`SCHEMA.md`](../SCHEMA.md)).
-  Esplora covers the mempool/electrs `/internal/*` bulk HTTP, so this
-  binary can replace electrs behind mempool.space `/api/`
+  Tip-follow does **not** wait on SH materialize; Electrum and Esplora do. SH
+  tip materialize is unsorted per-shard files, then a unique sort. Cold
+  megakey pages stream into 4 KiB delta pages ([`SCHEMA.md`](../SCHEMA.md)).
+
+  Esplora covers the mempool/electrs `/internal/*` bulk HTTP, so this binary
+  can replace electrs behind mempool.space `/api/`
   ([`COMPAT.md`](../COMPAT.md)).
 - **JSON-RPC** (optional) is a Core-class **subset** over archive + mempool —
   see [`rpc.md`](./rpc.md).
@@ -72,14 +78,14 @@ for unknown-height bodies (mark missing → re-getdata).
 | Concern | rbitcoin | Bitcoin Core (typical) |
 |---------|----------|------------------------|
 | Primary store | Class A/B/C tables. Bodies are pread/pwrite. `tx.head` open-tail lookup hops a private slot table. Sealed segments map `.fuse8` read-only. Page cache is the hot tier for bodies | `blocks/blk*.dat` + `undo` + LevelDB `chainstate` (UTXO) |
-| Historical block serve | **Reconstruct** from `txout` plus `seqsigwit`. `--prune-seqsigwit` keeps witness bytes only for the last 288 blocks ([`COMPAT.md`](../COMPAT.md)). Tip serve uses the body queue and peer wire | Serve raw blk files / undo |
+| Historical block serve | **Reconstruct** from `txout` plus `seqsigwit`. `--prune-seqsigwit` keeps witness bytes for the last `--prune-seqsigwit-keep-heights` blocks (default 288) ([`COMPAT.md`](../COMPAT.md)). Tip serve uses the body queue and peer wire | Serve raw blk files / undo |
 | Spentness | Annotations on create outputs (+ rare multi-list); no mutable UTXO set as truth | Coins view / UTXO mutations |
 | Concurrency during IBD | Fixed **roles** (one Class A appender, separate confirm pipeline); HWM publish order — **no map epochs** | More global chainstate coupling |
 | Transport | **BIP324 v2**; v1 only on a `--net-permission-bind v1@` listener for a local wallet indexer (own port, loopback or private address) | v1 + v2 |
 | Script verification | Pure Rust in-tree (`rbitcoin-consensus::script`) | libbitcoinconsensus / script interpreter in C++ |
 | Electrum | In-process and optional (`--sh-index`, default off). It can lag the tip | External (Fulcrum, ElectrumX, …) |
 | IBD vs “current” | Dedicated densify loop exits when the **connected work path** has no remainder and is at (or one chatter block from) the max peer height, or when a proved header walk has no connected peer that can extend it. Then `enter_tip_mode`. A restart whose confirmed tip is above genesis, already meets minimum chain work and `--max-tip-age` (default 24h), and whose header store has no heavier chain at any fork depth, enters tip follow without that loop. Peer-advertised height is not an input to that skip. After the switch, **relay-inhibited** is `--min-chain-work` + `--max-tip-age`. RPC `initialblockdownload` is the Core alias for that latch (not “still densifying”). The owner sentence is [`concurrency.md`](./concurrency.md). | Same header/block pipeline throughout. `IsInitialBlockDownload` latches false on min chain work + tip timestamp recency (`nMaxTipAge`). btcd and libbitcoin also latch on tip time, not an empty getdata set. |
-| Product scope | Full node plus Electrum and Esplora ([`COMPAT.md`](../COMPAT.md)). `--prune-seqsigwit` drops witness bytes outside a 288-block window. It is not Core `-prune`. No wallet and no GUI | Full Core product surface |
+| Product scope | Full node plus Electrum and Esplora ([`COMPAT.md`](../COMPAT.md)). `--prune-seqsigwit` drops witness bytes outside its keep window (default 288). It is not Core `-prune`. No wallet and no GUI | Full Core product surface |
 
 Product / wire intentional differences: [`COMPAT.md`](../COMPAT.md).
 
@@ -131,25 +137,30 @@ a LevelDB bag.
 
 The node follows the **fully valid** chain with **strictly most cumulative
 work** (Bitcoin rule). Header work only **ranks candidates**; full block
-connect decides the tip. IBD rewinds at most 1,024 blocks
-(`REWIND_MAX_DEPTH`) once the confirmed tip has proved minimum chain work.
-While that tip is still under the floor, a rewind may drop 65,536 blocks.
-Tip-follow cannot assemble a side branch that forks
-more than 288 blocks below the tip (held-body window) and does not hand
-off to the IBD rewind. Deeper reorgs are open
-([088](./external_findings/088-tip-chain-selection.md)).
-Tip-follow pending cap is **128** (`MAX_PENDING_BLOCKS`) so a ≥99-block
-divergence can still be assembled. Catch-up `getdata` is windowed to
-**16** (`MAX_SERVE_BLOCKS`) so it matches per-session reconstruct serve;
-drain continues the header path after that window connects. An inbound
-`getdata` serves until 16 bodies or 4 MiB sit in the writer queue (RAM
-cap). The rest stays on the session, which reads no new message until it
-is served, as Core `ProcessGetData` does on `fPauseSend`
-([090](./external_findings/090-getdata-serve-pause.md)). A getdata body
-and a `getblocktxn` reply each take a `serve_inflight` slot and each
-frees one; a compact tip announce is not counted. `blocktxn` is charged
-its serialized payload. Archive reconstruct for that reply runs on the
-blocking pool.
+connect decides the tip.
+
+IBD rewinds at most 1,024 blocks (`REWIND_MAX_DEPTH`) once the confirmed tip
+has proved minimum chain work. While that tip is still under the floor, a
+rewind may drop 65,536 blocks.
+
+Tip-follow cannot assemble a side branch that forks more than 288 blocks below
+the tip (held-body window), and does not hand off to the IBD rewind. Deeper
+reorgs are open ([088](./external_findings/088-tip-chain-selection.md)).
+
+Tip-follow pending cap is **128** (`MAX_PENDING_BLOCKS`), so a ≥99-block
+divergence can still be assembled.
+
+Catch-up `getdata` is windowed to **16** (`MAX_SERVE_BLOCKS`), so it matches
+per-session reconstruct serve. Drain continues the header path after that
+window connects. An inbound `getdata` serves until 16 bodies or 4 MiB sit in
+the writer queue (RAM cap). The rest stays on the session, which reads no new
+message until it is served, as Core `ProcessGetData` does on `fPauseSend`
+([090](./external_findings/090-getdata-serve-pause.md)).
+
+A getdata body and a `getblocktxn` reply each take a `serve_inflight` slot and
+each frees one; a compact tip announce is not counted. `blocktxn` is charged
+its serialized payload. Archive reconstruct for that reply runs on the blocking
+pool.
 
 ```text
 # IBD
@@ -211,7 +222,7 @@ prev — that livelocked confirm on a losing sibling tip.
 
 `tx.head/` is a **segmented keyless address table** (mixed txid → relative
 create_fk; verify on **`txid.body`**). Header hashes use `header.head`
-(`HashHead`). Scripthash uses a third shape. Which module/file:
+(`HashHead`). Scripthash uses a third shape. The module and file map is
 [`docs/heads.md`](./heads.md). Bytes: SCHEMA.
 
 ---
@@ -233,10 +244,13 @@ feature. Script verification is a pure function of `(tx, input_index, prevout)`
 after connect resolves prevouts.
 
 **Milestone (assumevalid-style):** default mainnet names block 966143
-(testnet3: block 5128859), Core 32.1 `defaultAssumeValid`, and skips **script/sig** checks only when that
-header path contains the anchor hash and this block is the path hash at
-its height. Chain work does not have to meet the floor first. An explicit
-`--milestone HEIGHT` is height-only. Signet’s default is full scripts. The flag is [`docs/operator/operations.md`](./operator/operations.md). How the skip differs from Core is [`COMPAT.md`](../COMPAT.md).
+(testnet3: block 5128859), Core 32.1 `defaultAssumeValid`. It skips
+**script/sig** checks only when that header path contains the anchor hash and
+this block is the path hash at its height. Chain work does not have to meet
+the floor first. An explicit `--milestone HEIGHT` is height-only. Signet’s
+default is full scripts. The flag is
+[`docs/operator/operations.md`](./operator/operations.md). How the skip differs
+from Core is [`COMPAT.md`](../COMPAT.md).
 
 Test matrix for rules we own: [`docs/consensus-tests.md`](./consensus-tests.md).
 Map of every owner: [`docs/README.md`](./README.md).

@@ -56,8 +56,8 @@ pub fn tmp_sidecar_path(path: &Path) -> PathBuf {
         .to_os_string();
     name.push(".tmp");
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-        _ => PathBuf::from(name),
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
     }
 }
 
@@ -263,7 +263,7 @@ pub fn fsync_parent_dir(dir: &Path) -> std::io::Result<()> {
 /// table files [`TableFile::sync_data_only`] synced, in order.
 ///
 /// Debug tests use this to check that `store/` is synced after
-/// `seqsigwit.window` exists, or that a header is synced before its name.
+/// `seqsigwit.keep` exists, or that a header is synced before its name.
 /// A release build does not record.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
@@ -472,6 +472,9 @@ pub enum GrowPolicy {
     Sparse = 3,
 }
 
+#[cfg(windows)]
+pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
 #[doc(hidden)]
 pub fn table_open_opts() -> OpenOptions {
     let mut o = OpenOptions::new();
@@ -479,7 +482,6 @@ pub fn table_open_opts() -> OpenOptions {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
         o.custom_flags(FILE_FLAG_OVERLAPPED);
     }
     o
@@ -1110,30 +1112,6 @@ impl TableFile {
         )
     }
 
-    /// Write probe: a zeroed range, in the chunks the fallback writes.
-    #[cfg(feature = "write-probe")]
-    fn probe_zero(
-        &self,
-        committed: u64,
-        offset: u64,
-        len: u64,
-    ) -> Vec<crate::write_probe::Landing> {
-        let zero = vec![0u8; len.min(1024 * 1024) as usize];
-        let mut out = Vec::new();
-        let mut at = 0u64;
-        while at < len {
-            let n = ((len - at) as usize).min(zero.len());
-            out.push(self.probe(
-                committed,
-                offset + at,
-                &zero[..n],
-                crate::write_probe::WriteKind::Payload,
-            ));
-            at += n as u64;
-        }
-        out
-    }
-
     /// Write probe: the handle that holds this file's leading header. A
     /// trailing table has none.
     #[cfg(feature = "write-probe")]
@@ -1616,46 +1594,6 @@ impl TableFile {
         Ok(())
     }
 
-    /// Punch a hole over `[offset, offset+len)`.
-    ///
-    /// A range below the committed end of a file with a live `page_guard` arm
-    /// has to be inside the pages that arm names. The committed end is the
-    /// durable header length.
-    pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), StoreError> {
-        if len == 0 {
-            return Ok(());
-        }
-        // The punch below skips `pwrite_checked`, so refuse here.
-        self.refuse_if_poisoned()?;
-        // One committed end for the whole call. A fallback chunk publishes
-        // its end, and those zeros are not a committed page the next chunk
-        // shares.
-        let committed = self.header_len_to_persist();
-        crate::page_guard::check_armed_write(&self.path, committed, offset, len)?;
-        self.ensure_capacity(offset.saturating_add(len))?;
-        // The punch changes these bytes like the fallback's writes do, so the
-        // probe records the same payload ranges.
-        #[cfg(feature = "write-probe")]
-        let _landings = self.probe_zero(committed, offset, len);
-        let file = self.file.lock().unwrap();
-        #[cfg(debug_assertions)]
-        let punched = !take_no_punch_hole(&self.path) && try_punch_hole(&file, offset, len).is_ok();
-        #[cfg(not(debug_assertions))]
-        let punched = try_punch_hole(&file, offset, len).is_ok();
-        if punched {
-            return Ok(());
-        }
-        drop(file);
-        let zero = vec![0u8; 1024 * 1024];
-        let mut written = 0u64;
-        while written < len {
-            let chunk = ((len - written) as usize).min(zero.len());
-            self.write_published(committed, offset + written, &zero[..chunk])?;
-            written += chunk as u64;
-        }
-        Ok(())
-    }
-
     /// Persist 8-byte HWM field (complete pwrite of the unit). Refused on a
     /// poisoned file; only a flush republishes there.
     #[doc(hidden)]
@@ -2098,53 +2036,6 @@ pub fn try_fallocate(file: &File, len: u64) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "fallocate unavailable",
-        ))
-    }
-}
-
-#[cfg(debug_assertions)]
-static NO_PUNCH_HOLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-/// The next [`TableFile::zero_range`] on `path` takes the zero-write
-/// fallback, as on a filesystem without hole punching.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn skip_next_punch_hole(path: &Path) {
-    NO_PUNCH_HOLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(path.to_path_buf());
-}
-
-#[cfg(debug_assertions)]
-fn take_no_punch_hole(path: &Path) -> bool {
-    let mut armed = NO_PUNCH_HOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = armed.iter().position(|p| p == path) else {
-        return false;
-    };
-    armed.remove(i);
-    true
-}
-
-#[doc(hidden)]
-pub fn try_punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        const PUNCH: i32 = 0x02 | 0x01;
-        // SAFETY: `file` is open. `PUNCH` drops `[offset, offset+len)`.
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), PUNCH, offset as i64, len as i64) };
-        if rc == 0 {
-            return Ok(());
-        }
-        Err(std::io::Error::last_os_error())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, offset, len);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "punch hole unavailable",
         ))
     }
 }

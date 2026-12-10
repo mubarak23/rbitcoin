@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Contract: fuzz runner forces nightly so rust-toolchain.toml 1.95 cannot
+# Contract: fuzz runner forces nightly so rust-toolchain.toml 1.99 cannot
 # feed cargo-fuzz (-Zsanitizer), and pins --target to rustc host so a
 # musl cargo-fuzz binary does not ASan-build musl. Does not invoke cargo-fuzz.
 set -euo pipefail

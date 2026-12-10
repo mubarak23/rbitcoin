@@ -5,7 +5,7 @@
 //! txstat.body  offset 0..32              — TableFile 16 + 16 pad
 //!              offset 32+(fk-1)×8        — 8-byte cell
 //! txstat.ovf   append-only tails          — remaining ULEB bytes when the
-//!                                          four-field stream exceeds 8 B
+//!                                          three-field stream exceeds 8 B
 //! txstat.blk   offset 32+(header_fk-1)×16 — off:u64, len:u32, n_ovf:u32
 //! ```
 //!

@@ -1,4 +1,3 @@
-//! Confirm_run unit tests (peeled from confirm_run.rs).
 use rbitcoin_consensus::{ChainParams, Milestone};
 
 use rbitcoin_query::confirm_run::{
@@ -749,7 +748,6 @@ fn tip_plus_one_after_trailing_null_heal_is_not_notfound() {
         }
     }
     assert_eq!(q.tip_height().map(|h| h.0), Some(4));
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -757,7 +755,7 @@ fn expected_bits_extending_height0_and_no_retarget() {
     use bitcoin::CompactTarget;
     use rbitcoin_primitives::Height;
     use rbitcoin_query::confirm_run::expected_bits_extending;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let gbits = expected_bits_extending(
         &q,
@@ -835,8 +833,6 @@ fn expected_bits_extending_height0_and_no_retarget() {
         txdata: vec![cb],
     };
     assert!(rbitcoin_consensus::block::check_bip34_coinbase(&block.txdata[0], 17).is_err());
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Multi-block tip-ahead assemble (i>0) calls [`expected_bits_extending`] on a
@@ -855,7 +851,7 @@ fn expected_bits_extending_uses_header_plan_when_period_start_above_tip() {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::expected_bits_extending;
     use rbitcoin_store::HeaderRecord;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::mainnet();
     let interval = params.difficulty_adjustment_interval();
     assert_eq!(interval, 2016, "mainnet difficulty interval");
@@ -910,8 +906,6 @@ fn expected_bits_extending_uses_header_plan_when_period_start_above_tip() {
     let timespan = prev_time.saturating_sub(first_rec.timestamp) as u64;
     let expect = CompactTarget::from_next_work_required(prev_bits, timespan, &params.btc);
     assert_eq!(got, expect);
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Mempool-preverified txids skip script_wave verify (tip follow).
@@ -1054,7 +1048,7 @@ fn pin_and_ensure_journey() {
     use rbitcoin_query::{ArchiveWritePlan, BatchParents};
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
 
     let missing_parent = Fk(999_999);
     let mut plan = ArchiveWritePlan::empty();
@@ -1357,8 +1351,6 @@ fn pin_and_ensure_journey() {
             && (msg.contains("ensure denserels") || msg.contains("abs incomplete")),
         "unexpected err: {msg}"
     );
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Same-batch child spend: abs from append RAM loc + packed pin, no create.loc pread.
@@ -1371,7 +1363,7 @@ fn fill_same_batch_abs_from_append_loc_ram() {
     use rbitcoin_query::BatchParents;
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x32, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -1552,8 +1544,6 @@ fn fill_same_batch_abs_from_append_loc_ram() {
         q.write_create_loc(fks[0]).is_none(),
         "drop after the last-started-at-note height finished write"
     );
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -1574,7 +1564,7 @@ fn structural_scratch_second_block_does_not_replay_first_slots() {
     use rbitcoin_query::BatchParents;
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x41, 2),
         vec![
@@ -1705,7 +1695,6 @@ fn structural_scratch_second_block_does_not_replay_first_slots() {
         scratch.slots.abs_edges[1].0,
         rbitcoin_store::spent_abs(off, 1)
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -1727,7 +1716,7 @@ fn post_commit_spend_index_off_leaves_slots_unwritten() {
     use rbitcoin_store::OutputRecord;
     use std::sync::atomic::Ordering;
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x61, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -1760,7 +1749,6 @@ fn post_commit_spend_index_off_leaves_slots_unwritten() {
         field.is_null(),
         "spend index off must not write spender meta"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Mainnet 496: lookup TipOnly already covers the child; note stamps
@@ -1774,7 +1762,7 @@ fn fill_just_written_survives_until_last_started_write() {
     use rbitcoin_query::BatchParents;
     use rbitcoin_store::OutputRecord;
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x32, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -1835,8 +1823,6 @@ fn fill_just_written_survives_until_last_started_write() {
         q.write_create_loc(fks[0]).is_none(),
         "drop when the last-started-at-note height finished write"
     );
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Mainnet 133433 unit: IBD stamp left spent unset (TipOnly miss, pin loc
@@ -1850,7 +1836,7 @@ fn fill_stamp_spent_hole_from_write_tls() {
     use rbitcoin_query::{stamp_external_parents, BatchParentIds, BatchParents, InFlight};
     use rbitcoin_store::OutputRecord;
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x32, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -1913,8 +1899,6 @@ fn fill_stamp_spent_hole_from_write_tls() {
     fill_planned_create_layout_after_commit(&q, &mut bp, &[], &[], &[], &child)
         .expect("child fill from write TLS after stamp spent hole");
     ensure_spend_abs_layouts(&bp, &child).expect("abs from write TLS");
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Write already finished: `CreatePin::set_loc` is the spent source after TLS
@@ -1928,7 +1912,7 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
     use rbitcoin_query::{stamp_external_parents, ArchiveWritePlan, InFlight};
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x41, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -2004,8 +1988,6 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
         prev_mtp: 0,
     }];
     ensure_spend_abs_layouts(&parents, &child).expect("abs from pin loc");
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// IBD skeleton miss + creates-only InFlight (no pin): identity without range
@@ -2017,7 +1999,7 @@ fn pin_creates_only_ibd_skeleton_miss_is_lookup_stage_miss() {
     use rbitcoin_query::{ArchiveWritePlan, ParentIdent};
     use rbitcoin_store::{InputRecord, OutputRecord};
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_tx = rec_tx(0x51, 1);
     q.store()
         .put_tx_full_batch_indexed(
@@ -2056,8 +2038,6 @@ fn pin_creates_only_ibd_skeleton_miss_is_lookup_stage_miss() {
         .expect_err("creates-only without range is lookup miss");
     let msg = format!("{err}");
     assert!(msg.contains("lookup stage miss"), "unexpected err: {msg}");
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Wire pin: in-flight outs shorter than need → cold miss → hard invariant.
@@ -2067,7 +2047,7 @@ fn pin_for_wire_incomplete_outs_is_invariant_error() {
     use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::ArchiveWritePlan;
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let parent_id = 77u64;
@@ -2133,7 +2113,6 @@ fn pin_for_wire_incomplete_outs_is_invariant_error() {
             && (msg.contains("wire pin") || msg.contains("lookup stage miss")),
         "unexpected err: {msg}"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// After wire pin, freeze drops ranges+txids; BatchParents keep sparse outs.
@@ -2186,7 +2165,7 @@ fn pin_takes_stamp_parent_vouts() {
     use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::ArchiveWritePlan;
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let parent_tx = TxRecord {
         txid: [0x11u8; 32],
         version: 1,
@@ -2248,7 +2227,6 @@ fn pin_takes_stamp_parent_vouts() {
     assert!(stamp.parent_vouts.is_empty(), "pin must take stamp vouts");
     assert!(parents.contains(pfk));
     assert!(parents.get_parent_out(pfk, 0).is_some());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Cross-height same-pack CreatePin must pin without cloning parent scripts.
@@ -2260,7 +2238,7 @@ fn pin_for_wire_create_pin_shares_script_bytes() {
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let script = vec![0x51u8; 4096];
     let parent_tx = TxRecord {
         txid: [0x41u8; 32],
@@ -2326,7 +2304,6 @@ fn pin_for_wire_create_pin_shares_script_bytes() {
         got, expect,
         "plan CreatePin pin must not clone OutputRecord scripts"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -2340,7 +2317,7 @@ fn write_encodes_seqsigwit_from_wire() {
     };
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
@@ -2372,7 +2349,6 @@ fn write_encodes_seqsigwit_from_wire() {
     confirm_write_phase(&q, &params, Milestone::NONE, ok.batch).expect("write encodes from wire");
     let (_tx, ins, _outs) = q.store().get_tx_full(rbitcoin_primitives::Fk(2)).unwrap();
     assert_eq!(ins[0].script_sig, script);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// C1: pin reads plan.edges; packed ins may be empty.
@@ -2383,7 +2359,7 @@ fn pin_plan_edges_without_packed_ins() {
     use rbitcoin_query::{ArchiveWritePlan, CreatePin, SpendEdge};
     use rbitcoin_store::{OutputRecord, TxRecord};
     use std::sync::Arc;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let parent_tx = TxRecord {
@@ -2437,7 +2413,6 @@ fn pin_plan_edges_without_packed_ins() {
     assert_eq!(child_edges.len(), 1);
     assert_eq!(child_edges[0].create_fk, Fk(1));
     assert!(parents.get_parent_out(Fk(1), 0).is_some());
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -2447,7 +2422,7 @@ fn pin_plan_empty_edges_is_invariant() {
     use rbitcoin_query::ArchiveWritePlan;
     use rbitcoin_store::{OutputRecord, TxRecord};
     use std::sync::Arc;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
     let pin = rbitcoin_query::CreatePinInner::records(
         TxRecord {
@@ -2471,7 +2446,6 @@ fn pin_plan_empty_edges_is_invariant() {
         msg.contains("invariant") && msg.contains("spend edges empty"),
         "unexpected err: {msg}"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Need a high vout from a multi-out parent (need-vouts only, not full n_out).
@@ -2483,7 +2457,7 @@ fn pin_sparse_need_high_vout_only() {
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let parent_tx = TxRecord {
@@ -2566,7 +2540,6 @@ fn pin_sparse_need_high_vout_only() {
         parents.get_parent_out(pfk, 1).is_none(),
         "must not pin unneeded vouts"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Range-fill this window is `PIN_NEW`, not `PIN_CACHE_BODY` / `warm.already`.
@@ -2577,7 +2550,7 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
     use rbitcoin_query::ArchiveWritePlan;
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let mk_parent = |tag: u8| {
@@ -2657,7 +2630,6 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
         w.pin_cache_body, 0,
         "range-fills must not increment already / PIN_CACHE_BODY"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Stamp-carried CreatePin outs cover a later spend. That is `PIN_CACHE_BODY`
@@ -2670,7 +2642,7 @@ fn pin_stamp_outs_is_cache_not_new() {
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
 
     let mut tid = [0u8; 32];
     tid[0] = 0x41;
@@ -2738,7 +2710,6 @@ fn pin_stamp_outs_is_cache_not_new() {
         w.pin_new, 0,
         "stamp-carried outs must count as PIN_CACHE, not PIN_NEW"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Identity-only stamp (no outs) still cold-fills by stamped range.
@@ -2749,7 +2720,7 @@ fn pin_recent_identity_without_outs_still_range_fills() {
     use rbitcoin_query::ArchiveWritePlan;
     use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let mut tid = [0u8; 32];
@@ -2821,7 +2792,6 @@ fn pin_recent_identity_without_outs_still_range_fills() {
         w.pin_cache_body, 0,
         "identity without outs must not count as PIN_CACHE"
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Store start states: S0 new Class A and S1 already-archived both confirm
@@ -2845,7 +2815,7 @@ fn store_start_states_lookup_load_confirm() {
     use rbitcoin_query::testutil::commit_class_a_block;
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.set_spend_index(true);
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
@@ -3044,8 +3014,6 @@ fn store_start_states_lookup_load_confirm() {
         Ok(_) => panic!("mixed one-shot load must fail closed"),
         Err(other) => panic!("expected mixed archived load, got {other:?}"),
     }
-
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -3057,7 +3025,7 @@ fn wire_lookup_empty_and_noncontiguous() {
     use rbitcoin_query::ConfirmError;
     use std::sync::Arc;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     match confirm_wire_lookup_stamp(&q, &params, Milestone::NONE, &[], None) {
         Err(ConfirmError::Rules(ConsensusError::BadBlock("empty confirm batch"))) => {}
@@ -3072,7 +3040,6 @@ fn wire_lookup_empty_and_noncontiguous() {
         Ok(_) => panic!("gap lookup must refuse"),
         Err(e) => panic!("gap lookup must refuse, got {e}"),
     }
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Direct write skips SH FkMap; Class A idx holds the body range.
@@ -3083,7 +3050,7 @@ fn direct_write_skips_create_pin_map_idx_without_recent() {
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
     q.set_lookup_started_hi(Some(32));
     let params = ChainParams::regtest();
@@ -3098,7 +3065,6 @@ fn direct_write_skips_create_pin_map_idx_without_recent() {
         .expect("height-1 create on idx");
     let idx = q.store().tx_body_range(fk).expect("idx after Class A");
     assert!(idx.1 > 0, "Class A body range must be on idx");
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// One-shot load and stamp+load_from_plan must produce the same batch.
@@ -3126,12 +3092,12 @@ fn one_shot_load_matches_stamp_then_load_from_plan() {
     let run = [(Height(1), b1.clone()), (Height(2), b2.clone())];
     let none = ScriptPreverified::new();
 
-    let (path_a, qa) = open_q("a");
+    let (_path_a, qa) = open_q("a");
     accept_and_connect_block(&qa, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let one_shot =
         confirm_wire_load_phase(&qa, &params, Milestone::NONE, &run, &none).expect("one-shot load");
 
-    let (path_b, qb) = open_q("b");
+    let (_path_b, qb) = open_q("b");
     accept_and_connect_block(&qb, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let arcs: Vec<_> = run
         .iter()
@@ -3206,8 +3172,6 @@ fn one_shot_load_matches_stamp_then_load_from_plan() {
     assert_eq!(pb.tx_fees.len(), pb.packed.len());
     assert_eq!(pa.tx_fees, pb.tx_fees);
     assert_eq!(pa.index_tx, pb.index_tx);
-    let _ = std::fs::remove_dir_all(&path_a);
-    let _ = std::fs::remove_dir_all(&path_b);
 }
 
 /// Post-fill abs jobs come from one `spend_abs_jobs` walk. A vout outside the
@@ -3310,7 +3274,7 @@ fn structural_run_clears_reused_scratch_between_batches() {
     use rbitcoin_store::{InputRecord, OutputRecord};
     use std::sync::Arc;
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x41, 1),
         vec![OutputRecord::unspent(1, vec![0x51])],
@@ -3440,7 +3404,6 @@ fn structural_run_clears_reused_scratch_between_batches() {
     let slots2 = run(&mut reuse);
     assert_eq!(slots2.abs_edges.len(), 1);
     assert_ne!(slots2.abs_edges[0].0, 999);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 /// Two blocks in one write: misses that share a spend page are one peek,
@@ -3465,7 +3428,7 @@ fn structural_run_reads_spend_meta_once_per_write() {
     use rbitcoin_store::{InputRecord, OutputRecord};
     use std::sync::Arc;
 
-    let (path, q) = tiny_query();
+    let (_path, q) = tiny_query();
     let parent_pin = rbitcoin_query::CreatePinInner::records(
         rec_tx(0x41, 2),
         vec![
@@ -3625,7 +3588,6 @@ fn structural_run_reads_spend_meta_once_per_write() {
         ConfirmError::Rules(ConsensusError::PrevoutSpent)
     ));
     assert_eq!(rbitcoin_store::tx_table::spend_meta_read_counts().0, 1);
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 fn assert_spindle_schedule(trace: &[&str], hdd: bool, expect_class_a: bool) {
@@ -3695,7 +3657,7 @@ fn finish_post_commit_notes_the_head_join() {
     use rbitcoin_primitives::Fk;
     use rbitcoin_query::confirm_run::finish_post_commit_hashes;
 
-    let (path, q) = tmp_query();
+    let (_path, q) = tmp_query();
     q.set_spend_index(false);
     q.store().txs.head_note_pending(&[([0x11; 32], Fk(1))]);
     let _ = q.confirm_stats().take_window();
@@ -3706,7 +3668,6 @@ fn finish_post_commit_notes_the_head_join() {
         "the retry join is drain_join, got {}",
         window.write_drain_join_ns
     );
-    let _ = std::fs::remove_dir_all(&path);
 }
 
 #[test]
@@ -3725,7 +3686,7 @@ fn datadir_hdd_submits_head_after_annotate() {
     use std::sync::Arc;
 
     for hdd in [false, true] {
-        let (path, q) = tmp_query();
+        let (_path, q) = tmp_query();
         q.store().set_datadir_hdd(hdd);
         let params = ChainParams::regtest();
         let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
@@ -3748,12 +3709,240 @@ fn datadir_hdd_submits_head_after_annotate() {
         confirm_write_phase(&q, &params, Milestone::NONE, ok.batch).expect("write");
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, true);
 
+        let _ = q.store().note_spend_annotate_pending(1);
+        finish_post_commit_hashes(&q, &[(1, [0xee; 32])]).expect("stale finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            Some(1),
+            "a stale hash must not clear spend_annotate_pending"
+        );
         let txid = b1.txdata[0].compute_txid().to_byte_array();
         q.store().txs.head_note_pending(&[(txid, Fk(2))]);
         spindle_trace_arm();
         finish_post_commit_hashes(&q, &[(1, b1.block_hash().to_byte_array())]).expect("finish");
+        assert_eq!(
+            q.store().spend_annotate_pending(),
+            None,
+            "finish_post_commit_hashes must clear spend_annotate_pending once it covers tip"
+        );
         assert_spindle_schedule(&spindle_trace_snapshot(), hdd, false);
         spindle_trace_clear();
-        let _ = std::fs::remove_dir_all(&path);
+        if !hdd {
+            assert_annotate_pending_spends_requires_active_header_txs(&q, &params, &b1);
+        }
     }
+}
+
+fn assert_annotate_pending_spends_requires_active_header_txs(
+    q: &rbitcoin_query::Query,
+    params: &ChainParams,
+    b1: &bitcoin::Block,
+) {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::chain_view::forget_height_of_hash_on_call;
+    use rbitcoin_query::confirm_run::write::{annotate_pending_spends, rewrite_spend_heights};
+    use rbitcoin_query::confirm_run::{
+        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
+        confirm_write_phase, ScriptPreverified,
+    };
+    use rbitcoin_query::ConfirmError;
+    use rbitcoin_store::{ClassCWrite, HeaderRecord, StoreError};
+    use std::sync::Arc;
+
+    let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
+    let items2 = [(Height(2), Arc::new(b2.clone()), None)];
+    let stamped2 =
+        confirm_wire_lookup_stamp(q, params, Milestone::NONE, &items2, None).expect("stamp b2");
+    let mat2 = confirm_wire_load_from_plan(
+        q,
+        params,
+        Milestone::NONE,
+        stamped2,
+        None,
+        &ScriptPreverified::new(),
+    )
+    .expect("load b2");
+    let ok2 = confirm_scripts_phase(mat2.batch).expect("scripts b2");
+
+    let _ = q.store().note_spend_annotate_pending(1);
+    forget_height_of_hash_on_call(1);
+    let stale = confirm_write_phase(q, params, Milestone::NONE, ok2.batch).unwrap_err();
+    assert!(
+        matches!(stale, ConfirmError::Store(StoreError::Stale(_))),
+        "inactive pending replay must stop confirm_write_phase with Stale: {stale}"
+    );
+    assert_eq!(
+        q.tip_height(),
+        Some(Height(1)),
+        "confirm_write_phase must not advance tip after an incomplete pending replay"
+    );
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(1),
+        "confirm_write_phase must keep the marker when pending replay skips an inactive height"
+    );
+    annotate_pending_spends(q).expect("complete replay clears");
+    assert_eq!(q.store().spend_annotate_pending(), None);
+
+    let durable_before = q.store().spend_annotated_through().unwrap();
+    forget_height_of_hash_on_call(1);
+    let skipped = rewrite_spend_heights(q, 0, 1).unwrap_err();
+    assert!(
+        skipped
+            .to_string()
+            .contains("spend replay skipped active height"),
+        "{skipped}"
+    );
+    assert_eq!(
+        q.store().spend_annotated_through().unwrap(),
+        durable_before,
+        "a skipped height must return before checkpointing or advancing the spend marker"
+    );
+
+    let (hfk1, _) = q
+        .get_header_by_hash(&b1.block_hash().to_byte_array())
+        .unwrap()
+        .expect("connected height 1 header");
+    let hdr2 = HeaderRecord {
+        prev_fk: hfk1,
+        version: b2.header.version.to_consensus(),
+        timestamp: b2.header.time,
+        bits: b2.header.bits.to_consensus(),
+        nonce: b2.header.nonce,
+        merkle_root: b2.header.merkle_root.to_byte_array(),
+        hash: b2.block_hash().to_byte_array(),
+        size: 0,
+        weight: 0,
+    };
+    let hfk2 = q
+        .ensure_header(&hdr2)
+        .expect("insert header without header_txs");
+    let write = ClassCWrite::for_test();
+    q.store()
+        .confirmed
+        .set_many(&write, &[(Height(2), hfk2)])
+        .expect("publish height 2 without header_txs");
+    let _ = q.store().note_spend_annotate_pending(2);
+    let drain_fk = q.head_drain_fk().saturating_add(1);
+    q.store()
+        .txs
+        .head_note_pending(&[([0x44; 32], rbitcoin_primitives::Fk(drain_fk))]);
+    let corrupt = annotate_pending_spends(q).unwrap_err();
+    assert!(
+        corrupt
+            .to_string()
+            .contains("spend replay missing header_txs"),
+        "{corrupt}"
+    );
+    assert_eq!(
+        q.head_drain_fk(),
+        drain_fk,
+        "a succeeded head drain must publish head_drain_fk even when annotation errors"
+    );
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(2),
+        "missing header_txs must fail closed and retain spend_annotate_pending"
+    );
+}
+
+/// A null spending fk or a null create fk is skipped. Either loc or packed
+/// length off planned is corrupt.
+#[test]
+fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::{fill_planned_create_layout_after_commit, Prepared};
+    use rbitcoin_query::BatchParents;
+    use rbitcoin_store::OutputRecord;
+
+    let (_path, q) = tiny_query();
+    let parent_pin = rbitcoin_query::CreatePinInner::records(
+        rec_tx(0x32, 1),
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    );
+    let child_pin = rbitcoin_query::CreatePinInner::records(
+        rec_tx(0x33, 1),
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    );
+    let (fks, loc) = q
+        .store()
+        .put_tx_full_batch_from_pins(
+            &[
+                (
+                    std::sync::Arc::clone(&parent_pin),
+                    vec![rbitcoin_store::InputRecord::coinbase(
+                        u32::MAX,
+                        vec![0x01],
+                        vec![],
+                    )],
+                ),
+                (
+                    std::sync::Arc::clone(&child_pin),
+                    vec![rbitcoin_store::InputRecord::coinbase(
+                        u32::MAX,
+                        vec![0x02],
+                        vec![],
+                    )],
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+    let packed = [std::sync::Arc::clone(&parent_pin), child_pin];
+    let loc_ok = loc.clone();
+    let prep = |spends| Prepared {
+        height: Height(1),
+        header_fk: Fk(1),
+        tx_fks: fks.clone(),
+        jobs: vec![],
+        spends,
+        fees: 0,
+        check_scripts: false,
+        time: 1,
+        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        hash: [7u8; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    };
+
+    let null_sfk = [prep(vec![([0x32u8; 32], 0, Fk::NULL, fks[0], 0)])];
+    let mut bp = BatchParents::new();
+    fill_planned_create_layout_after_commit(&q, &mut bp, &fks, &loc_ok, &packed, &null_sfk)
+        .expect("null spending fk is skipped");
+    assert!(!bp.has_abs_layout(fks[0]));
+
+    let null_cfk = [prep(vec![([0x32u8; 32], 0, fks[1], Fk::NULL, 0)])];
+    let mut bp = BatchParents::new();
+    fill_planned_create_layout_after_commit(&q, &mut bp, &fks, &loc_ok, &packed, &null_cfk)
+        .expect("null create fk is skipped");
+    assert!(!bp.has_abs_layout(fks[0]));
+
+    let real = [prep(vec![([0x32u8; 32], 0, fks[1], fks[0], 0)])];
+    let err = fill_planned_create_layout_after_commit(
+        &q,
+        &mut BatchParents::new(),
+        &fks,
+        &loc_ok[..1],
+        &packed,
+        &real,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("invariant: append loc length"),
+        "{err}"
+    );
+    let err = fill_planned_create_layout_after_commit(
+        &q,
+        &mut BatchParents::new(),
+        &fks,
+        &loc_ok,
+        &packed[..1],
+        &real,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("invariant: append loc length"),
+        "{err}"
+    );
 }

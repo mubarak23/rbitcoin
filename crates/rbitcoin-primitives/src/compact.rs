@@ -13,19 +13,6 @@ impl fmt::Display for PackError {
 
 impl std::error::Error for PackError {}
 
-#[inline]
-pub fn compact_size_len(n: u64) -> usize {
-    if n < 253 {
-        1
-    } else if n <= u16::MAX as u64 {
-        3
-    } else if n <= u32::MAX as u64 {
-        5
-    } else {
-        9
-    }
-}
-
 pub fn write_compact_size(out: &mut Vec<u8>, n: u64) {
     if n < 253 {
         out.push(n as u8);

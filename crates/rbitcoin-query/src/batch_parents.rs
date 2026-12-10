@@ -546,7 +546,7 @@ impl SharedParentPin {
         });
     }
 
-    #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
+    #[allow(clippy::type_complexity)] // widened (live outs, checked) travels as one pair
     /// Single-snap apply for free-pin Occupied path: outs widen and/or layout
     /// merge, one publish per half (a no-op keeps that half's `Arc`).
     #[doc(hidden)]
@@ -933,8 +933,10 @@ impl BatchParents {
         }
         let sparse = sparse_spender_rels(dense_rels, &need_for_sparse);
         e.publish_layout(|cur| {
-            if cur.body_range == Some(body_range) && cur.already_covers(Some(body_range), &sparse) {
-                return None;
+            if cur.body_range == Some(body_range) {
+                if cur.already_covers(Some(body_range), &sparse) {
+                    return None;
+                }
             }
             Some(cur.compose_write(body_range, &sparse))
         });
@@ -983,10 +985,10 @@ impl BatchParents {
             self.invalidate_sticky(id);
         }
         e.publish_layout(|cur| {
-            if cur.body_range == Some(body_range)
-                && cur.already_covers(Some(body_range), &sparse_rels)
-            {
-                return None;
+            if cur.body_range == Some(body_range) {
+                if cur.already_covers(Some(body_range), &sparse_rels) {
+                    return None;
+                }
             }
             Some(cur.compose_write(body_range, &sparse_rels))
         });
@@ -1127,7 +1129,7 @@ impl BatchParents {
         }
     }
 
-    #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
+    #[allow(clippy::type_complexity)] // returned row is (tx, live outs, covered)
     pub fn get_parent_outs_needed(
         &self,
         fk: Fk,

@@ -427,17 +427,20 @@ async fn asks_during_an_outage_do_not_push_the_reconnect_back() {
     keeper.add_p2p_onion(&dir, p2p_bind(), 18444).await.unwrap();
     tor.restart_with_new_cookie(2);
     wait_for("Tor goes away", || peers.announced_p2p_onion().is_none()).await;
-    for _ in 0..20 {
+    // An ask every 10ms keeps coming until the reconnect lands. If an ask
+    // pushed the 50ms reconnect back, it would not land within the second.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while tor.sessions() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reconnect is due 50ms after the drop, whatever is asked meanwhile"
+        );
         keeper
             .add_named_onion(&dir, "electrum", wallet_bind(), Box::new(|_| {}))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        tor.sessions() >= 2,
-        "the reconnect is due 50ms after the drop, whatever is asked meanwhile"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -454,4 +457,33 @@ fn reconnect_waits_grow_like_core() {
         wait = next_reconnect_wait(wait);
     }
     assert_eq!(wait, RECONNECT_MAX);
+}
+
+/// Neighborhood of cookie hex and AUTHENTICATE quoting. A live Tor
+/// control session already calls both.
+#[test]
+fn hex32_and_escape_quoted_neighborhood() {
+    use rbitcoin_node::tor_control::{escape_quoted, hex32};
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let mixed = "0123456789Abcdef0123456789aBcdef0123456789abCdef0123456789abcDef";
+    assert_eq!(
+        hex32(lower, "nonce").unwrap(),
+        hex32(upper, "nonce").unwrap()
+    );
+    assert_eq!(
+        hex32(lower, "nonce").unwrap(),
+        hex32(mixed, "nonce").unwrap()
+    );
+    let a = hex32(
+        "A00000000000000000000000000000000000000000000000000000000000000a",
+        "nonce",
+    )
+    .unwrap();
+    assert_eq!(a[0], 0xa0);
+    assert_eq!(a[31], 0x0a);
+    let both = hex32(&"ff".repeat(32), "nonce").unwrap();
+    assert!(both.iter().all(|b| *b == 0xff));
+    assert_eq!(escape_quoted(r#"pw"x\y"#), r#"pw\"x\\y"#);
+    assert_eq!(escape_quoted("plain"), "plain");
 }

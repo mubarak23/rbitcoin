@@ -394,10 +394,7 @@ fn modified_merkle_odd_leaf_count() {
     // by cloning block with an extra empty-ish tx for merkle shape.
     let cb = block.txdata[0].clone();
     let root = modified_merkle_root(&cb, &block).unwrap();
-    assert_ne!(root.to_byte_array(), [0u8; 32]);
-    if block.txdata.len() > 1 {
-        assert_ne!(root.to_byte_array(), cb.compute_txid().to_byte_array());
-    }
+    assert_eq!(Some(root), block.compute_merkle_root());
     // Odd: only coinbase
     let solo = Block {
         header: block.header,
@@ -547,6 +544,6 @@ fn modified_merkle_three_leaves() {
         txdata: vec![cb.clone(), dummy(1), dummy(2)],
     };
     let root = modified_merkle_root(&cb, &multi).unwrap();
-    assert_ne!(root.to_byte_array(), cb.compute_txid().to_byte_array());
+    assert_eq!(Some(root), multi.compute_merkle_root());
     let _ = cb;
 }

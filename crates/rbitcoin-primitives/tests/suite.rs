@@ -1,5 +1,6 @@
 mod array_le;
 mod compact;
+mod disjoint_bits;
 mod heap_bytes;
 mod hex;
 mod loc_simd;
@@ -8,3 +9,4 @@ mod merkle;
 mod root;
 mod script_sigops;
 mod scriptnum;
+mod sha256;

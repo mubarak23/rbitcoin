@@ -158,8 +158,9 @@ async fn run_unix(
     (handle, sock)
 }
 
-/// `maxfeerate` rejects a fee over the cap, allows zero and 1 BTC/kvB, and
-/// rejects a negative rate.
+/// `maxfeerate` rejects a fee over the cap, allows zero and a cap just under
+/// 1 BTC/kvB, and refuses a negative rate. 1 BTC/kvB is bitcoind's refusal,
+/// relayed as mempool/electrs relays it.
 async fn maxfeerate_query_cases(sock: &std::path::Path, body: &[u8]) {
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.00000001", body).await;
     assert_eq!(st, 200, "{resp}");
@@ -173,10 +174,16 @@ async fn maxfeerate_query_cases(sock: &std::path::Path, body: &[u8]) {
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=-1", body).await;
     assert_eq!(st, 400, "{resp}");
     assert!(resp.contains("Invalid maxfeerate"), "{resp}");
-    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=1", body).await;
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.99999999", body).await;
     assert_eq!(st, 200, "{resp}");
     let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
     assert_eq!(arr[0]["allowed"], true, "{resp}");
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=1", body).await;
+    assert_eq!(st, 400, "{resp}");
+    assert_eq!(
+        resp,
+        r#"testmempoolaccept RPC error: {"code":-8,"message":"Fee rates larger than or equal to 1BTC/kvB are not accepted"}"#
+    );
 }
 
 /// Two or more `/txs/test` items are one package: a child sees its parent,
@@ -230,7 +237,7 @@ async fn test_count_refusals(sock: &std::path::Path, hex: &str) {
     );
 }
 
-/// `/txs/test` dry-runs; `POST /tx` admits. `GET /broadcast` is gone.
+/// `/txs/test` dry-runs; `POST /tx` admits. `GET /broadcast` answers 404.
 async fn test_then_broadcast(sock: &std::path::Path, pad: &Pad, txs: &[Transaction]) {
     use bitcoin::consensus::encode::serialize_hex;
 
@@ -900,8 +907,66 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
     assert_eq!(st, 200, "{resp}");
     let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let vsize = weight.div_ceil(4);
+    let rate_btc = |sat: u64| ((sat * 1000 / vsize) as f64) / 100_000_000.0;
     assert_eq!(arr[0]["allowed"], true, "{resp}");
-    assert_eq!(arr[0]["vsize"].as_u64(), Some(weight.div_ceil(4)), "{resp}");
+    assert_eq!(arr[0]["vsize"].as_u64(), Some(vsize), "{resp}");
+    assert_eq!(
+        arr[0]["fees"]["base"],
+        json!(1_000f64 / 100_000_000.0),
+        "{resp}"
+    );
+    assert_eq!(
+        arr[0]["fees"]["effective-feerate"],
+        json!(rate_btc(1_000)),
+        "{resp}"
+    );
+
+    let child_id = child.compute_txid();
+    pad.hub.prioritise_tx(child_id, 50_000);
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.001", &body).await;
+    assert_eq!(st, 200, "{resp}");
+    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        arr[0]["allowed"], true,
+        "maxfeerate checks base fee: {resp}"
+    );
+    assert_eq!(
+        arr[0]["fees"]["base"],
+        json!(1_000f64 / 100_000_000.0),
+        "{resp}"
+    );
+    assert_eq!(
+        arr[0]["fees"]["effective-feerate"],
+        json!(rate_btc(51_000)),
+        "{resp}"
+    );
+
+    pad.hub.prioritise_tx(child_id, -50_900);
+    let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
+    assert_eq!(st, 200, "{resp}");
+    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(arr[0]["allowed"], true, "{resp}");
+    assert_eq!(
+        arr[0]["fees"]["base"],
+        json!(1_000f64 / 100_000_000.0),
+        "{resp}"
+    );
+    assert_eq!(
+        arr[0]["fees"]["effective-feerate"],
+        json!(rate_btc(100)),
+        "{resp}"
+    );
+
+    let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.00005", &body).await;
+    assert_eq!(st, 200, "{resp}");
+    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        arr[0]["allowed"], false,
+        "maxfeerate checks base fee: {resp}"
+    );
+    assert_eq!(arr[0]["reject-reason"], "max-fee-exceeded", "{resp}");
+    pad.hub.prioritise_tx(child_id, 900);
 }
 
 /// mempool.space's backend on the group-restricted socket: it tests and

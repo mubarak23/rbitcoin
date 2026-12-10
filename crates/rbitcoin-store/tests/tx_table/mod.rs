@@ -1,4 +1,4 @@
-//! Tx table unit tests (peeled).
+//! Tx table unit tests.
 mod publish;
 
 use rbitcoin_primitives::{read_uleb128, write_uleb128, Fk};
@@ -20,6 +20,16 @@ use rbitcoin_store::compact::{
 use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::tx_table::*;
 use std::io::{Seek, Write};
+
+#[test]
+fn pack_spent_field_keeps_vin_above_the_fk() {
+    let packed = pack_spent_field(Fk(0x11_22_33), 0x0102).unwrap();
+    assert_eq!(packed, 0x11_22_33 + (0x0102u64 << 40));
+    assert_eq!(
+        unpack_spent_field(packed).unwrap(),
+        (Fk(0x11_22_33), 0x0102)
+    );
+}
 
 fn tempfile_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -1568,7 +1578,6 @@ fn denserels_layout_exact_matches_encode_decode_shapes() {
                         create_fk: Fk(99),
                         vout: 300,
                     },
-                    // compact size 3 bytes
                     sequence: u32::MAX,
                     script_sig: vec![],
                     witness: vec![],
@@ -1584,24 +1593,6 @@ fn denserels_layout_exact_matches_encode_decode_shapes() {
     for (tx, inputs, outputs) in cases {
         assert_eq!(inputs.len() as u32, tx.input_count);
         assert_eq!(outputs.len() as u32, tx.output_count);
-        for i in &inputs {
-            let mut buf = Vec::new();
-            i.encode_into(&mut buf);
-            assert_eq!(
-                i.encoded_len_exact(),
-                buf.len(),
-                "input exact len vs encode"
-            );
-        }
-        for o in &outputs {
-            let mut buf = Vec::new();
-            o.encode_into(&mut buf);
-            assert_eq!(
-                o.encoded_len_exact(),
-                buf.len(),
-                "output exact len vs encode"
-            );
-        }
         let mut raw = Vec::new();
         encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
         let (_, _, decode_rels) =
@@ -2608,7 +2599,6 @@ fn output_1btc_uses_exp_nibble_and_uleb_mantissa() {
     assert_eq!(enc.len(), 2);
     assert_eq!(OutputRecord::decode(&enc).unwrap().value, 100_000_000);
     assert_eq!(OutputRecord::skip_at(&enc).unwrap(), enc.len());
-    assert_eq!(rec.encoded_len_exact(), enc.len());
 }
 
 #[test]
@@ -2649,7 +2639,6 @@ fn output_live_utxo_mantissa_stays_one_byte() {
         assert_eq!(enc[1], mantissa, "{sats}");
         assert_eq!(enc.len(), 2, "{sats}");
         assert_eq!(OutputRecord::decode(&enc).unwrap().value, sats);
-        assert_eq!(rec.encoded_len_exact(), enc.len());
     }
 }
 
@@ -2866,6 +2855,20 @@ fn short_or_truncated_packed_body_rejected() {
         decode_packed_tx_outs_with_spender_rels(&raw, 1),
         Err(StoreError::Corrupt(_))
     ));
+    let mut irun = Vec::new();
+    encode_input_run_secret(
+        &[InputRecord::coinbase(u32::MAX, vec![], vec![])],
+        &mut irun,
+        None,
+    );
+    assert!(matches!(
+        decode_seqsigwit_secret(&irun, u32::MAX, None),
+        Err(StoreError::Corrupt("seqsigwit input count past payload"))
+    ));
+    assert!(matches!(
+        scan_seqsigwit_prevouts(&irun, u32::MAX),
+        Err(StoreError::Corrupt("seqsigwit input count past payload"))
+    ));
 }
 
 #[test]
@@ -2980,7 +2983,6 @@ fn packed_encode_decode_flags_and_error_arms() {
             InputRecord::decode_prevout_at(&e),
             Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
         ));
-        assert_eq!(r.encoded_len_exact(), e.len());
         let _ = r.encoded_len();
     }
     assert!(matches!(
@@ -4409,6 +4411,94 @@ fn open_tail_snapshot_generation_and_zero_rebuilds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn numbered_txs(from: u64, to: u64) -> Vec<TxRecord> {
+    (from..=to)
+        .map(|i| {
+            let mut txid = [0u8; 32];
+            txid[0] = i as u8;
+            TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 0,
+                output_count: 0,
+            }
+        })
+        .collect()
+}
+
+fn assert_finds(t: &TxTable, n: u64, what: &str) {
+    for i in 1..=n {
+        let mut txid = [0u8; 32];
+        txid[0] = i as u8;
+        assert_eq!(
+            t.probe_body_match_fk(&txid).unwrap(),
+            Some(Fk(i)),
+            "{what} fk={i}"
+        );
+    }
+}
+
+/// A kill before the first roll or flush reopens the first segment as a tail
+/// to refill in RAM, not as a lost head to seal again from Class A.
+#[test]
+fn kill_in_the_first_segment_reopens_a_tail() {
+    let dir = tempfile_dir("head-first-kill");
+    let copy = tempfile_dir("head-first-kill-copy");
+    {
+        let t = create_tiny(&dir);
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(1, 8)), true)
+            .unwrap();
+        copy_tree(&dir, &copy);
+    }
+    let t = TxTable::open_tiny(&copy).unwrap();
+    assert_eq!(t.head.sealed_segment_count(), 0, "open sealed a lost head");
+    assert_finds(&t, 8, "refilled tail");
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&copy);
+}
+
+/// A snapshot that runs out of space keeps the last good image, and the
+/// next open still starts: it refills the tail past that image and cannot
+/// write a snapshot either (issue 2370).
+#[test]
+fn full_disk_snapshot_keeps_the_old_image_and_open_still_starts() {
+    use rbitcoin_store::address_head::{clear_snapshot_full, set_snapshot_full};
+    let dir = tempfile_dir("head-snap-full");
+    let oa = dir.join("tx.head").join("000000");
+    {
+        let t = create_tiny(&dir);
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(1, 4)), true)
+            .unwrap();
+        t.flush_head().unwrap();
+        let good = std::fs::read(&oa).unwrap();
+        t.put_full_batch_indexed(&meta_only_items(&numbered_txs(5, 8)), true)
+            .unwrap();
+        set_snapshot_full(&oa);
+        assert!(t.flush_head().is_err(), "a full disk fails the snapshot");
+        assert!(std::fs::read(&oa).unwrap() == good, "the old image stays");
+        assert!(!rbitcoin_store::file::tmp_sidecar_path(&oa).exists());
+    }
+    // Drop's snapshot failed too, and wrote no `meta` past the kept image.
+    let (_, descs) = rbitcoin_store::segmented_head::read_meta(&dir).unwrap();
+    assert_eq!(descs[0].count, 4, "meta left the kept image behind");
+    {
+        let t = TxTable::open_tiny(&dir).expect("open refills the tail on a full disk");
+        assert_finds(&t, 8, "refilled tail");
+        clear_snapshot_full(&oa);
+        t.flush_head().unwrap();
+    }
+    let t = TxTable::open_tiny(&dir).unwrap();
+    assert_eq!(
+        t.head.open_tail_rebuild_from().unwrap(),
+        None,
+        "snapshot loads"
+    );
+    assert_finds(&t, 8, "loaded snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A tail persisted at `max_keys` with no image must refill and open.
 /// Rolling first rejects every fk in the old span.
 #[test]
@@ -5486,4 +5576,97 @@ fn a_populated_store_without_its_spend_delta_refuses_open() {
         .expect("a lost delta refuses");
     assert!(err.to_string().contains("wipe datadir"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `n_out` outputs on one create, as an integration test row.
+fn n_out_batch(txid_byte: u8, n_out: u16) -> Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> {
+    let mut txid = [0u8; 32];
+    txid[0] = txid_byte;
+    vec![(
+        TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: u32::from(n_out),
+        },
+        vec![InputRecord::coinbase(u32::MAX, vec![txid_byte], vec![])],
+        vec![OutputRecord::unspent(50, vec![0x51]); n_out as usize],
+    )]
+}
+
+fn two_out_batch(txid_byte: u8) -> Vec<(TxRecord, Vec<InputRecord>, Vec<OutputRecord>)> {
+    n_out_batch(txid_byte, 2)
+}
+
+/// A note over a page a fold wrote stays in the base run and is applied
+/// afterwards.
+#[cfg(unix)]
+#[test]
+fn a_txoutset_override_does_not_split_the_base_run() {
+    let dir = tempfile_dir("txoutset-base");
+    let t = create_tiny(&dir);
+    // Page 0 never folds, and a page past the published end is a record
+    // over zeroes. Keep the target on a whole page 1.
+    let fks = t.put_full_batch_indexed(&coinbases(1100), true).unwrap();
+    let (off, _) = t.spent_range(fks[601]).unwrap();
+    // One slot on the page is spent, so open adopts the page as a base.
+    as_an_older_schema_body(&dir, t, off, encode_spent_slot(0, Fk(7), 0).unwrap());
+    let t = TxTable::open_tiny(&dir).unwrap();
+    let s = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
+    let fk = fks[600];
+    let pair = t.create_loc.range_batch(&[fk]).unwrap()[0].unwrap();
+    let abs = spent_abs(pair.spent.0, 0);
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(99), 0)], &[known])
+        .unwrap();
+    let holes = t.txoutset_missing_slots(&[pair]).unwrap();
+    assert_eq!(holes.missing.len(), 1, "{holes:?}");
+    assert_eq!(
+        holes.overrides,
+        vec![(0, 0, encode_spent_slot(0, Fk(99), 0).unwrap())]
+    );
+    drop(t);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second spender on one slot is reported as multi, so the scan defers it.
+#[test]
+fn a_txoutset_slot_can_report_a_multi_spender() {
+    let dir = tempfile_dir("txoutset-multi");
+    let t = create_tiny(&dir);
+    let fk = t
+        .put_full_batch_indexed(&two_out_batch(0x22), true)
+        .unwrap()[0];
+    let pair = t.create_loc.range_batch(&[fk]).unwrap()[0].unwrap();
+    let s = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
+    let abs = spent_abs(pair.spent.0, 0);
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(7), 0)], &[known])
+        .unwrap();
+    let known = t.get_spender_meta_at_abs_batch(&[abs]).unwrap()[0].unwrap();
+    t.put_spend_batch_by_abs_meta_known(&s, &[(abs, fk, 0, Fk(8), 0)], &[known])
+        .unwrap();
+    let holes = t.txoutset_missing_slots(&[pair]).unwrap();
+    assert!(holes.slots[0][0].0, "{holes:?}");
+    assert!(!holes.slots[0][0].1.is_null(), "{holes:?}");
+    drop(t);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cancelled scan stops before it opens a chunk and reports the cooperative
+/// error, so the HTTP caller can release its store permit.
+#[test]
+fn a_cancelled_txoutset_scan_returns_cancelled() {
+    use rbitcoin_store::error::StoreError;
+    use std::sync::atomic::AtomicBool;
+
+    let (_dir, store) = rbitcoin_store::testutil::tiny_store();
+    let cancel = AtomicBool::new(true);
+    let err = store
+        .for_each_live_create_at_cancellable(1, 1, None, &cancel, |_| Ok(()))
+        .expect_err("cancel flag was set");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
 }

@@ -1,5 +1,5 @@
 # Nightly (~10 min) and weekly (~1h) libFuzzer. Not a required PR check.
-# Product rustc stays 1.95; this job uses nightly only to drive cargo-fuzz.
+# Product rustc stays 1.99; this job uses nightly only to drive cargo-fuzz.
 #
 # Single cron: Sunday uses fuzz-run.sh default 3600s; other days 600s.
 # workflow_dispatch.inputs.duration overrides when set.
@@ -75,7 +75,7 @@ jobs:
           ./scripts/fuzz-clang.sh
           clang --version
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-fuzz@0.13.2
 
@@ -87,6 +87,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: fuzz-${{ matrix.bin }}
           workspaces: "fuzz -> fuzz/target"
 

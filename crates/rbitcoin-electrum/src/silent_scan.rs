@@ -59,7 +59,8 @@ pub fn parse_sub(
             (from, Some(to))
         }
         None | Some(Value::Null) => (0, None),
-        // Read as 0, a start that is not a height would scan from genesis.
+        // Refuse rather than read as 0: a start that is neither a height nor a
+        // time would scan from genesis.
         Some(other) => {
             let start = match other {
                 Value::Number(n) => n.as_u64(),

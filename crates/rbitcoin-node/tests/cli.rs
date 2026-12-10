@@ -129,6 +129,7 @@ fn operator_conf_and_argv() {
         "--alert-notify",
         "--startup-notify",
         "--test-activation-height",
+        "--version-bits-params",
         "--regtest-pow-bits",
         "--regtest-block-time",
         "--regtest-retarget-interval",
@@ -148,6 +149,7 @@ fn operator_conf_and_argv() {
         "--sh-index",
         "--block-filter-index",
         "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
         "--datadir-hdd",
         "--prune-seqsigwit-ram-threshold-bytes",
         "--sp-tweaks",
@@ -483,6 +485,21 @@ fn operator_conf_and_argv() {
     ]);
     assert!(pruned.prune_seqsigwit);
     assert_eq!(pruned.prune_seqsigwit_ram_threshold_bytes, 4096);
+    assert_eq!(
+        pruned.prune_seqsigwit_keep_heights,
+        rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS
+    );
+    let wider = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=576"]);
+    assert_eq!(wider.prune_seqsigwit_keep_heights, 576);
+    match operator_config_from_args(
+        ["rbitcoin-node", "--prune-seqsigwit-keep-heights=287"],
+        &NodeEnv::default(),
+    ) {
+        Err(code) => assert_exit(code, ExitCode::from(2)),
+        Ok(other) => panic!("keep heights below the floor assembled: {other:?}"),
+    }
+    let high = ready_config(["rbitcoin-node", "--prune-seqsigwit-keep-heights=20161"]);
+    assert_eq!(high.prune_seqsigwit_keep_heights, 20161);
     assert!(!ready_config(["rbitcoin-node"]).datadir_hdd);
     assert!(ready_config(["rbitcoin-node", "--datadir-hdd"]).datadir_hdd);
     let mut hdd_conf = NodeConfig::default();
@@ -614,6 +631,83 @@ fn operator_conf_and_argv() {
             Err(code) => assert_exit(code, ExitCode::from(2)),
             Ok(other) => panic!("{bad} assembled: {other:?}"),
         }
+    }
+
+    // `--help` is taken before parse_cli_flag; `--help=1` is the cell that
+    // chain sees. Conf connect stays when a later CLI flag is not --connect.
+    for flag in ["--help=1", "--smoke=1", "--version=1"] {
+        match operator_config_from_args(["rbitcoin-node", flag], &NodeEnv::default()) {
+            Err(code) => assert_exit(code, ExitCode::from(2)),
+            Ok(other) => panic!("{flag} assembled: {other:?}"),
+        }
+    }
+    let dir = rbitcoin_store::testutil::TempDir::labeled("node-cli-replace").unwrap();
+    let conf = dir.path.join("replace.conf");
+    std::fs::write(
+        &conf,
+        "connect=127.0.0.1:18445\n\
+         seed_node=127.0.0.1:8333\n\
+         listen=127.0.0.1:18444\n",
+    )
+    .unwrap();
+    let kept = ready_config([
+        "rbitcoin-node",
+        "--conf",
+        conf.to_str().unwrap(),
+        "--sh-index",
+    ]);
+    assert_eq!(
+        kept.listen.connect.len(),
+        1,
+        "file connect survives --sh-index"
+    );
+    assert_eq!(kept.listen.seednodes, vec!["127.0.0.1:8333".to_string()]);
+    assert!(matches!(kept.listen.p2p, P2pListen::Socket(_)));
+    let replaced = ready_config([
+        "rbitcoin-node",
+        "--conf",
+        conf.to_str().unwrap(),
+        "--connect=127.0.0.1:18446",
+        "--connect=127.0.0.1:18447",
+        "--seed-node=127.0.0.1:8334",
+        "--seed-node=127.0.0.1:8335",
+        "--listen=127.0.0.1:18448",
+        "--listen=127.0.0.1:18449",
+    ]);
+    assert_eq!(replaced.listen.connect.len(), 2);
+    assert!(!replaced
+        .listen
+        .connect
+        .iter()
+        .any(|a| a.to_string() == "127.0.0.1:18445"));
+    assert_eq!(
+        replaced.listen.seednodes,
+        vec!["127.0.0.1:8334".to_string(), "127.0.0.1:8335".to_string()]
+    );
+    assert_eq!(
+        replaced.listen.p2p,
+        P2pListen::Socket("127.0.0.1:18448".parse().unwrap())
+    );
+    assert_eq!(
+        replaced.listen.p2p_extra,
+        ["127.0.0.1:18449".parse().unwrap()]
+    );
+}
+
+/// Neighborhood of `parse_cli_flag`'s meta-flag OR chain. `--conf=1` and
+/// `--log_level=1` never reach that function through argv assembly.
+#[test]
+fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
+    for flag in [
+        "--smoke=1",
+        "--help=1",
+        "--version=1",
+        "--conf=1",
+        "--log_level=1",
+    ] {
+        let args = [OsString::from("rbitcoin-node"), OsString::from(flag)];
+        let mut i = 1;
+        assert!(parse_cli_flag(&args, &mut i, flag).is_err(), "{flag}");
     }
 }
 
@@ -1071,7 +1165,7 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
         q.pruneheight()
     );
     assert!(
-        dir.path().join("seqsigwit.window/1.bin").is_file(),
+        dir.path().join("seqsigwit.keep/1.ssw").is_file(),
         "the height startup would drop is still on disk"
     );
     q.store().sync_spend_durable(289).unwrap();
@@ -1094,6 +1188,495 @@ fn restart_seals_a_pruned_tweak_gap_before_the_prune_height_advances() {
         next > 289,
         "the gap through the tip was sealed, next {next}"
     );
+    drop(q);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// Startup has to apply the keep depth before it prunes. Tip 288 with the
+/// default depth drops genesis. Depth 576 still holds it.
+#[test]
+fn startup_keep_depth_is_applied_before_the_prune_advance() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-before-prune");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+    for h in 0..=tip {
+        let version = 1i32;
+        let timestamp = h + 1;
+        let bits = 0x207fffff;
+        let nonce = h;
+        let mut merkle = [0u8; 32];
+        merkle[0..4].copy_from_slice(&h.to_le_bytes());
+        merkle[4] = 0xab;
+        let hash = match parent_hash {
+            None => merkle,
+            Some(ph) => {
+                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+            }
+        };
+        let mut header = HeaderRecord {
+            prev_fk: prev,
+            version,
+            timestamp,
+            bits,
+            nonce,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        if h > 0 {
+            header.merkle_root = {
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&h.to_le_bytes());
+                txid[31] = 0xcb;
+                txid
+            };
+            let ph = parent_hash.expect("parent");
+            header.hash = rbitcoin_store::block_header_hash(
+                version,
+                &ph,
+                &header.merkle_root,
+                timestamp,
+                bits,
+                nonce,
+            );
+        }
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcb;
+        let ta = rbitcoin_query::TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: h.to_le_bytes().to_vec(),
+                witness: vec![vec![0x11]],
+            }],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        };
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(tip)));
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "576",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 576);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(genesis).unwrap();
+    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
+    assert_eq!(input.witness, vec![vec![0x11]]);
+    assert!(
+        dir.path().join("seqsigwit.keep/0.ssw").is_file(),
+        "genesis is inside the wider window"
+    );
+    let lower = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &lower, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 288);
+    assert_eq!(q.pruneheight(), Some(Height(0)));
+    assert!(
+        !dir.path().join("seqsigwit.keep/0.ssw").exists(),
+        "lowering the depth at startup drops genesis"
+    );
+    let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Pruned { height: 0 }),
+        "{err:?}"
+    );
+    drop(q);
+}
+
+/// A refused restart must not cut the stem. The sidecar can be on disk
+/// while the stem is still the archive. Startup without `--prune-seqsigwit`
+/// errors before that cut. The next start, with the wider depth, still
+/// has genesis.
+#[test]
+fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-refuse");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS + 12;
+    for h in 0..=tip {
+        let version = 1i32;
+        let timestamp = h + 1;
+        let bits = 0x207fffff;
+        let nonce = h;
+        let mut merkle = [0u8; 32];
+        merkle[0..4].copy_from_slice(&h.to_le_bytes());
+        let hash = match parent_hash {
+            None => merkle,
+            Some(ph) => {
+                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+            }
+        };
+        let mut header = HeaderRecord {
+            prev_fk: prev,
+            version,
+            timestamp,
+            bits,
+            nonce,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        if h > 0 {
+            header.merkle_root = {
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&h.to_le_bytes());
+                txid[31] = 0xcd;
+                txid
+            };
+            let ph = parent_hash.expect("parent");
+            header.hash = rbitcoin_store::block_header_hash(
+                version,
+                &ph,
+                &header.merkle_root,
+                timestamp,
+                bits,
+                nonce,
+            );
+        }
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcd;
+        let ta = rbitcoin_query::TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: h.to_le_bytes().to_vec(),
+                witness: vec![vec![0x21]],
+            }],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        };
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.join_tip_flush().unwrap();
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    let path = dir.path().to_path_buf();
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let before = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert!(before > rbitcoin_store::file::FILE_HEADER_LEN as u64);
+    let cfg = ready_config(["rbitcoin-node", "--network", "regtest"]);
+    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
+    assert!(
+        err.to_string().contains("restart with --prune-seqsigwit"),
+        "{err}"
+    );
+    let after = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "a refused start cut the witness stem");
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "576",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(genesis).unwrap();
+    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
+    assert_eq!(input.witness, vec![vec![0x21]]);
+    let (tip_fk, tip_header) = q.header_at_height(Height(tip)).unwrap().unwrap();
+    let next = tip + 1;
+    let mut merkle = [0u8; 32];
+    merkle[0..4].copy_from_slice(&next.to_le_bytes());
+    merkle[31] = 0xce;
+    let hash =
+        rbitcoin_store::block_header_hash(1, &tip_header.hash, &merkle, next + 1, 0x207fffff, next);
+    let header = HeaderRecord {
+        prev_fk: tip_fk,
+        version: 1,
+        timestamp: next + 1,
+        bits: 0x207fffff,
+        nonce: next,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&next.to_le_bytes());
+    txid[31] = 0xce;
+    let ta = rbitcoin_query::TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: next.to_le_bytes().to_vec(),
+            witness: vec![vec![0x22]],
+        }],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    q.connect_block(Height(next), &header, &[ta]).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(next)));
+    drop(q);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+/// The disk warning is for a start that will prune. A keep flag with prune
+/// off is stored and reported, and it does not warn about disk.
+#[test]
+fn startup_warns_about_keep_disk_only_when_prune_is_on() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
+    let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
+    let off = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit-keep-heights",
+        high.as_str(),
+    ]);
+    rbitcoin_log::capture_logs(true);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &off, 0).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        !logs
+            .iter()
+            .any(|(_, line)| line.contains("disk is the limit")),
+        "prune is off, so the keep is not using disk: {logs:?}"
+    );
+    let on = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        high.as_str(),
+    ]);
+    rbitcoin_log::capture_logs(true);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &on, 0).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("disk is the limit")),
+        "{logs:?}"
+    );
+    drop(q);
+}
+
+/// The sidecar can say nothing was dropped while the witness stem still
+/// names every row: the process died after that write and before the cut.
+/// A later start with tweaks and a shorter keep has to refuse before it
+/// unlinks those rows.
+#[test]
+fn startup_refuses_a_lower_keep_before_cutting_an_uncut_stem() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::testutil::FixtureChain;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-uncut");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let tip = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+    for h in 0..=tip {
+        let version = 1i32;
+        let timestamp = h + 1;
+        let bits = 0x207fffff;
+        let nonce = h;
+        let mut merkle = [0u8; 32];
+        merkle[0..4].copy_from_slice(&h.to_le_bytes());
+        merkle[4] = 0xae;
+        let hash = match parent_hash {
+            None => merkle,
+            Some(ph) => {
+                rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+            }
+        };
+        let mut header = HeaderRecord {
+            prev_fk: prev,
+            version,
+            timestamp,
+            bits,
+            nonce,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        if h > 0 {
+            header.merkle_root = {
+                let mut txid = [0u8; 32];
+                txid[0..4].copy_from_slice(&h.to_le_bytes());
+                txid[31] = 0xcf;
+                txid
+            };
+            let ph = parent_hash.expect("parent");
+            header.hash = rbitcoin_store::block_header_hash(
+                version,
+                &ph,
+                &header.merkle_root,
+                timestamp,
+                bits,
+                nonce,
+            );
+        }
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&h.to_le_bytes());
+        txid[31] = 0xcf;
+        let ta = rbitcoin_query::TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: h.to_le_bytes().to_vec(),
+                witness: vec![vec![0x31]],
+            }],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        };
+        parent_hash = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.join_tip_flush().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(tip)));
+    assert_eq!(q.tweak_index_next(), Some(0));
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    q.persist_pruneheight(u32::MAX).unwrap();
+    q.store().sync_spend_durable(tip).unwrap();
+    let path = dir.path().to_path_buf();
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    assert_eq!(q.pruneheight(), None);
+    assert!(q.prune_seqsigwit());
+    assert!(q.store().txs.seqsigwit_loc.count() > 0);
+    let before = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    let cfg = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--sp-tweaks",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &cfg, 0).unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    assert!(
+        err.to_string().contains("wider"),
+        "the stem is still the archive, so the remedy is a wider keep: {err}"
+    );
+    let after = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "the refused start cut the witness stem");
+    assert_eq!(q.pruneheight(), None);
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let omitted = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--prune-seqsigwit-keep-heights",
+        "288",
+    ]);
+    let err = rbitcoin_node::run::apply_startup_index_mode(&q, &omitted, 0).unwrap_err();
+    assert!(err.to_string().contains("does not cover"), "{err}");
+    let omitted_len = std::fs::metadata(path.join("seqsigwit.body"))
+        .unwrap()
+        .len();
+    assert_eq!(
+        omitted_len, before,
+        "omitting --sp-tweaks cut the witness stem past the index"
+    );
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let inputs = q.store().txs.seqsigwit_inputs_from_stem(genesis).unwrap();
+    assert_eq!(inputs[0].witness, vec![vec![0x31]]);
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(&path).unwrap();
+    let wider = ready_config([
+        "rbitcoin-node",
+        "--network",
+        "regtest",
+        "--prune-seqsigwit",
+        "--sp-tweaks",
+        "--prune-seqsigwit-keep-heights",
+        "576",
+    ]);
+    rbitcoin_node::run::apply_startup_index_mode(&q, &wider, 0).unwrap();
+    assert_eq!(q.seqsigwit_keep_heights(), 576);
+    assert_eq!(q.pruneheight(), None);
+    let genesis = q.block_tx_fks(Height(0)).unwrap()[0];
+    let tx = q.get_tx(genesis).unwrap();
+    let input = q.tx_input_at_fk(genesis, &tx, 0).unwrap();
+    assert_eq!(input.witness, vec![vec![0x31]]);
     drop(q);
     let _ = std::fs::remove_dir_all(&path);
 }
@@ -1248,6 +1831,24 @@ fn env_flags_take_one_true_zero_or_false() {
             assert!(config.rpc.wait_tip_idle);
         }
         other => panic!("expected assembled config, got {other:?}"),
+    }
+}
+
+#[test]
+fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
+    let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
+    let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
+    else {
+        panic!("expected assembled config");
+    };
+    assert!(config.rpc.wait_tip_idle);
+    assert!(config.rpc.wait_received_blocks);
+    for value in ["1", "true", "0", "false", ""] {
+        assert!(
+            !env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", value)])
+                .unwrap()
+                .rpc_wait_received_blocks
+        );
     }
 }
 
@@ -1632,6 +2233,32 @@ fn test_bip94_from_argv_and_conf() {
     let unknown = c.apply_kv("test", "addrman").unwrap_err().to_string();
     assert!(unknown.contains("bip94"), "{unknown}");
     assert!(operator_usage().contains("--test bip94"));
+}
+
+/// Core `BlockAssembler` honours `-blockversion` only when the chain mines
+/// blocks on demand (regtest). Core ignores it elsewhere without a word;
+/// rbitcoin refuses to start, so a miner cannot stop signalling by a
+/// leftover flag.
+#[test]
+fn block_version_is_regtest_only() {
+    let regtest = ready_config(["rbitcoin-node", "--network=regtest", "--block-version=1337"]);
+    regtest.validate().unwrap();
+    assert_eq!(regtest.block_version, Some(1337));
+    for network in [
+        "--network=mainnet",
+        "--network=testnet",
+        "--network=testnet4",
+        "--network=testnet5",
+        "--network=signet",
+    ] {
+        let off = ready_config(["rbitcoin-node", network, "--block-version=1337"]);
+        let err = off.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("block-version is regtest only"),
+            "{network}: {err}"
+        );
+        ready_config(["rbitcoin-node", network]).validate().unwrap();
+    }
 }
 
 #[test]

@@ -61,8 +61,8 @@ fn fill_nulls(stop_free: u64, soft: u64) -> Vec<std::fs::File> {
 /// keeps serving once a descriptor is free again.
 ///
 /// `current_thread` is required: another worker would accept the queued
-/// connection the moment a descriptor closed, and the old loop would never
-/// see `EMFILE`.
+/// connection the moment a descriptor closed, so the accept would never see
+/// `EMFILE`.
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn listener_cap_electrum_retries_accept_error() {

@@ -53,7 +53,11 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
         .permission_flags(loopback, true, p2p)
         .has(NetPermissionFlags::NOBAN));
 
-    peers.set_overlay_loopback_forward(true);
+    peers.set_external_endpoints(vec![
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+            .parse()
+            .unwrap(),
+    ]);
     let flags = peers.permission_flags(loopback, true, p2p);
     assert!(
         !flags.has(NetPermissionFlags::NOBAN),
@@ -124,7 +128,6 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
         .permission_flags(loopback, true, p2p)
         .has(NetPermissionFlags::RELAY));
 
-    peers.set_overlay_loopback_forward(false);
     let onion = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
     for endpoint in [onion, &format!("{onion}:28333")] {
         peers.set_external_endpoints(vec![endpoint.parse().unwrap()]);
@@ -544,85 +547,77 @@ fn v1_is_a_bind_permission_on_a_private_address() {
 
 /// A forwarded loopback skips `--net-permission` grants (above). An inbound
 /// grant that covers loopback is then dead on the shared listener, and the
-/// node reports it so startup can warn. Every forwarding case counts: the
-/// overlay flag, and an onion `--external-ip` with no onion bind.
+/// node reports it so startup can warn. An external onion without a marked
+/// bind forwards peers onto the shared listener.
 #[test]
 fn forwarded_loopback_reports_dead_loopback_grants() {
+    let onion = || {
+        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
+            .parse()
+            .unwrap()
+    };
     let lo_grant = || {
         let mut t = NetPermTable::default();
         t.whitelist
             .push(parse_whitelist("noban,relay,download@127.0.0.1").unwrap());
         t
     };
-
-    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peers = rbitcoin_net::PeerHub::new();
     peers.set_net_perms(lo_grant());
-    assert!(!peers.forwarded_loopback_drops_grants(), "no forwarding");
-    peers.set_overlay_loopback_forward(true);
-    assert!(
-        peers.forwarded_loopback_drops_grants(),
-        "overlay forwarding"
-    );
-
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let mut t = NetPermTable::default();
-    t.whitelist
-        .push(parse_whitelist("noban@10.0.0.0/8").unwrap());
-    t.whitelist
-        .push(parse_whitelist("out,noban@127.0.0.1").unwrap());
-    peers.set_net_perms(t);
-    peers.set_overlay_loopback_forward(true);
+    peers.set_p2p_i2p(rbitcoin_net::NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    });
     assert!(
         !peers.forwarded_loopback_drops_grants(),
-        "no inbound grant covers loopback"
+        "native I2P does not use a TCP listener"
     );
-
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    peers.set_net_perms(lo_grant());
-    peers.set_external_endpoints(vec![
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion"
-            .parse()
-            .unwrap(),
-    ]);
+    peers.set_external_endpoints(vec![onion()]);
     assert!(
         peers.forwarded_loopback_drops_grants(),
         "an external onion with no onion bind"
     );
     let mut t = lo_grant();
     t.onion_bind = Some("127.0.0.1:8334".parse().unwrap());
-    peers.set_net_perms(t.clone());
+    peers.set_net_perms(t);
     assert!(
         !peers.forwarded_loopback_drops_grants(),
-        "the onion bind takes the forwarded peers"
-    );
-    peers.set_overlay_loopback_forward(true);
-    assert!(
-        peers.forwarded_loopback_drops_grants(),
-        "I2P incoming still forwards with an onion bind"
+        "the marked onion bind takes the forwarded peers"
     );
 
-    for scope in ["::1", "127.0.0.2", "127.0.0.0/8", "0.0.0.0/0", "::/0"] {
-        let peers = rbitcoin_net::peers::PeerHub::new();
-        let mut t = NetPermTable::default();
-        t.whitelist
+    for (scope, overlaps) in [
+        ("::1", true),
+        ("127.0.0.2", true),
+        ("127.0.0.0/8", true),
+        ("0.0.0.0/0", true),
+        ("::/0", true),
+        ("126.0.0.0/8", false),
+        ("128.0.0.1", false),
+        ("::2", false),
+        ("10.0.0.0/8", false),
+    ] {
+        let peers = rbitcoin_net::PeerHub::new();
+        let mut table = NetPermTable::default();
+        table
+            .whitelist
             .push(parse_whitelist(&format!("noban@{scope}")).unwrap());
-        peers.set_net_perms(t);
-        peers.set_overlay_loopback_forward(true);
-        assert!(
+        peers.set_net_perms(table);
+        peers.set_external_endpoints(vec![onion()]);
+        assert_eq!(
             peers.forwarded_loopback_drops_grants(),
-            "a grant on {scope} covers a loopback peer"
+            overlaps,
+            "grant on {scope}"
         );
     }
-    for scope in ["126.0.0.0/8", "128.0.0.1", "::2"] {
-        let peers = rbitcoin_net::peers::PeerHub::new();
-        let mut t = NetPermTable::default();
-        t.whitelist
-            .push(parse_whitelist(&format!("noban@{scope}")).unwrap());
-        peers.set_net_perms(t);
-        peers.set_overlay_loopback_forward(true);
-        assert!(
-            !peers.forwarded_loopback_drops_grants(),
-            "a grant on {scope} covers no loopback peer"
-        );
-    }
+    let peers = rbitcoin_net::PeerHub::new();
+    let mut table = NetPermTable::default();
+    table
+        .whitelist
+        .push(parse_whitelist("out,noban@127.0.0.1").unwrap());
+    peers.set_net_perms(table);
+    peers.set_external_endpoints(vec![onion()]);
+    assert!(
+        !peers.forwarded_loopback_drops_grants(),
+        "an outgoing grant cannot be lost by incoming forwarding"
+    );
 }

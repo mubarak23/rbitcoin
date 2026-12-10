@@ -8,11 +8,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rbitcoin_store::SPEND_DURABLE_INTERVAL_MS;
+use rbitcoin_store::{spend_sync_due, SPEND_DURABLE_INTERVAL_MS};
 
 /// Park after a failed checkpoint while the edge cap still wants another one.
 /// A full ten-minute park would leave confirm blocked on that cap.
-const SPEND_FAIL_BACKOFF_MS: u64 = 1000;
+#[doc(hidden)]
+pub const SPEND_FAIL_BACKOFF_MS: u64 = 1000;
 /// How long a repeatedly failing checkpoint waits between WARN lines.
 const SPEND_FAIL_WARN_GAP_MS: u64 = 60_000;
 
@@ -61,6 +62,61 @@ impl CheckpointFailLog {
 }
 
 use crate::Query;
+
+/// No park. The edge cap wants a checkpoint now, or the durable interval
+/// has already elapsed (`wait == 0` does not sleep).
+#[doc(hidden)]
+pub fn checkpoint_wait_ms(elapsed_ms: u64, early: bool) -> Option<u64> {
+    if early {
+        return None;
+    }
+    let wait = SPEND_DURABLE_INTERVAL_MS.saturating_sub(elapsed_ms);
+    if wait == 0 {
+        return None;
+    }
+    Some(wait)
+}
+
+/// Due on the first catch-up, or once [`spend_sync_due`] says the interval elapsed.
+#[doc(hidden)]
+pub fn checkpoint_due(elapsed_ms: u64, early: bool) -> bool {
+    if early {
+        return true;
+    }
+    spend_sync_due(elapsed_ms)
+}
+
+/// What the thread does after one checkpoint attempt.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterCheckpoint {
+    /// The publish landed. The next interval starts now.
+    Reset,
+    /// Shutdown asked the thread to leave. Do not park.
+    Stop,
+    /// The publish failed. Park this many milliseconds.
+    Park(u64),
+}
+
+#[doc(hidden)]
+pub fn after_checkpoint(published: bool, stop: bool, early: bool) -> AfterCheckpoint {
+    if published {
+        return AfterCheckpoint::Reset;
+    }
+    if stop {
+        return AfterCheckpoint::Stop;
+    }
+    if early {
+        return AfterCheckpoint::Park(SPEND_FAIL_BACKOFF_MS);
+    }
+    AfterCheckpoint::Park(SPEND_DURABLE_INTERVAL_MS)
+}
+
+/// A failed publish parks only while shutdown has not set the flag.
+#[doc(hidden)]
+pub fn park_while_running(stop_flag: bool) -> bool {
+    !stop_flag
+}
 
 pub struct SpendSync {
     pub wake: Arc<(Mutex<bool>, Condvar)>,
@@ -118,22 +174,20 @@ pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
             let guard = lock.lock().unwrap();
             if *guard {
                 true
-            } else if query.store().spend_checkpoint_early() {
-                false
             } else {
                 let elapsed = since_ok.elapsed().as_millis() as u64;
-                let wait = SPEND_DURABLE_INTERVAL_MS.saturating_sub(elapsed);
-                if wait == 0 {
-                    false
-                } else {
+                let early = query.store().spend_checkpoint_early();
+                if let Some(wait) = checkpoint_wait_ms(elapsed, early) {
                     let (guard, _) = cv.wait_timeout(guard, Duration::from_millis(wait)).unwrap();
                     *guard
+                } else {
+                    false
                 }
             }
         };
         let elapsed = since_ok.elapsed().as_millis() as u64;
-        let due = query.store().spend_checkpoint_early() || elapsed >= SPEND_DURABLE_INTERVAL_MS;
-        if !stop && !due {
+        let early = query.store().spend_checkpoint_early();
+        if !stop && !checkpoint_due(elapsed, early) {
             continue;
         }
         let published = match checkpoint(&query) {
@@ -163,20 +217,17 @@ pub fn run(query: Arc<Query>, wake: Arc<(Mutex<bool>, Condvar)>) {
             }
         };
         query.store().relax_spend_pace();
-        if published {
-            since_ok = Instant::now();
-        } else if !stop {
-            // A failed publish stays due. While the edge cap is armed, wait
-            // one second. Otherwise wait the full interval, even when this
-            // attempt started with a fresh timer.
-            let park = if query.store().spend_checkpoint_early() {
-                SPEND_FAIL_BACKOFF_MS
-            } else {
-                SPEND_DURABLE_INTERVAL_MS
-            };
-            let guard = lock.lock().unwrap();
-            if !*guard {
-                let _ = cv.wait_timeout(guard, Duration::from_millis(park)).unwrap();
+        // A failed publish stays due. While the edge cap is armed, wait
+        // one second. Otherwise wait the full interval, even when this
+        // attempt started with a fresh timer. Shutdown does not park.
+        match after_checkpoint(published, stop, query.store().spend_checkpoint_early()) {
+            AfterCheckpoint::Reset => since_ok = Instant::now(),
+            AfterCheckpoint::Stop => {}
+            AfterCheckpoint::Park(park) => {
+                let guard = lock.lock().unwrap();
+                if park_while_running(*guard) {
+                    let _ = cv.wait_timeout(guard, Duration::from_millis(park)).unwrap();
+                }
             }
         }
         if stop {

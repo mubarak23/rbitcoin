@@ -152,6 +152,39 @@ fn param_tokens_json_or_string() {
         param_value("getblockstats", 0, "abc").unwrap(),
         serde_json::json!("abc")
     );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 2, "false").unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 2, "true").unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 1, &"ab".repeat(32)).unwrap(),
+        serde_json::json!("ab".repeat(32))
+    );
+    assert_eq!(
+        param_value("gettxoutsetinfo", 1, "100").unwrap(),
+        serde_json::json!(100)
+    );
+}
+
+#[test]
+fn setban_bantime_and_absolute_convert() {
+    assert_eq!(
+        param_value("setban", 0, "10.0.0.1").unwrap(),
+        serde_json::json!("10.0.0.1")
+    );
+    assert_eq!(
+        param_value("setban", 2, "3600").unwrap(),
+        serde_json::json!(3600)
+    );
+    assert_eq!(
+        param_value("setban", 3, "true").unwrap(),
+        serde_json::json!(true)
+    );
+    assert!(param_value("setban", 2, "abc").is_err());
 }
 
 #[test]

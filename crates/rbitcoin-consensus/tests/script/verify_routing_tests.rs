@@ -27,24 +27,7 @@ fn witness_job(spk: Vec<u8>, script_sig: Vec<u8>, witness: Vec<Vec<u8>>) -> Scri
             value: Amount::from_sat(1),
             script_pubkey: ScriptBuf::from_bytes(spk),
         }];
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
-            taproot_active: true,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
-        };
+        let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     }
 }
@@ -308,22 +291,8 @@ fn taproot_inactive_is_anyone_can_spend() {
             }],
         };
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            bip65_active: true,
-            bip112_active: true,
-            bip66_active: true,
-            bip16_active: true,
             taproot_active: false,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -657,17 +626,7 @@ fn bip16_inactive_treats_p2sh_as_bare() {
             bip66_active: false,
             bip16_active: false,
             taproot_active: false,
-            minimal_if: false,
-            nullfail: false,
-            low_s: false,
-            strictenc: false,
-            null_dummy: false,
-            minimal_data: false,
-            witness_pubkeytype: false,
-            witness_active: true,
-            discourage_upgradable_witness: false,
-            const_scriptcode: false,
-            cleanstack: false,
+            ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };

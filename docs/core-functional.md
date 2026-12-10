@@ -88,8 +88,12 @@ the clause. `feature_block.py` stays skip. The proxy answers MiniWallet `scantxo
 `raw(HEX)` from Esplora `/scripthash/:hash/utxo` (confirmed rows,
 coinbase from `/tx/:txid`, genesis coinbase omitted). It does not expand
 descriptors. `rpc_scantxoutset.py` and `rpc_signrawtransactionwithkey.py`
-are inventory skips. The node implements neither `scantxoutset` nor
-`gettxoutsetinfo`. `rpc_packages.py` uses the package-dialect shim (same
+are inventory skips. The node implements `gettxoutsetinfo` (no `disk_size`;
+`hash_or_height` scans and can be expensive, because there is no coinstats
+index) and does not implement
+`scantxoutset`. `rpc_blockchain.py` stays `rpc-dialect`: `disk_size` is one
+gap, and prune / `getchaintxstats` are others. `rpc_packages.py` uses the
+package-dialect shim (same
 honesty as `WAIT_TIP_IDLE`).
 
 ## When a script is red
@@ -245,6 +249,11 @@ recent-rejects.
 [`.github/workflows/core-functional.yml`](../.github/workflows/core-functional.yml)
 runs `scripts/core-functional/nightly.sh` on a nightly cron, on
 `workflow_dispatch`, and on PRs labeled **`core-functional`**.
+`qc` runs the three contract pins that guard every PR's suite:
+`release_pin`, `fetch-bitcoind`, and `init-submodule`. `nightly.sh` runs
+the rest of this directory's pins (`*.test.sh`, `*_test.sh`) by name
+before the run set, so a harness PR's label runs them too. A new pin runs
+nowhere until it gets a line in `nightly.sh` or `ci.yml`.
 [`release-gate.yml`](../.github/workflows/release-gate.yml) also calls it on
 **ship versions** and PRs labeled **`release`**. Unlabeled non-ship PRs keep the cargo
 gates only. Do **not** make this job required on all PRs, or on PRs that
@@ -252,7 +261,8 @@ merely touch net or RPC (too slow). Default `cargo test` is the PR pin
 ([`TESTING.md`](../TESTING.md)). Label harness PRs and every version-bump
 ship PR (see [`releases.md`](./releases.md)). The `release-extra` job in
 `release-gate.yml` fails when a ship PR did not get a green
-`core-functional`, `overlay-functional`, and `warnet-example`.
+`core-functional`, `overlay-functional`, `warnet-example`, and
+`consensus-spec`.
 The `core-functional` job is **30 minutes** (79 `test_runner` jobs: 73
 inventory `run`; Core expands transport twins and `wallet_txn_*` flags).
 
@@ -400,7 +410,7 @@ It starts `tank1` first (`addnode=tank0`), waits until that RPC is up at
 height 0 with no peer, then starts `tank0`, mines one regtest block, and
 waits until `tank1` matches that height with a live peer whose
 `getpeerinfo` addr is the resolved address. CI builds the binary with
-`rust:1.95.0-bookworm`.
+`rust:1.99.1-bookworm`.
 
 `Dockerfile.test.sh` pins the image text and does not need Docker.
 

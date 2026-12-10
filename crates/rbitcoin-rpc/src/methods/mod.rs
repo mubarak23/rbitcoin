@@ -68,6 +68,9 @@ pub fn rpc_call_reads_store(method: &str) -> bool {
             | "getnettotals"
             | "getpeerinfo"
             | "ping"
+            | "setban"
+            | "listbanned"
+            | "clearbanned"
             | "outboundpass"
     )
 }
@@ -98,6 +101,17 @@ pub use rest::{dispatch_rest, RestReply};
 thread_local! {
     static HTTP_WAIT_SATISFIED: Cell<bool> = const { Cell::new(false) };
     static HTTP_WAIT_SNAP: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SCAN_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Hand the HTTP request's cancellation flag to the blocking scan.
+pub fn set_scan_cancel(v: Option<Arc<AtomicBool>>) {
+    SCAN_CANCEL.with(|c| *c.borrow_mut() = v);
+}
+
+/// Flag set when the request future is dropped.
+pub fn scan_cancel() -> Option<Arc<AtomicBool>> {
+    SCAN_CANCEL.with(|c| c.borrow().clone())
 }
 
 /// The HTTP task already waited. The blocking dispatch must not sleep again.
@@ -191,6 +205,15 @@ pub fn hash_hex_display(h: &[u8; 32]) -> String {
 pub fn parse_hash32_display(hex: &str) -> Result<[u8; 32], Value> {
     rbitcoin_primitives::parse_display_hash32(hex)
         .map_err(|e| rpc_error(ERR_INVALID_PARAMS, e.to_string()))
+}
+
+/// The node's consensus parameters, including operator overlays such as
+/// `--version-bits-params`, or the network defaults without a chain hub.
+pub(crate) fn ctx_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
+    ctx.chain
+        .as_ref()
+        .map(|c| c.params.clone())
+        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
 }
 
 /// Core's `ConnectBlock` returns before adding the genesis coinbase output
@@ -436,8 +459,9 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> Value {
 }
 
 pub const ERR_MISC: i64 = -1;
-/// Core `RPC_CLIENT_IN_INITIAL_DOWNLOAD`.
+/// Core `RPC_CLIENT_NOT_CONNECTED`.
 pub const ERR_CLIENT_NOT_CONNECTED: i64 = -9;
+/// Core `RPC_CLIENT_IN_INITIAL_DOWNLOAD`.
 pub const ERR_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
 /// Core `RPC_TYPE_ERROR`.
 pub const ERR_TYPE_ERROR: i64 = -3;
@@ -451,6 +475,11 @@ pub const ERR_VERIFY_ERROR: i64 = -25;
 pub const ERR_CLIENT_NODE_NOT_CONNECTED: i64 = -29;
 /// Core `RPC_INVALID_PARAMETER` (unknown named param, mocktime range, …).
 pub const ERR_INVALID_PARAMETER: i64 = -8;
+/// `setban add` of a target that is already banned.
+pub const ERR_ALREADY_BANNED: i64 = -23;
+/// Core `RPC_CLIENT_INVALID_IP_OR_SUBNET` (`setban`: an unparseable
+/// subnet, or a `remove` of a target that is not in the ban list).
+pub const ERR_INVALID_IP_OR_SUBNET: i64 = -30;
 /// Core `RPC_VERIFY_REJECTED` (sendrawtransaction / testmempoolaccept).
 pub const ERR_VERIFY_REJECTED: i64 = -26;
 /// Core `RPC_VERIFY_ALREADY_IN_UTXO_SET`.
@@ -637,6 +666,37 @@ pub fn core_json_int<T: TryFrom<i64>>(v: &Value) -> Result<T, Value> {
         .ok_or_else(|| rpc_error(ERR_MISC, "JSON integer out of range"))
 }
 
+/// Core v32.1 `RPCMethod::HandleRequest` type check, run before the handler
+/// reads any value. `args` is each positional name with the JSON type it must
+/// have, or `None` for Core's `skip_type_check`. Every wrong position goes in
+/// one `-3` object. Null passes: each argument checked this way is optional.
+pub(crate) fn core_arg_types(
+    params: &RpcParams,
+    args: &[(&str, Option<&str>)],
+) -> Result<(), Value> {
+    let wrong: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(name, want))| {
+            let want = want?;
+            let got = json_type_name(params.get(i, name)?);
+            (got != "null" && got != want).then(|| {
+                format!(
+                    "    \"Position {} ({name})\": \"JSON value of type {got} is not of expected type {want}\"",
+                    i + 1
+                )
+            })
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(rpc_error(
+        ERR_TYPE_ERROR,
+        format!("Wrong type passed:\n{{\n{}\n}}", wrong.join(",\n")),
+    ))
+}
+
 pub fn json_i64(v: &Value) -> Option<i64> {
     v.as_i64()
         .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
@@ -724,6 +784,8 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
             params.reject_unknown(&[])?;
             getblockchaininfo(ctx)
         }
+        "listseqsigwitpins" => chain::listseqsigwitpins(ctx, &params),
+        "unpinseqsigwit" => chain::unpinseqsigwit(ctx, &params),
         "getblockcount" => {
             params.reject_unknown(&[])?;
             getblockcount(ctx)
@@ -776,6 +838,15 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
             addnode(ctx, hub, &params)
         }
         "disconnectnode" => disconnectnode(ctx, &params),
+        "setban" => setban(ctx, &params),
+        "listbanned" => {
+            params.reject_unknown(&[])?;
+            Ok(listbanned(ctx))
+        }
+        "clearbanned" => {
+            params.reject_unknown(&[])?;
+            clearbanned(ctx)
+        }
         "addconnection" => addconnection(ctx, &params),
         "addpeeraddress" => addpeeraddress(ctx, &params),
         "getnodeaddresses" => getnodeaddresses(ctx, &params),
@@ -797,6 +868,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         "mockscheduler" => mockscheduler(ctx, &params),
         "getnetworkhashps" => getnetworkhashps(ctx, &params),
         "gettxout" => gettxout(ctx, &params),
+        "gettxoutsetinfo" => crate::txoutset::gettxoutsetinfo(ctx, &params),
         "getindexinfo" => getindexinfo(ctx, &params),
         "getchaintips" => getchaintips(ctx, &params),
         "getdeploymentinfo" => getdeploymentinfo(ctx, &params),
@@ -822,8 +894,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         | "signrawtransactionwithkey"
         | "createmultisig"
         | "combinerawtransaction"
-        | "deriveaddresses"
-        | "gettxoutsetinfo" => Err(rpc_error(
+        | "deriveaddresses" => Err(rpc_error(
             ERR_METHOD_NOT_FOUND,
             format!("{method} is not supported (see docs/rpc.md)"),
         )),
@@ -923,6 +994,8 @@ pub const METHOD_LIST: &[&str] = &[
     "uptime",
     "stop",
     "getblockchaininfo",
+    "listseqsigwitpins",
+    "unpinseqsigwit",
     "getblockcount",
     "getbestblockhash",
     "getblockhash",
@@ -937,6 +1010,9 @@ pub const METHOD_LIST: &[&str] = &[
     "ping",
     "addnode",
     "disconnectnode",
+    "setban",
+    "listbanned",
+    "clearbanned",
     "addconnection",
     "addpeeraddress",
     "getnodeaddresses",
@@ -957,6 +1033,7 @@ pub const METHOD_LIST: &[&str] = &[
     "generate",
     "getblockfilter",
     "gettxout",
+    "gettxoutsetinfo",
     "getindexinfo",
     "getchaintips",
     "getdeploymentinfo",
@@ -1010,7 +1087,19 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          max-tip-age), not still catching up. chainwork is summed header work\n\
          (regtest 2/block). size_on_disk is a walk of store file lengths (plus\n\
          the cold store when split). verificationprogress is blocks/headers (1.0 when\n\
-         headers is 0).",
+         headers is 0). seqsigwit_keep_heights is the configured keep depth.\n\
+         seqsigwit_pins is how many heights are pinned.",
+    ),
+    (
+        "listseqsigwitpins",
+        "listseqsigwitpins\n\
+         Block hashes with a seqsigwit pin, in height order.",
+    ),
+    (
+        "unpinseqsigwit",
+        "unpinseqsigwit blockhash\n\
+         Drop a seqsigwit pin. blockhash is a 64-character block hash or a\n\
+         decimal height. A missing pin is an error.",
     ),
     (
         "getblockstats",
@@ -1071,6 +1160,18 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          Connected Class A + mempool. Default include_mempool hides an out spent by a live mempool tx, confirmed or not.",
     ),
     (
+        "gettxoutsetinfo",
+        "gettxoutsetinfo (hash_type hash_or_height use_index)\n\
+         Spendable best-chain outputs. hash_type is muhash (default) or none; \
+         hash_serialized_3 is rejected. With none the result has no muhash. \
+         hash_or_height is a best-chain height or block hash; omit it for the \
+         tip. This node has no coinstats index, so the call reads spend \
+         membership, then txout/txid windows covering the creates that still \
+         have an unspent output (a spent create between live records is \
+         inside the window), and can still be expensive. use_index is \
+         ignored. disk_size is omitted.",
+    ),
+    (
         "sendrawtransaction",
         "sendrawtransaction hexstring (maxfeerate) (maxburnamount)\n\
          RPC submit only. Default maxfeerate 0.10 BTC/kvB (0 unlimited; >=1 BTC/kvB is a parameter error). \
@@ -1083,7 +1184,7 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
     ),
     (
         "getdeploymentinfo",
-        "getdeploymentinfo (blockhash)\nBuried deployments from ChainParams. No BIP9.",
+        "getdeploymentinfo (blockhash)\nBuried and BIP9 deployments from ChainParams, at any stored block.",
     ),
     (
         "getblocktemplate",
@@ -1127,6 +1228,28 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
         "getpeerinfo\n\
          Returns data about each connected network node as a json array of objects.\n\
          Valid networks: (ipv4, ipv6, onion, i2p, cjdns, not_publicly_routable)",
+    ),
+    (
+        "setban",
+        "setban subnet command ( bantime absolute )\n\
+         Ban or unban an IPv4/IPv6 address or subnet, or an onion / I2P identity.\n\
+         command is \"add\" or \"remove\". bantime is seconds from now (default\n\
+         86400; 0 or negative is the default), or a unix time when absolute is true. Adding\n\
+         a ban disconnects matching sessions and refuses new ones until it\n\
+         expires or is removed. A prefix wider than /8 (IPv4) or /16 (IPv6)\n\
+         is refused. Manual bans persist in {datadir}/banlist.json.",
+    ),
+    (
+        "listbanned",
+        "listbanned\n\
+         List the manual bans: address, ban_created, banned_until,\n\
+         ban_duration, and time_remaining for each entry. Automatic\n\
+         discouragement for misbehavior is not listed.",
+    ),
+    (
+        "clearbanned",
+        "clearbanned\n\
+         Drop every manual ban. Automatic discouragement is not affected.",
     ),
     (
         "getorphantxs",

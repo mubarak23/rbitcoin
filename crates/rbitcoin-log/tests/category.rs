@@ -60,7 +60,6 @@ fn update_applies_include_then_exclude() {
     // A name in both lists ends up off.
     update_categories(&[Category::Ibd], &[Category::Ibd, Category::P2p]);
     assert_eq!(enabled_names(), ["mempool"]);
-    // Empty lists change nothing.
     let before = category_map();
     assert_eq!(update_categories(&[], &[]), before);
     init(Level::Info);

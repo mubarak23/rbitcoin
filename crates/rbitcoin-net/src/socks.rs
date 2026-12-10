@@ -86,6 +86,25 @@ pub struct NetProxies {
     pub i2p_sam: Option<SocketAddr>,
 }
 
+/// Connected stream with its logical source, distinct from a proxy TCP socket.
+#[derive(Debug)]
+pub struct PeerConnection {
+    pub stream: TcpStream,
+    pub local: crate::NetAddr,
+    pub session: Option<crate::i2p_sam::I2pSession>,
+}
+
+impl PeerConnection {
+    fn tcp(stream: TcpStream) -> Result<Self, NetError> {
+        let local = crate::NetAddr::from_socket(stream.local_addr()?);
+        Ok(Self {
+            stream,
+            local,
+            session: None,
+        })
+    }
+}
+
 impl NetProxies {
     pub fn proxy_for(&self, net: crate::OnlyNet) -> Option<(SocketAddr, bool)> {
         match net {
@@ -102,13 +121,15 @@ impl NetProxies {
 /// queues inside Tor for longer than a clearnet RTT.
 const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// I2P STREAM CONNECT waits on tunnel + leaseset lookup.
-const I2P_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const I2P_CONNECT_TIMEOUT: Duration = crate::i2p_sam::SAM_REPLY_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(crate::peer::HANDSHAKE_TIMEOUT);
 
 impl Dialer {
     /// Dial bound for `addr` over this dialer: `base` for a direct socket,
     /// at least the production SOCKS floor (30s) through a proxy, at least
-    /// 90s for I2P. A floor lowered under that 30s is the bound itself, so
+    /// the two SAM operation bounds plus BIP324 for I2P. A floor lowered
+    /// under that 30s is the bound itself, so
     /// a stalled-proxy test does not also wait out `base`.
     ///
     /// IBD `dial_batch` and tip-follow wrap connect and handshake in this one
@@ -226,12 +247,12 @@ impl Dialer {
         }
     }
 
-    pub async fn connect_domain(&self, host: &str, port: u16) -> Result<TcpStream, NetError> {
+    pub async fn connect_domain(&self, host: &str, port: u16) -> Result<PeerConnection, NetError> {
         if host.ends_with(".onion") || host.ends_with(".b32.i2p") {
             let addr: crate::NetAddr = format!("{host}:{port}").parse()?;
             return self.connect_net(addr).await;
         }
-        match self {
+        let stream = match self {
             Dialer::Direct => {
                 let mut addrs = tokio::net::lookup_host((host, port)).await?;
                 let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
@@ -246,12 +267,13 @@ impl Dialer {
                 let Some(proxy) = proxy else {
                     let mut addrs = tokio::net::lookup_host((host, port)).await?;
                     let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
-                    return self.connect(addr).await;
+                    return self.connect_net(crate::NetAddr::from_socket(addr)).await;
                 };
                 let creds = Self::dial_creds(*randomize, shared_creds.as_ref());
                 socks5_connect_domain(*proxy, host, port, creds.as_ref()).await
             }
-        }
+        }?;
+        PeerConnection::tcp(stream)
     }
 
     pub async fn connect_isolated_net(&self, addr: crate::NetAddr) -> Result<TcpStream, NetError> {
@@ -280,8 +302,9 @@ impl Dialer {
         }
     }
 
-    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<TcpStream, NetError> {
-        match addr {
+    /// Dial a peer while retaining the authenticated SAM source when present.
+    pub async fn connect_net(&self, addr: crate::NetAddr) -> Result<PeerConnection, NetError> {
+        let stream = match addr {
             crate::NetAddr::Ip(s) => self.connect(s).await,
             crate::NetAddr::Onion { port, .. } | crate::NetAddr::Name { port, .. } => {
                 let Some(socks) = self.proxy_for(crate::OnlyNet::of(addr)) else {
@@ -300,12 +323,18 @@ impl Dialer {
                 socks5_connect_domain(socks, &addr.host_str(), port, creds.as_ref()).await
             }
             crate::NetAddr::I2p { .. } => {
-                crate::i2p_sam::stream_connect_installed(&addr.host_str()).await
+                let connection = crate::i2p_sam::connect_installed(addr).await?;
+                return Ok(PeerConnection {
+                    stream: connection.stream,
+                    local: connection.local,
+                    session: connection.session,
+                });
             }
             crate::NetAddr::Cjdns { ip, port } => {
                 Ok(TcpStream::connect(SocketAddr::from((ip, port))).await?)
             }
-        }
+        }?;
+        PeerConnection::tcp(stream)
     }
 }
 

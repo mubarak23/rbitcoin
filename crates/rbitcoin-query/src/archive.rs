@@ -1108,7 +1108,10 @@ pub fn stamp_txstat_rows(
     if plan.packed.is_empty() {
         return Ok(Vec::new());
     }
-    if plan.tx_fees.len() != plan.packed.len() || plan.tx_sizes.len() != plan.packed.len() {
+    if plan.tx_fees.len() != plan.packed.len() {
+        return Err(StoreError::Corrupt("invariant: txstat fee length"));
+    }
+    if plan.tx_sizes.len() != plan.packed.len() {
         return Err(StoreError::Corrupt("invariant: txstat fee length"));
     }
     stamp_txstat_from_fees(&plan.tx_fees, &plan.tx_sizes)
@@ -1779,10 +1782,9 @@ impl Query {
             .map(|((pin, _), fk)| (pin.tx().txid, *fk))
             .collect();
 
-        // Finish is cheap: body_est + batch_creates only.
-        // No `count_bodies` / far-ahead scan — Class A never leads tip (unified
-        // confirm commit is the sole Class A appender); body DONTNEED lead
-        // heuristics were dead work that cost O(headers) RwLock gets per plan.
+        // Finish is cheap: body_est + batch_creates only. No `count_bodies`
+        // or far-ahead scan: Class A never leads tip (unified confirm commit
+        // is the sole Class A appender).
         let finish_ns = t_finish.elapsed().as_nanos() as u64;
 
         self.confirm_stats()
@@ -1813,14 +1815,16 @@ impl Query {
         })
     }
 
-    /// **Writer / write path:** durable Class A put (body / head / htxs).
+    /// **Writer / write path:** durable Class A put (body / head), then the
+    /// Class C header ranges.
     ///
     /// **Idempotent:** headers that already have `header_txs` body are stripped
     /// (partial prior commit after structural/tip fail). If every header is
     /// already archived, this is a no-op and returns `Ok(false)` — no second
     /// body append / fk mismatch. Returns `Ok(true)` when body was appended.
     ///
-    /// Phase walls go to [`Query::confirm_stats`] (body vs head split).
+    /// Phase walls go to [`Query::confirm_stats`] (body vs head split). The
+    /// header range put is not an archive write phase, as on the confirm path.
     ///
     /// Drains write-behind `tx.head` before return. Confirm write uses
     /// [`Self::archive_commit_plan_defer_head`] to overlap drain with Class C.
@@ -1843,11 +1847,8 @@ impl Query {
             // Class A append above overlaps the in-flight tip flush. This put
             // is Class C, so it waits until that flush stops excluding stores.
             let _commit = self.lock_tip_commit()?;
-            let t = std::time::Instant::now();
             let write = rbitcoin_store::ClassCWrite::new();
             self.store.put_header_ranges(&write, &ranges)?;
-            self.confirm_stats()
-                .note_write_commit(0, 0, 0, 0, 0, t.elapsed().as_nanos() as u64, 0);
         }
         Ok((committed, loc))
     }
@@ -1947,16 +1948,12 @@ impl Query {
             reserve_ns,
             body_ns,
             head_ns,
-            0,
-            0,
             n_blocks.max(1),
         );
         Ok((true, loc, ranges))
     }
 
     /// Drain write-behind `tx.head` inserts (page-grouped).
-    ///
-    /// Insert queued `tx.head` and publish drain-fk HWM.
     pub fn drain_pending_tx_head(&self) -> Result<u64, QueryError> {
         let batch = self.store.txs.take_pending_queued();
         let n = self.store.txs.head_insert_queued(&batch)?;

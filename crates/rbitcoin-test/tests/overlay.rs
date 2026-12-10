@@ -4,28 +4,31 @@
 //! `./scripts/overlay-functional/run.sh`.
 
 use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::p2p::address::Address;
 use bitcoin::p2p::message::NetworkMessage;
-use bitcoin::p2p::Magic;
+use bitcoin::p2p::message_bloom::{BloomFlags, FilterLoad};
+use bitcoin::p2p::message_network::VersionMessage;
+use bitcoin::p2p::{Magic, ServiceFlags};
 use bitcoin::Amount;
+use rbitcoin_net::{encode_v2_contents, NetAddr, OnlyNet};
 use rbitcoin_net::{peer::V2PlainSession, socks::socks5_connect_domain, v2::read_v2_frame};
-use rbitcoin_net::{NetAddr, OnlyNet};
 use rbitcoin_node::{NodeConfig, NodeError, P2pListen};
 use rbitcoin_primitives::Network;
 use rbitcoin_test::jsonrpc::write_rpc_token;
 use rbitcoin_test::mine::spend_anyone_can_spend;
 use rbitcoin_test::overlay::{
-    base_node, control_gate, ephemeral_addr, i2p_b32_from_dest, jsonrpc, jsonrpc_try,
-    localaddresses, require_env, restart_daemon, socks_electrum_rpc, socks_http_get, spawn_node,
-    wait_file, wait_hs_desc_uploaded, wait_i2p_stream, wait_jsonrpc, wait_onion_port,
-    wait_p2p_onion, wait_peer_network, wait_socks_onion, OverlayEnv,
+    base_node, control_gate, ephemeral_addr, handshaken_peer_on_network, i2p_b32_from_dest,
+    jsonrpc, jsonrpc_try, localaddresses, require_env, restart_daemon, socks_electrum_rpc,
+    socks_http_get, spawn_node, wait_file, wait_hs_desc_uploaded, wait_i2p_stream, wait_jsonrpc,
+    wait_onion_port, wait_p2p_onion, wait_peer_network, wait_socks_onion, OverlayEnv,
 };
 use rbitcoin_test::TempDir;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 fn tor_b(env: &OverlayEnv, datadir: &std::path::Path, rpc: SocketAddr) -> NodeConfig {
     write_rpc_token(datadir);
@@ -205,13 +208,8 @@ async fn tor_onion_two_node_v2() {
         assert!(row["addr"].as_str().unwrap().contains(".onion"), "{peers}");
         assert_ne!(row["addr"], "0.0.0.0", "{peers}");
 
-        let bin = wait_peer_network(b_rpc, "ipv4", true, Duration::from_secs(30)).await;
-        let brow = bin["result"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["inbound"] == true)
-            .expect("B inbound");
+        let bin = wait_peer_network(b_rpc, "onion", true, Duration::from_secs(30)).await;
+        let brow = handshaken_peer_on_network(&bin, "onion", true).expect("B inbound");
         assert_eq!(brow["transport_protocol_type"], "v2", "{bin}");
         let tor_bind: SocketAddr = brow["addrbind"].as_str().unwrap().parse().unwrap();
         assert!(tor_bind.ip().is_loopback() && tor_bind.is_ipv4());
@@ -236,6 +234,7 @@ async fn tor_onion_two_node_v2() {
             .iter()
             .find(|p| p["addrbind"] == direct.to_string())
             .expect("ordinary inbound peer");
+        assert_eq!(direct_peer["network"], "not_publicly_routable", "{live}");
         assert_eq!(direct_peer["permissions"], json!(["relay"]), "{live}");
     })
     .await;
@@ -335,7 +334,18 @@ async fn i2p_sam_two_node() {
     let again = std::fs::read_to_string(b_dir.path().join("i2p").join("p2p.priv")).unwrap();
     assert_eq!(dest, again.trim(), "persistent dest round-trip");
     let b32 = i2p_b32_from_dest(&dest);
-    let info = jsonrpc(b_rpc, "getnetworkinfo", json!([])).await;
+    let info = wait_jsonrpc(
+        b_rpc,
+        "getnetworkinfo",
+        json!([]),
+        Duration::from_secs(180),
+        |info| {
+            localaddresses(info)
+                .iter()
+                .any(|row| row["address"] == b32 && row["port"] == 0)
+        },
+    )
+    .await;
     let published = localaddresses(&info)
         .iter()
         .find(|r| {
@@ -366,20 +376,32 @@ async fn i2p_sam_two_node() {
         |v| v["result"] == 3,
     )
     .await;
-    let peers = wait_peer_network(a_rpc, "i2p", false, Duration::from_secs(60)).await;
-    assert_eq!(peers["result"][0]["network"], "i2p", "{peers}");
-    assert_eq!(
-        peers["result"][0]["transport_protocol_type"], "v2",
-        "{peers}"
-    );
-    let addr = peers["result"][0]["addr"].as_str().unwrap_or("");
+    // The peer row is visible after VERACK, but the I2P node queues its
+    // BIP155 self-announcement after the handshake. Wait for the addrv2
+    // itself rather than racing the first post-handshake writer turn.
+    let peers = wait_jsonrpc(
+        a_rpc,
+        "getpeerinfo",
+        json!([]),
+        Duration::from_secs(60),
+        |v| {
+            handshaken_peer_on_network(v, "i2p", false).is_some_and(|row| {
+                row["bytesrecv_per_msg"]["addrv2"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+            })
+        },
+    )
+    .await;
+    let row = handshaken_peer_on_network(&peers, "i2p", false).expect("i2p outbound peer");
+    assert_eq!(row["network"], "i2p", "{peers}");
+    assert_eq!(row["transport_protocol_type"], "v2", "{peers}");
+    let addr = row["addr"].as_str().unwrap_or("");
     assert!(
         addr.starts_with(&b32) && addr.ends_with(":0"),
         "dialed peer must be the published dest: {peers}"
     );
-    let addrv2 = peers["result"][0]["bytesrecv_per_msg"]["addrv2"]
-        .as_u64()
-        .unwrap_or(0);
+    let addrv2 = row["bytesrecv_per_msg"]["addrv2"].as_u64().unwrap_or(0);
     assert!(
         addrv2 > 0,
         "inbound I2P node must addrv2 its destination: {peers}"
@@ -417,7 +439,7 @@ async fn cjdns_tun_two_node() {
     cfg_b.listen.discover = true;
     cfg_b.listen.only_net = vec![OnlyNet::Cjdns];
     cfg_b.rpc.listen = Some(b_rpc);
-    let b = spawn_node(cfg_b, b_rpc).await;
+    let b = spawn_node(cfg_b.clone(), b_rpc).await;
     generate_n(b_rpc, 3).await;
 
     write_rpc_token(a_dir.path());
@@ -467,8 +489,86 @@ async fn cjdns_tun_two_node() {
         "cjdns listen must be a local address: {ainfo}"
     );
 
+    let mut probe = cjdns_handshake(env.cjdns_a, b_p2p, "/filterload-probe/").await;
+    wait_jsonrpc(
+        b_rpc,
+        "getpeerinfo",
+        json!([]),
+        Duration::from_secs(20),
+        |v| has_subver(v, "/filterload-probe/"),
+    )
+    .await;
+    let bloom = FilterLoad {
+        filter: vec![],
+        hash_funcs: 1,
+        tweak: 0,
+        flags: BloomFlags::None,
+    };
+    probe
+        .write_contents(&encode_v2_contents(NetworkMessage::FilterLoad(bloom)).unwrap())
+        .await
+        .expect("write filterload");
+    wait_jsonrpc(
+        b_rpc,
+        "getpeerinfo",
+        json!([]),
+        Duration::from_secs(20),
+        |v| v["result"].is_array() && !has_subver(v, "/filterload-probe/"),
+    )
+    .await;
+    probe.close();
+
+    let redial = cjdns_connect(env.cjdns_a, b_p2p).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        V2PlainSession::outbound_bip324(redial),
+    )
+    .await
+    .expect("redial bip324 wall");
+    assert!(
+        refused.is_err(),
+        "B must refuse {} after filterload",
+        env.cjdns_a
+    );
+
     a.stop().await;
     b.stop().await;
+
+    cfg_b.listen.only_net = vec![OnlyNet::Ipv4];
+    let b = spawn_node(cfg_b, b_rpc).await;
+    let inbound = tokio::spawn(async move {
+        let socket = TcpSocket::new_v6().unwrap();
+        socket.bind(SocketAddr::from((env.cjdns_a, 0))).unwrap();
+        let stream = tokio::time::timeout(Duration::from_secs(5), socket.connect(b_p2p))
+            .await
+            .expect("connect to restarted CJDNS listener")
+            .unwrap();
+        let source = stream.local_addr().unwrap().to_string();
+        let info = wait_jsonrpc(
+            b_rpc,
+            "getpeerinfo",
+            json!([]),
+            Duration::from_secs(5),
+            |info| info["result"][0]["addr"] == source,
+        )
+        .await;
+        info["result"][0].clone()
+    })
+    .await;
+    let info = jsonrpc(b_rpc, "getnetworkinfo", json!([])).await;
+    b.stop().await;
+    let row = inbound.expect("CJDNS inbound remains visible with --only-net=ipv4");
+    assert_eq!(row["inbound"], true, "{row}");
+    assert_eq!(row["version"], 0, "{row}");
+    assert_eq!(row["network"], "cjdns", "{row}");
+    let network = info["result"]["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|network| network["name"] == "cjdns")
+        .unwrap();
+    assert_eq!(network["reachable"], false, "{info}");
+    assert_eq!(network["limited"], true, "{info}");
 }
 
 #[test]
@@ -650,6 +750,46 @@ async fn uploaded_watch_returns_only_after_the_subscription_drops() {
         let bytes = rbitcoin_primitives::hex_decode(s).unwrap();
         bytes.try_into().unwrap()
     }
+}
+
+fn has_subver(peers: &serde_json::Value, agent: &str) -> bool {
+    peers["result"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|p| p["subver"] == agent))
+}
+
+async fn cjdns_connect(bind: Ipv6Addr, to: SocketAddr) -> TcpStream {
+    let sock = TcpSocket::new_v6().expect("v6 socket");
+    sock.bind(SocketAddr::new(IpAddr::V6(bind), 0))
+        .unwrap_or_else(|e| panic!("bind {bind}: {e}"));
+    tokio::time::timeout(Duration::from_secs(10), sock.connect(to))
+        .await
+        .unwrap_or_else(|_| panic!("connect {bind} to {to} timed out"))
+        .unwrap_or_else(|e| panic!("connect {bind} to {to}: {e}"))
+}
+
+async fn cjdns_handshake(bind: Ipv6Addr, to: SocketAddr, agent: &str) -> V2PlainSession {
+    let stream = cjdns_connect(bind, to).await;
+    let mut raw = V2PlainSession::outbound_bip324(stream)
+        .await
+        .expect("bip324");
+    let ver = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        timestamp: 0,
+        receiver: Address::new(&to, ServiceFlags::NONE),
+        sender: Address::new(&to, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: agent.into(),
+        start_height: 0,
+        relay: true,
+    };
+    for msg in [NetworkMessage::Version(ver), NetworkMessage::Verack] {
+        raw.write_contents(&encode_v2_contents(msg).expect("encode"))
+            .await
+            .expect("write handshake");
+    }
+    raw
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

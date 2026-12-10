@@ -32,6 +32,18 @@ pub fn decode(s: &str) -> Result<Vec<u8>, HexToBytesError> {
     Vec::<u8>::from_hex(strip_0x(s))
 }
 
+/// Lowercase display-order hex bytes for a 32-byte hash or txid without
+/// heap allocation.
+#[inline]
+pub fn display_hash_hex_bytes(mut h: [u8; 32]) -> [u8; 64] {
+    h.reverse();
+    let mut enc = hex_conservative::buf_encoder::BufEncoder::<64>::new();
+    enc.put_bytes(h, hex_conservative::Case::Lower);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(enc.as_str().as_bytes());
+    out
+}
+
 /// Core / Electrum / Esplora **display order** hex for a 32-byte hash or txid.
 ///
 /// Store and rust-bitcoin `to_byte_array()` use **internal** byte order; RPC

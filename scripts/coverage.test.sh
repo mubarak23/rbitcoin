@@ -93,6 +93,21 @@ assert_ok "required test job does not run a second plain workspace suite" \
   bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "cargo test --workspace"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "coverage job checks the lcov and does not re-run the suite" \
   bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_TESTS: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
+# The floor and CRAP run once, in the coverage job. The test job writes
+# the lcov and stops, so a red test is a failing test and a red coverage
+# is a coverage or CRAP miss.
+assert_ok "required test job writes the lcov without the gates" \
+  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_GATES: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "required test job does not install cargo-crap" \
+  bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "cargo-crap"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "coverage job runs the gates" \
+  bash -c '! awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_GATES"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "COVERAGE_SKIP_GATES stops after the lcov, before the floor" \
+  python3 -c 'import sys; s=open(sys.argv[1]).read(); a=s.index("if [[ \"${COVERAGE_SKIP_GATES:-0}\" == \"1\" ]]; then"); assert s.index("--lcov --output-path") < a < s.index("Line gate:")' "$COV"
+# The refusal is the script's first check, so this never reaches cargo.
+both="$(COVERAGE_SKIP_TESTS=1 COVERAGE_SKIP_GATES=1 bash "$COV" 2>&1 || true)"
+assert_ok "skipping both the suite and the gates is refused, not a pass" \
+  grep -q "COVERAGE_SKIP_TESTS and COVERAGE_SKIP_GATES" <<<"$both"
 assert_ok "coverage job still waits for the suite lcov" \
   bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc, test\\]$"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "pread-release waits for qc only" \

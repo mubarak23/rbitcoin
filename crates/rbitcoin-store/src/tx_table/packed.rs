@@ -1,7 +1,7 @@
 //! Packed tx body encode/decode (schema Class A payload).
 
 use super::*;
-use rbitcoin_primitives::{read_compact_size, write_compact_size};
+use rbitcoin_primitives::{read_compact_size, write_compact_size, DisjointBits};
 
 /// Encode a per-tx output run (concat of compact outputs; count is loc `n_out`).
 pub fn encode_output_run_secret(
@@ -346,25 +346,6 @@ impl InputRecord {
     pub fn encoded_len(&self) -> usize {
         seqsigwit_input_len_upper(self.script_sig.len(), self.witness.iter().map(|i| i.len()))
     }
-
-    /// Exact on-wire length matching [`Self::encode_into`] (for denserels layout).
-    pub fn encoded_len_exact(&self) -> usize {
-        use rbitcoin_primitives::compact_size_len;
-        let mut n = 1usize;
-        if self.sequence != u32::MAX {
-            n += 4;
-        }
-        if !self.script_sig.is_empty() {
-            n += compact_size_len(self.script_sig.len() as u64) + self.script_sig.len();
-        }
-        if !self.witness.is_empty() {
-            n += compact_size_len(self.witness.len() as u64);
-            for item in &self.witness {
-                n += compact_size_len(item.len() as u64) + item.len();
-            }
-        }
-        n
-    }
 }
 
 /// Same flags and payload as [`InputRecord::encode_into`].
@@ -440,6 +421,14 @@ pub fn encode_input_run_secret(
     }
 }
 
+/// Inline `create_fk` and vout are present only when neither location bit is set.
+fn has_inline_prevout(flags: u8) -> bool {
+    if flags & input_flags::NULL_PREV != 0 {
+        return false;
+    }
+    flags & input_flags::PREV_ON_INPUTS == 0
+}
+
 /// XOR script_sig + witness item bytes inside an already-encoded input record.
 pub fn xor_script_regions_in_input(
     buf: &mut [u8],
@@ -451,8 +440,7 @@ pub fn xor_script_regions_in_input(
     }
     let flags = buf[start];
     let mut off = start + 1;
-    let inline_prev = flags & (input_flags::NULL_PREV | input_flags::PREV_ON_INPUTS) == 0;
-    if inline_prev {
+    if has_inline_prevout(flags) {
         if off + 8 > buf.len() {
             return;
         }
@@ -569,6 +557,7 @@ pub fn decode_input_run_prefix(
     buf: &[u8],
     count: u32,
 ) -> Result<(Vec<InputRecord>, usize), StoreError> {
+    check_input_count_fits(buf, count)?;
     let mut out = Vec::with_capacity(count as usize);
     let mut off = 0;
     for _ in 0..count {
@@ -577,6 +566,15 @@ pub fn decode_input_run_prefix(
         out.push(rec);
     }
     Ok((out, off))
+}
+
+/// Every input record holds at least its flags byte, so a stored count past
+/// `buf.len()` is Corrupt before any reservation sized by that count.
+fn check_input_count_fits(buf: &[u8], count: u32) -> Result<(), StoreError> {
+    if count as usize > buf.len() {
+        return Err(StoreError::Corrupt("seqsigwit input count past payload"));
+    }
+    Ok(())
 }
 
 /// OS page size (legacy constant; body packing is 8-byte aligned only in schema 13).
@@ -788,7 +786,7 @@ pub fn check_spent_flags(flags: u8) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Pack spender fk + vin into 56 bits: `(vin as u64) << 40 | (fk.0 & (2^40-1))`.
+/// Pack spender fk + vin into 56 bits: fk in the low 40, vin above them.
 pub fn pack_spent_field(fk: Fk, vin: u32) -> Result<u64, StoreError> {
     if fk.0 > SPENT_FK_U40_MAX {
         return Err(StoreError::Corrupt("spent fk exceeds u40"));
@@ -796,7 +794,7 @@ pub fn pack_spent_field(fk: Fk, vin: u32) -> Result<u64, StoreError> {
     if vin > SPENT_VIN_U16_MAX {
         return Err(StoreError::Corrupt("spent vin exceeds u16"));
     }
-    Ok(((vin as u64) << 40) | fk.0)
+    Ok(DisjointBits::place_above(fk.0, u64::from(vin), 40))
 }
 
 /// Unpack [`pack_spent_field`]. High 8 bits of the u64 must be zero.
@@ -941,6 +939,7 @@ pub fn txout_first_page_covers_need(raw: &[u8], n_out: u32, need_vouts: &[u32]) 
 ///
 /// Each edge is `(create_fk, vout)`; coinbase → `(Fk::NULL, u32::MAX)`.
 pub fn scan_seqsigwit_prevouts(raw: &[u8], in_count: u32) -> Result<Vec<(Fk, u32)>, StoreError> {
+    check_input_count_fits(raw, in_count)?;
     let mut off = 0usize;
     let mut prevouts = Vec::with_capacity(in_count as usize);
     for _ in 0..in_count {

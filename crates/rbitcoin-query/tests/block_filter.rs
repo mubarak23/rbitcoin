@@ -108,6 +108,28 @@ fn basic_filter_matches_rust_bitcoin_without_a_copy_per_element() {
     );
 }
 
+/// Off does not open the table. On does. Deleting either `if` opens on disable
+/// or skips the first enable.
+#[test]
+fn set_block_filter_index_opens_only_when_enabled_and_empty() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-enable-and");
+    let cold = q.store().cold_files_dir().to_path_buf();
+    let idx = rbitcoin_store::BlockFilterTable::idx_dir(&cold);
+    let body = rbitcoin_store::BlockFilterTable::body_dir(&cold);
+    q.set_block_filter_index(false).unwrap();
+    assert!(!idx.exists(), "disable must not create the filter index");
+    assert!(!body.exists(), "disable must not create the filter body");
+    assert!(!q.block_filter_enabled());
+    assert!(q.filter_index_next().is_none());
+    q.set_block_filter_index(true).unwrap();
+    assert!(idx.exists(), "enable must create the filter index");
+    assert!(body.exists(), "enable must create the filter body");
+    assert!(q.block_filter_enabled());
+    assert_eq!(q.filter_index_next(), Some(0));
+    q.set_block_filter_index(true).unwrap();
+    assert_eq!(q.filter_index_next(), Some(0));
+}
+
 #[test]
 fn torn_filter_body_is_written_back() {
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
@@ -313,4 +335,44 @@ fn by_hash_drops_a_row_the_index_does_not_name() {
         "a body the idx does not name must not be returned"
     );
     assert_eq!(got, good);
+}
+
+#[test]
+fn sealed_by_hash_drops_a_row_when_filter_header_mismatches() {
+    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-header-bind");
+    q.set_block_filter_index(true).unwrap();
+    rbitcoin_query::prepare_live_indexes(&q).unwrap();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let ms = rbitcoin_consensus::Milestone::height(u32::MAX);
+    let genesis = rbitcoin_consensus::genesis_block(&params);
+    rbitcoin_query::accept_and_connect_block(
+        &q,
+        &params,
+        rbitcoin_primitives::Height(0),
+        &genesis,
+        ms,
+    )
+    .unwrap();
+    let b1 =
+        rbitcoin_consensus::mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+    rbitcoin_query::accept_and_connect_block(&q, &params, rbitcoin_primitives::Height(1), &b1, ms)
+        .unwrap();
+    let hash = b1.block_hash().to_byte_array();
+    let (_, good_header) = q.basic_filter_for_hash(&hash).unwrap().unwrap();
+    let wrong_header = bitcoin::hashes::Hash::from_byte_array([0xef; 32]);
+    assert_ne!(wrong_header, good_header);
+
+    rbitcoin_query::block_filter::lie_next_basic_filter_header(wrong_header);
+    assert!(
+        matches!(
+            q.sealed_basic_filter_for_hash(&hash).unwrap(),
+            rbitcoin_query::block_filter::SealedBasicFilter::StillIndexing
+        ),
+        "a mismatched filter header must not be returned as Found"
+    );
+
+    rbitcoin_query::block_filter::lie_next_basic_filter_header(wrong_header);
+    let (_, rebuilt_header) = q.basic_filter_for_hash(&hash).unwrap().unwrap();
+    assert_eq!(rebuilt_header, good_header);
 }

@@ -35,8 +35,8 @@ pub const FLOW_BUCKET_EDGE_COUNT: usize = FLOW_BUCKET_DECADES * FLOW_BUCKETS_PER
 
 #[doc(hidden)]
 pub const fn flow_bucket_edges() -> [u64; FLOW_BUCKET_EDGE_COUNT] {
-    /// `ln(10) * 10^12`, truncated. The exp series below rounds each edge.
     const SCALE: u128 = 1_000_000_000_000;
+    /// `ln(10) * 10^12`, truncated. The exp series below rounds each edge.
     const LN10_SCALE: u128 = 2_302_585_092_994;
     let min_relay = rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB as u128;
     let mut edges = [0u64; FLOW_BUCKET_EDGE_COUNT];
@@ -46,7 +46,6 @@ pub const fn flow_bucket_edges() -> [u64; FLOW_BUCKET_EDGE_COUNT] {
         let mut term = SCALE;
         let mut acc = term;
         let mut n = 1u128;
-        // `n < 40` and `n <= 40` round to the same edge. `!=` drops that `<`.
         while n != 40 {
             term = term * y / (n * SCALE);
             acc += term;
@@ -312,7 +311,6 @@ pub fn published_depth_rate(
 ) -> Option<u64> {
     let cold = depth_rate_sat_kvb(n_blocks, false, flow, frontier, hist);
     let mut warm = depth_rate_sat_kvb(n_blocks, true, flow, frontier, hist);
-    // `alpha > 0` and `alpha >= 0` return the same rate: blend clamps α to 0.
     if n_blocks <= 1 && alpha.is_finite() {
         warm = match (warm, confirm_floor) {
             (Some(rate), Some(floor)) => Some(rate.max(floor)),

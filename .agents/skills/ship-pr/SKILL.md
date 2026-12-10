@@ -40,7 +40,7 @@ the session ends. Do not delete a branch that still has an open PR. Do not
 
 ## Local tests
 
-From `nix-shell` (CI pins rustc 1.95.0). `CARGO_TARGET_DIR` as in Session
+From `nix-shell` (CI pins rustc 1.99.1). `CARGO_TARGET_DIR` as in Session
 worktree. Same **commands** as the required jobs, not the GitHub Actions
 `env:` (leave `CARGO_INCREMENTAL` unset; that is
 [`ci.yml`](../../../.github/workflows/ci.yml) only).
@@ -101,9 +101,10 @@ starts with the other jobs and is not a required check either. Poll with
 `pread-release` is GitHub Actions only:
 `RBITCOIN_IO=pread cargo test -p rbitcoin-store -p rbitcoin-query`, then
 `cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,
-then `cargo check --workspace --all-targets` on the channel in
-`rust-forward.toml`. Do not run either in the local gate list. The `test`
-job leaves `RBITCOIN_IO` unset and stays on rustc 1.95. Mutants run nightly
+then `cargo check --workspace --all-targets`, `cargo clippy`, `cargo doc`,
+and `cargo test --workspace --doc` on the channel in `rust-forward.toml`
+(the forward workspace suite is nightly, `forward-suite.yml`). Do not run either in the local gate list. The `test`
+job leaves `RBITCOIN_IO` unset and stays on rustc 1.99. Mutants run nightly
 with workspace tests (`mutants.yml`); they are not a required check.
 Structural scan is `./scripts/ast-grep.sh`. `windows` / `macos` are native
 store plus `--smoke`, not operator zips.
@@ -119,6 +120,19 @@ required check. Do not label ordinary PRs.
 Label `nixos-module-runtime` when the NixOS module VM test should run (not
 eval). Poll with `--interest nixos-module-runtime`. It is not a required
 check.
+Label `rust-forward` to run the workspace suite on the channel in
+`rust-forward.toml` (`forward-suite.yml`), and always on the PR that bumps
+that channel. Poll with `--interest forward-suite`. It is not a required
+check.
+Label `consensus-spec` when the PR touches `scripts/consensus-spec/` or
+`bcs-harness`, or fixes a check `known-failures.txt` names: the fixed
+entry is then stale and fails the next weekly run and ship PR until its
+line is deleted
+([`docs/consensus-tests.md`](../../../docs/consensus-tests.md#bitcoin-consensus-spec)).
+Label it too when the PR changes block download or the initial-sync write
+path. Peer-sync runs on labeled PRs, weekly and on manual dispatch.
+A ship PR runs the other three suites without the label. This label
+does not add a required check.
 
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 

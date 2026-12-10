@@ -905,3 +905,198 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
         encode_v2_contents(NetworkMessage::Block(genesis_block(Network::Regtest))).unwrap()
     );
 }
+
+#[test]
+fn encode_v2_contents_rejects_oversize_version_user_agent() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::codec::MAX_SUBVERSION_LENGTH;
+
+    let sock: std::net::SocketAddr = ([127, 0, 0, 1], 18444).into();
+    let ver = |len: usize| VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&sock, ServiceFlags::NONE),
+        sender: Address::new(&sock, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "x".repeat(len),
+        start_height: 0,
+        relay: false,
+    };
+    encode_v2_contents(NetworkMessage::Version(ver(MAX_SUBVERSION_LENGTH)))
+        .expect("256-byte user_agent encodes");
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::Version(ver(MAX_SUBVERSION_LENGTH + 1))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_SUBVERSION_LENGTH + 1
+    ));
+}
+
+/// Neighborhood of BIP324 encode/parse: inv and locator caps, an unknown
+/// command, a payload at Core's 4_000_000-byte limit, and the 12-byte
+/// command terminator.
+#[test]
+fn v2_encode_parse_caps_and_unknown_command() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::p2p::message::CommandString;
+    use bitcoin::p2p::message_blockdata::{GetBlocksMessage, GetHeadersMessage, Inventory};
+    use bitcoin::{BlockHash, Txid};
+    use rbitcoin_net::codec::{MAX_INV_SIZE, MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH};
+
+    let hash = BlockHash::from_byte_array([7u8; 32]);
+    let tx = Inventory::Transaction(Txid::all_zeros());
+    encode_v2_contents(NetworkMessage::Inv(vec![tx; MAX_INV_SIZE])).unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::Inv(vec![tx; MAX_INV_SIZE + 1])),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_INV_SIZE + 1
+    ));
+    encode_v2_contents(NetworkMessage::GetData(vec![tx; MAX_INV_SIZE])).unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetData(vec![tx; MAX_INV_SIZE + 1])),
+        Err(NetError::MessageTooLarge(_))
+    ));
+
+    let loc_ok = vec![hash; MAX_LOCATOR_SZ];
+    let loc_over = vec![hash; MAX_LOCATOR_SZ + 1];
+    encode_v2_contents(NetworkMessage::GetHeaders(GetHeadersMessage::new(
+        loc_ok.clone(),
+        hash,
+    )))
+    .unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetHeaders(GetHeadersMessage::new(
+            loc_over.clone(),
+            hash,
+        ))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_LOCATOR_SZ + 1
+    ));
+    encode_v2_contents(NetworkMessage::GetBlocks(GetBlocksMessage::new(
+        loc_ok, hash,
+    )))
+    .unwrap();
+    assert!(matches!(
+        encode_v2_contents(NetworkMessage::GetBlocks(GetBlocksMessage::new(
+            loc_over, hash,
+        ))),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_LOCATOR_SZ + 1
+    ));
+
+    let cmd = CommandString::try_from("xyzzy").expect("command");
+    let contents = encode_v2_contents(NetworkMessage::Unknown {
+        command: cmd,
+        payload: vec![],
+    })
+    .unwrap();
+    assert_eq!(contents[0], 0);
+    assert_eq!(&contents[1..6], b"xyzzy");
+
+    let mut huge = vec![0u8; 1 + MAX_PROTOCOL_MESSAGE_LENGTH];
+    huge[0] = 18;
+    parse_v2_contents(signet_magic(), &huge).unwrap();
+    huge.push(0);
+    assert!(matches!(
+        parse_v2_contents(signet_magic(), &huge),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_PROTOCOL_MESSAGE_LENGTH + 1
+    ));
+
+    let over_body = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from("xyzzy").expect("command"),
+        payload: vec![0u8; MAX_PROTOCOL_MESSAGE_LENGTH + 1],
+    });
+    assert!(matches!(over_body, Err(NetError::MessageTooLarge(_))));
+    // Equality with the cap is a legal body. `>` to `>=` rejects it.
+    let at_cap = encode_v2_contents(NetworkMessage::Unknown {
+        command: CommandString::try_from("xyzzy").expect("command"),
+        payload: vec![0u8; MAX_PROTOCOL_MESSAGE_LENGTH],
+    });
+    assert!(at_cap.is_ok(), "{at_cap:?}");
+
+    let verack = command_to_12("verack");
+    assert_eq!(command_from_12(&verack).unwrap(), "verack");
+}
+
+/// Kills `v2.rs:386 replace > with >=` in `read_packet`: a packet whose
+/// contents are exactly `MAX_V2_CONTENTS_LEN` (a max-size 4 MB message) must
+/// pass the length check. Only `MAX_V2_CONTENTS_LEN + 1` is too large.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_size_v2_packet_is_not_too_large() {
+    use bip324::OutboundCipher;
+
+    let magic = signet_magic();
+    let magic_b = magic.to_bytes();
+    let (client, server) = duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let (rh, wh) = tokio::io::split(server);
+        let reader = BufReader::new(rh);
+        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
+            .await
+            .expect("server handshake");
+        let (r, _w) = protocol.into_split();
+        let mut reader = V2SessionReader::from_protocol_reader(r);
+        read_v2_frame(&mut reader, magic).await
+    });
+
+    let (rh, wh) = tokio::io::split(client);
+    let reader = BufReader::new(rh);
+    let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
+        .await
+        .expect("client handshake");
+    let (_r, w) = protocol.into_split();
+    let (mut cipher, mut raw_w) = w.into_inner();
+    let max = MAX_V2_CONTENTS_LEN;
+    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(max)];
+    let plaintext = vec![0u8; max];
+    cipher
+        .encrypt(&plaintext, &mut packet, PacketType::Genuine, None)
+        .expect("encrypt max-size packet");
+    raw_w.write_all(&packet).await.unwrap();
+    raw_w.flush().await.unwrap();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(60), server_task)
+        .await
+        .expect("max-size read timed out")
+        .expect("server task join");
+    if let Err(NetError::MessageTooLarge(n)) = result {
+        panic!("contents of exactly MAX_V2_CONTENTS_LEN ({n}) must not be MessageTooLarge");
+    }
+}
+
+/// Kills `v2.rs:866 replace && with ||` in `bip324_halves`: an inbound
+/// handshake that fails for a reason other than a v1-looking key must surface
+/// that error. Only V1Peer on inbound maps to "magic-prefixed ellswift",
+/// which makes `peer.rs` park the inbound slot until peertimeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_handshake_eof_is_not_parked_as_magic_prefixed() {
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{timeout, Duration};
+
+    let magic = Magic::from(Network::Regtest);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        open_v2(stream, magic, true).await.map(|_| ())
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    // Not network magic, so the v1 prefix wait ends at once; then a short
+    // key and EOF.
+    client.write_all(&[0xff; 10]).await.unwrap();
+    client.flush().await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(client);
+
+    let result = timeout(Duration::from_secs(10), server)
+        .await
+        .expect("inbound handshake did not finish")
+        .expect("server task join");
+    match result {
+        Ok(()) => panic!("a 10-byte key must fail the handshake"),
+        Err(NetError::Protocol("magic-prefixed ellswift")) => {
+            panic!("a plain inbound handshake failure must not map to magic-prefixed ellswift")
+        }
+        Err(_) => {}
+    }
+}

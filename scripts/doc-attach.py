@@ -30,7 +30,6 @@ import subprocess
 import sys
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-RAW_OPEN = re.compile(r'(?:br|cr|r)(#*)"')
 
 
 def git(root: str, *args: str) -> str:
@@ -48,60 +47,9 @@ def load_unwrap():
     return mod
 
 
-# Past a char literal that starts at an index, or None for a lifetime.
-char_end = load_unwrap()._char_end
-
-
-def code_only(src: str) -> str:
-    """`src` with comments, strings, and char literals spaced out.
-
-    Newlines stay, so line numbers hold. A string may cross lines, and block
-    comments nest.
-    """
-    out = list(src)
-    n = len(src)
-
-    def blank(start: int, end: int) -> int:
-        for k in range(start, min(end, n)):
-            if out[k] != "\n":
-                out[k] = " "
-        return end
-
-    i = 0
-    while i < n:
-        c = src[i]
-        if src.startswith("//", i):
-            end = src.find("\n", i)
-            i = blank(i, n if end < 0 else end)
-        elif src.startswith("/*", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if src.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif src.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            i = blank(i, j)
-        elif c == '"':
-            j = i + 1
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            i = blank(i, j + 1)
-        elif c in "rbc" and not (i and (src[i - 1].isalnum() or src[i - 1] == "_")):
-            raw = RAW_OPEN.match(src, i)
-            if raw:
-                closer = '"' + raw.group(1)
-                end = src.find(closer, raw.end())
-                i = blank(i, n if end < 0 else end + len(closer))
-            else:
-                i += 1
-        elif c == "'":
-            end = char_end(src, i)
-            i = blank(i, end) if end is not None else i + 1
-        else:
-            i += 1
-    return "".join(out)
+# The one Rust lexer the lint scripts share: comments, strings (raw, byte,
+# and C forms), and char literals become spaces; newlines stay.
+code_only = load_unwrap().blank_non_code
 
 
 def classify(text: str) -> list[str | None]:

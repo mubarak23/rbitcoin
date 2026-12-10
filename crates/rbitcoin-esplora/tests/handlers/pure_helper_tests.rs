@@ -1,6 +1,5 @@
 use rbitcoin_esplora::handlers::{
-    block_summary_json, fee_estimates_from, outspend_json, skip_rows_after, sort_txs_newest_first,
-    summaries_json, truncate_page,
+    block_summary_json, fee_estimates_from, outspend_json, sort_txs_newest_first, summaries_json,
 };
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
@@ -67,7 +66,7 @@ fn fee_routes_keep_the_estimator_resolution() {
 
 #[test]
 fn block_summary_bits_u32_and_witness_size_weight() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let hash = seed_genesis(&q);
     let summary = block_summary_json(&q, &hash).expect("summary");
     assert!(
@@ -88,12 +87,11 @@ fn block_summary_bits_u32_and_witness_size_weight() {
     assert_eq!(summary["mediantime"], json!(mtp));
     let missing = rbitcoin_esplora::server::store_err(rbitcoin_store::StoreError::NotFound);
     assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn outspend_json_spent_includes_vin() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let _hash = seed_genesis(&q);
     let create_fk = q.tx_fk_by_txid(&[0xcb; 32]).unwrap().unwrap();
     let spend = (
@@ -169,7 +167,6 @@ fn outspend_json_spent_includes_vin() {
             "one txid lookup for every output"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -180,8 +177,8 @@ fn bare_multisig_of_three_bytes_is_multisig() {
 }
 
 #[test]
-fn newest_sort_skip_and_page_cut() {
-    // `sort_txs_newest_first`, `skip_rows_after`, `truncate_page`. `/txs` pages call these.
+fn newest_sort_puts_unconfirmed_first() {
+    // `sort_txs_newest_first` orders unconfirmed rows before confirmed leftovers.
     let unconf = json!({"txid": "aa", "status": {"confirmed": false}});
     let conf = json!({"txid": "bb", "status": {"confirmed": true, "block_height": 1}});
     for mut rows in [
@@ -192,30 +189,11 @@ fn newest_sort_skip_and_page_cut() {
         assert_eq!(rows[0]["txid"], "aa");
         assert_eq!(rows[1]["txid"], "bb");
     }
-    let mut id = [0u8; 32];
-    id[0] = 1;
-    let hex = rbitcoin_esplora::server::block_hash_hex(&id);
-    let rows = vec![
-        json!({"txid": "00"}),
-        json!({"txid": hex}),
-        json!({"txid": "ff"}),
-    ];
-    let rest = skip_rows_after(rows, Some(id)).unwrap();
-    assert_eq!(rest.len(), 1);
-    assert_eq!(rest[0]["txid"], "ff");
-    let mut page: Vec<_> = (0..25).map(|i| json!(i)).collect();
-    truncate_page(&mut page, 25);
-    assert_eq!(page.len(), 25);
-    assert_eq!(page[24], json!(24));
-    page.push(json!(25));
-    truncate_page(&mut page, 25);
-    assert_eq!(page.len(), 25);
-    assert_eq!(page[24], json!(24));
 }
 
 #[test]
 fn summary_time_at_height_zero_and_no_position_below() {
-    let (dir, q) = temp_query();
+    let (_dir, q) = temp_query();
     let _hash = seed_genesis(&q);
     let fk = q.tx_fk_by_txid(&[0xcb; 32]).unwrap().unwrap();
     let items = [
@@ -232,8 +210,36 @@ fn summary_time_at_height_zero_and_no_position_below() {
             tx_fk: fk,
         },
     ];
-    let v = summaries_json(&q, &items).unwrap();
+    let view = q.pin_chain_view().unwrap().expect("genesis");
+    let v = summaries_json(&q, &items, &view).unwrap();
     assert_eq!(v[0]["time"], 1, "{v}");
     assert!(v[1].get("tx_position").is_none(), "{v}");
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn encode_txid_array_json_matches_serde_and_predicted_length() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::Txid;
+    use rbitcoin_esplora::handlers::{encode_txid_array_json, encoded_txids_len};
+
+    assert_eq!(encoded_txids_len(0), 2);
+    assert_eq!(encode_txid_array_json(&[]), b"[]");
+
+    for count in [1usize, 3, 70] {
+        let txids: Vec<Txid> = (0..count)
+            .map(|i| {
+                let mut raw = [0u8; 32];
+                raw[0] = (i & 0xff) as u8;
+                raw[31] = ((i >> 8) as u8).wrapping_add(0xa0);
+                Txid::from_byte_array(raw)
+            })
+            .collect();
+        let encoded = encode_txid_array_json(&txids);
+        assert_eq!(encoded.len(), encoded_txids_len(count));
+        let expected: Vec<String> = txids
+            .iter()
+            .map(|t| rbitcoin_esplora::server::block_hash_hex(&t.to_byte_array()))
+            .collect();
+        assert_eq!(encoded, serde_json::to_vec(&expected).unwrap());
+    }
 }

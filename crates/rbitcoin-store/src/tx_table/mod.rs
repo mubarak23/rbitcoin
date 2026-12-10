@@ -7,7 +7,7 @@ use crate::error::StoreError;
 use crate::hashhead::HeadOpenOpts;
 use crate::segmented_head::SegmentedTxHead;
 use crate::var_table::VarTable;
-use rbitcoin_primitives::{le_i32, read_uleb128, write_uleb128, Fk, TableKind};
+use rbitcoin_primitives::{le_i32, read_uleb128, write_uleb128, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,6 +38,43 @@ pub type OutsByRangeOut = (
 );
 /// `spent.body` slot: spender fk + flags + vin.
 pub type SpenderSlot = (Fk, u8, u32);
+
+/// Spend slots already in the delta, the `spent.body` runs still to read,
+/// and the delta values that go back over those runs.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TxoutsetHoles {
+    /// What the delta already knows, before any base page is read.
+    pub slots: Vec<Vec<(bool, Fk)>>,
+    /// Every slot whose page has a base. Delta overrides stay in `missing`
+    /// too, so one override does not split the base read.
+    pub missing: Vec<(usize, usize, u64)>,
+    /// `(create index, vout, raw slot)` to apply after the base reads land.
+    pub overrides: Vec<(usize, usize, [u8; 8])>,
+}
+
+/// One output from a `txout.body` record the txoutset scan kept.
+///
+/// `spender` is null when the output is unspent. `multi` means `spender` is a
+/// list head, not a sole spending transaction.
+#[derive(Clone, Debug)]
+pub struct SpanOutput {
+    pub vout: u32,
+    pub value: u64,
+    pub script: Vec<u8>,
+    pub multi: bool,
+    pub spender: Fk,
+    /// Left false. The scan omits outputs spent at the requested height.
+    pub spent: bool,
+}
+
+/// One create visited by [`crate::Store::for_each_live_create_at`].
+#[derive(Clone, Debug)]
+pub struct SpanCreate {
+    pub fk: Fk,
+    pub txid: [u8; 32],
+    pub outputs: Vec<SpanOutput>,
+}
 /// Slots at each asked offset, and what the `spent.body` peeks read.
 pub type SpendMetaRead = (Vec<Option<SpenderSlot>>, crate::idx_body_pipeline::PeekIo);
 
@@ -111,8 +148,8 @@ impl TxRecord {
     }
 }
 
-/// Schema-17 thin `txout` meta flags (codec only until Class A cutover).
-/// Bit 7 must be set so a v1 schema-15 prefix (`01 00 00 00`) cannot decode.
+/// Schema-17 thin `txout` meta flags. Bit 7 must be set so a v1 schema-15
+/// prefix (`01 00 00 00`) cannot decode.
 #[doc(hidden)]
 pub const BODY_META_V17_LAYOUT17: u8 = 1 << 7;
 #[doc(hidden)]
@@ -439,7 +476,7 @@ impl OutputRecord {
         let (exp, mantissa) = amount_exp_mantissa(value);
         write_uleb128(out, mantissa);
         let kind = encode_script_kind_v17(script, out);
-        out[flags_at] = kind | (exp << 4);
+        out[flags_at] = DisjointBits::place_above(u64::from(kind), u64::from(exp), 4) as u8;
     }
 
     /// Capacity upper bound matching [`Self::encoded_len`] without an [`OutputRecord`].
@@ -516,24 +553,6 @@ impl OutputRecord {
     /// Capacity upper bound for encode buffers (not byte-exact).
     pub fn encoded_len(&self) -> usize {
         1 + 10 + 9 + self.script.len()
-    }
-
-    /// Exact on-wire length matching [`Self::encode_into`].
-    #[inline]
-    pub fn encoded_len_exact(&self) -> usize {
-        use crate::compact::{
-            classify_script, SCRIPT_KIND_V17_OP_RETURN_PUSH, SCRIPT_KIND_V17_RAW,
-        };
-        use rbitcoin_primitives::{compact_size_len, uleb128_len};
-        let (_exp, mantissa) = amount_exp_mantissa(self.value);
-        let (kind, payload) = classify_script(&self.script);
-        let payload_len = match kind {
-            SCRIPT_KIND_V17_RAW | SCRIPT_KIND_V17_OP_RETURN_PUSH => {
-                compact_size_len(payload.len() as u64) + payload.len()
-            }
-            _ => payload.len(),
-        };
-        1 + uleb128_len(mantissa) + payload_len
     }
 
     /// Sole-spender slot length in `spent.body`.
@@ -697,7 +716,6 @@ pub struct TxTable {
     pub create_loc: crate::create_loc::CreateLoc,
     pub seqsigwit_loc: crate::delta_loc::DeltaLoc,
     /// Segmented fixed-bits heads + seal-time fuse8.
-    /// Segmented fixed-bits heads + seal-time fuse8.
     pub head: SegmentedTxHead,
     /// Dense create_fk-ordered txids (schema 13+).
     pub txids: crate::txid_body::TxidBody,
@@ -820,9 +838,10 @@ pub(crate) fn refuse_below_committed(count: u64, committed: u64) -> Result<(), S
 fn open_or_create_create_loc_above(
     dir: &Path,
     floor: u64,
+    keep_through: Option<u64>,
 ) -> Result<crate::create_loc::CreateLoc, StoreError> {
     if dir.join("create.loc").exists() {
-        crate::create_loc::CreateLoc::open_above(dir, floor)
+        crate::create_loc::CreateLoc::open_above(dir, floor, keep_through)
     } else if class_a_body_occupied(dir, "txout") {
         Err(StoreError::Corrupt("invariant: create.loc missing"))
     } else {
@@ -833,14 +852,60 @@ fn open_or_create_create_loc_above(
 fn open_or_create_seqsigwit_loc_above(
     seqsigwit_dir: &Path,
     floor: u64,
+    keep_through: Option<u64>,
 ) -> Result<crate::delta_loc::DeltaLoc, StoreError> {
     if seqsigwit_dir.join("seqsigwit.loc").exists() {
-        crate::delta_loc::DeltaLoc::open_above(seqsigwit_dir, "seqsigwit", floor)
+        crate::delta_loc::DeltaLoc::open_above(seqsigwit_dir, "seqsigwit", floor, keep_through)
     } else if class_a_body_occupied(seqsigwit_dir, "seqsigwit") {
         Err(StoreError::Corrupt("invariant: seqsigwit.loc missing"))
     } else {
         crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit")
     }
+}
+
+/// Class A stems a pre-0.10 master build could leave a `.kept` image for.
+const PRE_0_10_CLASS_A_STEMS: [&str; 16] = [
+    "txout.body",
+    "seqsigwit.body",
+    "spent.body",
+    "create.loc",
+    "create.loc.ovf",
+    "create.off",
+    "seqsigwit.loc",
+    "seqsigwit.loc.ovf",
+    "seqsigwit.off",
+    "txid.body",
+    "txstat.body",
+    "txstat.ovf",
+    "txstat.blk",
+    "input.loc",
+    "input.off",
+    "input.body",
+];
+
+/// A datadir a pre-0.10 master build left a Class A tear guard in may hold
+/// the only copy of a page. 0.10 replays it; this binary refuses instead of
+/// reading a zeroed page and calling it a create. The files stay on disk.
+fn refuse_pre_0_10_class_a_images(dir: &Path, seqsigwit_dir: &Path) -> Result<(), StoreError> {
+    for name in ["tear_guard", "tear_guard.plan", "tear_guard.plan.tmp"] {
+        let path = dir.join(name);
+        if path.try_exists().map_err(|e| StoreError::io(&path, e))? {
+            return Err(StoreError::Corrupt(
+                "pre-0.10 Class A tear guard on disk; open this datadir once with 0.10",
+            ));
+        }
+    }
+    for base in [dir, seqsigwit_dir] {
+        for stem in PRE_0_10_CLASS_A_STEMS {
+            let path = base.join(format!("{stem}.kept"));
+            if path.try_exists().map_err(|e| StoreError::io(&path, e))? {
+                return Err(StoreError::Corrupt(
+                    "pre-0.10 Class A image on disk; open this datadir once with 0.10",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -1064,7 +1129,6 @@ pub fn class_a_skew_assert_aligned(
 }
 
 #[doc(hidden)]
-///
 /// `named` is the highest create a durable record names: a `header_txs`
 /// range, or [`CLASS_A_SYNCED_NAME`]. Every such record was written after a
 /// Class A sync, so every create through `named` is on the device and every
@@ -1257,6 +1321,7 @@ fn run_before_seal_hook(txs: &TxTable) {
     let _ = txs;
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     pub(crate) static WRITERS_AT_LATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1405,8 +1470,6 @@ fn note_spend_meta_read(groups: usize) {
     }
 }
 
-/// `spent.body` as the spend delta folds into it. Every folded slot is below
-/// the published end.
 /// `spent.body` as the spend delta's fold target. After open, `table` is
 /// the table whose Class A latch the sync runs under: the barrier syncs the
 /// same fd. Open has no table yet, and no barrier runs before it returns.
@@ -1456,8 +1519,8 @@ impl crate::spend_delta::SpentBody for SpentFold<'_> {
 ///
 /// A `spent.body` written up to its published end was filled by an older
 /// schema's Class A: a schema-30 body is sparse, and before its first
-/// commit no fold has extended it. Such a body, and a schema-29 page log if
-/// there is one, become the delta's first generation. `Store` removes the 29
+/// commit no fold has extended it. Such a body becomes the delta's first
+/// generation. `Store` removes the 29
 /// files only after `meta` 30 is durable. A crash before that adopts again at
 /// the next open, which skips a delta that already published. A populated
 /// schema-30 body with no `spent.delta/` refuses: its spends were only there. A sparse body can reach its published
@@ -1479,6 +1542,18 @@ fn open_spend_delta(
     let populated = body_end > crate::file::FILE_HEADER_LEN as u64;
     // 30 and 31 both keep a sparse `spent.body`. Only an older meta filled it.
     let spend_delta_meta = opened_schema.is_some_and(|v| v >= 30);
+    // A committed 29 page log may hold spends that the body does not. No
+    // release wrote one; a development build did. Refuse rather than drop it.
+    let v29_commit = dir.join(crate::spend_pages_v29::SPEND_PAGES_COMMIT_NAME);
+    if !spend_delta_meta
+        && v29_commit
+            .try_exists()
+            .map_err(|e| StoreError::io(&v29_commit, e))?
+    {
+        return Err(StoreError::Corrupt(
+            "schema-29 spend.pages log is from a development build; open once with 0.10 to adopt it",
+        ));
+    }
     let filled_by_class_a = physical >= body_end && !spend_delta_meta;
     if populated && !filled_by_class_a && !dir.join(crate::spend_delta::SPEND_DELTA_DIR).exists() {
         return Err(StoreError::Corrupt(
@@ -1490,12 +1565,125 @@ fn open_spend_delta(
         &mut SpentFold::at_open(spent),
         crate::spend_delta::Policy::DEFAULT,
     )?;
-    let v29 = crate::spend_pages_v29::read(dir, body_end)?;
     if populated && filled_by_class_a {
-        let (images, tip) = v29.map_or((Vec::new(), 0), |v| (v.images, v.tip));
-        log.adopt_v29(images, tip, &SpentFold::at_open(spent))?;
+        log.adopt_v29(&SpentFold::at_open(spent))?;
     }
     Ok(log)
+}
+
+pub(crate) fn span_outs_from_raw(
+    raw: &[u8],
+    n_out: u32,
+    need: &[u32],
+    secret: &crate::store_secret::StoreSecret,
+) -> Result<Vec<SpanOutput>, StoreError> {
+    let (_meta, live, _) = decode_packed_tx_outs_exact(raw, n_out, need, Some(secret))?;
+    if live.len() != need.len() {
+        return Err(StoreError::Corrupt("txout span live vouts"));
+    }
+    let mut coins = Vec::with_capacity(live.len());
+    for (vout, rec) in live {
+        coins.push(SpanOutput {
+            vout,
+            value: rec.value,
+            script: rec.script,
+            multi: false,
+            spender: Fk::NULL,
+            spent: false,
+        });
+    }
+    Ok(coins)
+}
+
+fn spent_flag_field(raw: &[u8]) -> Result<(bool, Fk), StoreError> {
+    let (flags, field, _vin) = decode_spent_slot(raw)?;
+    Ok((flags & output_flags::MULTI_SPENDER != 0, field))
+}
+
+/// Exclusive end of the spent-body run that starts at `at`.
+///
+/// The next slot joins only when it is the next 8 bytes and the run stays
+/// within [`SCRIPT_HASH_COLLECT_SPAN`].
+pub(crate) fn spent_run_end(missing: &[(usize, usize, u64)], at: usize) -> usize {
+    let slot = OutputRecord::SPENT_SLOT_LEN as u64;
+    let max_end = at + (SCRIPT_HASH_COLLECT_SPAN / slot) as usize;
+    let mut end = at + 1;
+    while end < missing.len() && end < max_end && missing[end].2 == missing[end - 1].2 + slot {
+        end += 1;
+    }
+    end
+}
+
+pub(crate) fn apply_spent_buf(
+    buf: &[u8],
+    slots: &[(usize, usize, u64)],
+    group: &mut [Vec<(bool, Fk)>],
+) -> Result<(), StoreError> {
+    for (i, (k, v, _)) in slots.iter().enumerate() {
+        let rel = i * OutputRecord::SPENT_SLOT_LEN;
+        let end = rel + OutputRecord::SPENT_SLOT_LEN;
+        if end > buf.len() {
+            return Err(StoreError::Corrupt("spent span short"));
+        }
+        group[*k][*v] = spent_flag_field(&buf[rel..end])?;
+    }
+    Ok(())
+}
+
+fn check_answers(
+    index: &[(usize, usize)],
+    abs: &[u64],
+    logged: &[crate::spend_delta::SlotAt],
+) -> Result<(), StoreError> {
+    if logged.len() == index.len() && abs.len() == index.len() {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt("txoutset slot answer length"))
+}
+
+/// Turn one delta answer per output into the base runs and their overrides.
+fn txoutset_holes_from(
+    locs: &[crate::create_loc::CreateLocPair],
+    abs: &[u64],
+    index: Vec<(usize, usize)>,
+    logged: Vec<crate::spend_delta::SlotAt>,
+) -> Result<TxoutsetHoles, StoreError> {
+    check_answers(&index, abs, &logged)?;
+    let mut group = locs
+        .iter()
+        .map(|pair| vec![(false, Fk::NULL); pair.n_out as usize])
+        .collect::<Vec<_>>();
+    let mut missing = Vec::new();
+    let mut overrides = Vec::new();
+    for (i, ((k, v), at)) in index.into_iter().zip(logged).enumerate() {
+        if at.body {
+            missing.push((k, v, abs[i]));
+            if let Some(raw) = at.value {
+                overrides.push((k, v, raw));
+            }
+            continue;
+        }
+        let Some(raw) = at.value else {
+            return Err(StoreError::Corrupt("txoutset slot without a body"));
+        };
+        group[k][v] = spent_flag_field(&raw)?;
+    }
+    Ok(TxoutsetHoles {
+        slots: group,
+        missing,
+        overrides,
+    })
+}
+
+/// Put the delta's values back over the base pages that were just read.
+pub(crate) fn apply_spent_overrides(
+    overrides: &[(usize, usize, [u8; 8])],
+    group: &mut [Vec<(bool, Fk)>],
+) -> Result<(), StoreError> {
+    for &(k, v, raw) in overrides {
+        group[k][v] = spent_flag_field(&raw)?;
+    }
+    Ok(())
 }
 
 impl TxTable {
@@ -1644,7 +1832,7 @@ impl TxTable {
         opts: HeadOpenOpts,
         store: Option<OpenedFromStore>,
     ) -> Result<Self, StoreError> {
-        crate::class_a_legacy::replay_and_drop(dir, seqsigwit_dir)?;
+        refuse_pre_0_10_class_a_images(dir, seqsigwit_dir)?;
         crate::store::rename_legacy_inwit_files(dir)?;
         crate::store::rename_legacy_input_files(dir)?;
         crate::store::rename_legacy_inwit_files(seqsigwit_dir)?;
@@ -1663,10 +1851,15 @@ impl TxTable {
         let synced_named = read_class_a_synced(dir)?;
         let named = store.map(|s| s.committed.max(synced_named));
         let at_least = named.unwrap_or(0);
-        let create_loc = open_or_create_create_loc_above(dir, at_least)?;
-        // A pruned witness locator is cut on purpose: no floor.
+        // Open keeps and serves no row past `named`: an append no sync
+        // covered can leave its length on the device without its rows
+        // (#2251). A dropped row is read only to decide a refusal.
+        let create_loc = open_or_create_create_loc_above(dir, at_least, named)?;
+        // A pruned witness locator is cut on purpose: no floor. Its rows past
+        // `named` are still unsynced.
         let witness_floor = if prune_seqsigwit_mode { 0 } else { at_least };
-        let seqsigwit_loc = open_or_create_seqsigwit_loc_above(seqsigwit_dir, witness_floor)?;
+        let seqsigwit_loc =
+            open_or_create_seqsigwit_loc_above(seqsigwit_dir, witness_floor, named)?;
         let loc_count = create_loc.count();
         // The sidecar is prune mode for reads and later appends. The witness
         // stem still seals the tip until its locator no longer covers creates.
@@ -1723,7 +1916,7 @@ impl TxTable {
         let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open(seqsigwit_dir)?
+            crate::input::Input::open_through(seqsigwit_dir, named)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
         {
@@ -1904,7 +2097,7 @@ impl TxTable {
                     );
                 }
             })?;
-            t.head.flush()?;
+            t.head.flush_after_rebuild()?;
             rbitcoin_log::info!(
                 "store: tx.head rebuild complete inserted={inserted} bodies={} bits={} segs={}",
                 t.count(),
@@ -1925,13 +2118,13 @@ impl TxTable {
                      covered={covered} n={n} — rebuild tail"
                 );
                 t.backfill_head_from(first)?;
-                t.head.flush()?;
+                t.head.flush_after_rebuild()?;
             } else if covered < n {
                 rbitcoin_log::info!(
                     "store: tx.head lags Class A covered={covered} n={n} — backfill tail"
                 );
                 t.backfill_head_from(covered.saturating_add(1))?;
-                t.head.flush()?;
+                t.head.flush_after_rebuild()?;
             }
             t.tag_untagged_open_heads()?;
         }
@@ -2729,9 +2922,9 @@ impl TxTable {
 
     /// Bulk 8-byte spender meta reads at absolute `spent.body` file offsets.
     ///
-    /// Returns `(spender_field, flags)` — multi = `flags & MULTI_SPENDER`.
-    /// Backend from [`spend_meta_backend`] / global `RBITCOIN_IO` /
-    /// global `RBITCOIN_IO` (`uring` \| `pread`). Out-of-range / short → `None`.
+    /// Returns `(spender_field, flags, vin)` per offset; `spent.ovf` uses
+    /// `flags & MULTI_SPENDER`. Backend from [`spend_meta_backend`] (global
+    /// `RBITCOIN_IO`). Out-of-range / short → `None`.
     pub fn get_spender_meta_at_abs_batch(
         &self,
         abs_offs: &[u64],
@@ -2945,6 +3138,11 @@ impl TxTable {
         self.spend_pages.stats()
     }
 
+    /// Highest tip `spent.delta/commit` says it sealed. `None` with no ring.
+    pub(crate) fn spend_commit_sealed_tip(&self) -> Option<u32> {
+        self.spend_pages.commit_sealed_tip()
+    }
+
     pub(crate) fn bind_spend_sync_wake(&self, wake: crate::spend_delta::SpendSyncWake) {
         self.spend_pages.bind_sync_wake(wake);
     }
@@ -2971,6 +3169,14 @@ impl TxTable {
         K: FnMut(&[u8; OutputRecord::SPENT_SLOT_LEN]) -> Result<bool, StoreError>,
     {
         self.spend_pages.drop_spends_above(tip, keep)
+    }
+
+    pub(crate) fn cap_sealed_tip(&self, tip: u32) {
+        self.spend_pages.cap_sealed_tip(tip);
+    }
+
+    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+        self.spend_pages.lower_sealed_tip(tip)
     }
 
     /// Record one decided spend slot as a delta note. Class A writes no
@@ -3202,6 +3408,36 @@ impl TxTable {
     pub fn sample_reset_outputs_decoded(&self) -> u64 {
         self.outputs_decoded
             .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Spend slots the delta already knows, and the `spent.body` pages to read.
+    ///
+    /// Does not read `txout.body`, `txid.body`, or `spent.body`. Every slot
+    /// on a page with a base goes into `missing`, including one the delta
+    /// already overrides, so an override does not split the base read. The
+    /// override is applied after that read.
+    #[doc(hidden)]
+    pub fn txoutset_missing_slots(
+        &self,
+        locs: &[crate::create_loc::CreateLocPair],
+    ) -> Result<TxoutsetHoles, StoreError> {
+        if locs.is_empty() {
+            return Ok(TxoutsetHoles {
+                slots: Vec::new(),
+                missing: Vec::new(),
+                overrides: Vec::new(),
+            });
+        }
+        let mut abs = Vec::new();
+        let mut index = Vec::new();
+        for (k, pair) in locs.iter().enumerate() {
+            for v in 0..pair.n_out {
+                abs.push(spent_abs(pair.spent.0, v));
+                index.push((k, v as usize));
+            }
+        }
+        let logged = self.spend_pages.slots_at_with_body(&abs)?;
+        txoutset_holes_from(locs, &abs, index, logged)
     }
 
     /// Walk create_fks `first..=last` from a coalesced `txout.body` span (one idx
@@ -4212,10 +4448,13 @@ impl TxTable {
     }
 
     pub(crate) fn latch_class_a_failure(&self) {
-        let writers = self
-            .class_a_writes
-            .load(std::sync::atomic::Ordering::Acquire);
-        WRITERS_AT_LATCH.with(|slot| slot.set(writers));
+        #[cfg(debug_assertions)]
+        {
+            let writers = self
+                .class_a_writes
+                .load(std::sync::atomic::Ordering::Acquire);
+            WRITERS_AT_LATCH.with(|slot| slot.set(writers));
+        }
         let first = !self
             .class_a_failed
             .swap(true, std::sync::atomic::Ordering::AcqRel);

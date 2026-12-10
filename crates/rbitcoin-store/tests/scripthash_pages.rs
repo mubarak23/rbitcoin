@@ -120,13 +120,25 @@ fn sh_page_delta_refuses_raw_u64_leftover() {
 
 #[test]
 fn layout_constants_pin_32b_slot_and_4k_page() {
-    // Full OA slot stays 32 B (documented contract; head module owns key len).
+    // Head slot is key16 + pack8 = 24 B (head module owns key len).
     assert_eq!(rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE, 24);
     assert_eq!(rbitcoin_store::scripthash_layout::SH_HEAD_VALUE_LEN, 8);
     assert_eq!(SH_PAGE_SIZE, 4096);
     assert_eq!(SH_PAGE_HEADER_LEN, 8);
     assert_eq!(SH_PAGE_FK_CAP, 511);
     assert_eq!(SH_FLAG_BIT, 1u64 << 63);
+}
+
+#[test]
+fn page_index_past_the_header_is_rejected() {
+    // `page_last_and_next_roundtrip` writes small offsets. The 5-byte
+    // header holds an index below 2^39.
+    let mut page = [0u8; SH_PAGE_SIZE];
+    let page_len = SH_PAGE_SIZE as u64;
+    let bound = 1u64 << 39;
+    assert!(sh_page_write_packed(&mut page, false, (bound - 1) * page_len).is_ok());
+    assert!(sh_page_write_packed(&mut page, true, bound * page_len).is_err());
+    assert!(sh_page_write_packed(&mut page, false, (bound + 1) * page_len).is_err());
 }
 
 #[test]
@@ -387,4 +399,96 @@ fn sh_page_extent_and_count_roundtrip() {
     sh_page_init_empty(&mut plain);
     assert_eq!(sh_page_extent(&plain).unwrap(), None);
     assert_eq!(sh_page_extent_creates(&plain), 0);
+}
+
+/// Sequential 1-byte deltas fill a ver=1 page to `STREAM_MAX` bytes, then split.
+/// `used + add > STREAM_MAX` vs `>=` / `==` only shows up on that exact fill.
+#[test]
+fn chunk_ranges_first_page_fills_stream_max() {
+    let n = SH_PAGE_STREAM_MAX + SH_PAGE_STREAM_MAX + 100;
+    let fks: Vec<Fk> = (1..=n as u64).map(Fk).collect();
+    let chunks = sh_page_chunk_ranges(&fks).unwrap();
+    assert!(
+        chunks.len() >= 3,
+        "two stream pages plus a remainder, got {chunks:?}"
+    );
+    let (start, end) = chunks[0];
+    assert_eq!(start, 0);
+    assert_eq!(
+        end, SH_PAGE_STREAM_MAX,
+        "first ver=1 chunk is STREAM_MAX one-byte deltas"
+    );
+    let wide: Vec<Fk> = (0..SH_PAGE_STREAM_MAX as u64)
+        .map(|i| Fk(2 + i * 128))
+        .collect();
+    let wide_chunks = sh_page_chunk_ranges(&wide).unwrap();
+    assert!(
+        wide_chunks.len() >= 2,
+        "2-byte deltas of STREAM_MAX fks must split, got {wide_chunks:?}"
+    );
+    assert_eq!(wide_chunks[0].0, 0);
+    let first_n = wide_chunks[0].1 - wide_chunks[0].0;
+    assert!(
+        first_n < SH_PAGE_STREAM_MAX,
+        "2-byte deltas must split before STREAM_MAX fks, first={first_n}"
+    );
+}
+
+#[test]
+fn sh_page_write_stream_u16_overflow() {
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut page);
+    let over: Vec<u64> = (1..=(u16::MAX as u64) + 1).collect();
+    match sh_page_write_stream(&mut page, &over) {
+        Err(StoreError::Corrupt(m)) => {
+            assert!(m.contains("exceed page capacity"), "{m}");
+        }
+        other => panic!("u16::MAX+1 must refuse, got {other:?}"),
+    }
+}
+
+#[test]
+fn sh_page_require_delta_empty_raw_is_ok() {
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut page);
+    page[SH_PAGE_OFF_VER] = 0;
+    page[SH_PAGE_OFF_N_FKS..SH_PAGE_OFF_N_FKS + 2].copy_from_slice(&0u16.to_le_bytes());
+    sh_page_require_delta(&page).unwrap();
+    assert!(sh_page_entries(&page).unwrap().is_empty());
+}
+
+#[test]
+fn sh_page_stream_tail_exact_fill_is_not_overrun() {
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut page);
+    let mut n = 0u64;
+    loop {
+        n += 1;
+        if !sh_page_try_append(&mut page, Fk(n)).unwrap() {
+            break;
+        }
+    }
+    let (used, last) = sh_page_stream_tail(&page).unwrap();
+    assert_eq!(last, Some(Fk(n - 1)));
+    assert_eq!(
+        used,
+        sh_page_stream_cap(&page),
+        "try_append must fill every stream byte"
+    );
+}
+
+#[test]
+fn split_last_chunk_keeps_an_exact_extent_page() {
+    // 4100 one-byte ulebs do not fit a ver=2 page (4072 stream bytes).
+    let fks: Vec<Fk> = (1..=4100).map(Fk).collect();
+    let mut chunks = vec![(0, fks.len())];
+    split_last_chunk_for_extent(&fks, &mut chunks);
+    assert!(chunks.len() >= 2, "extent header must split the tail");
+    let (start, end) = *chunks.last().unwrap();
+    assert!(end - start < 4100);
+    assert!(end - start <= SH_PAGE_EXTENT_STREAM_MAX);
+    let small = vec![Fk(1), Fk(2)];
+    let mut one = vec![(0, small.len())];
+    split_last_chunk_for_extent(&small, &mut one);
+    assert_eq!(one, vec![(0, 2)]);
 }

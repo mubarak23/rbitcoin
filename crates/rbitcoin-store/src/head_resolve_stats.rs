@@ -228,8 +228,8 @@ impl Sample {
         }
         let mut sum = 0u64;
         let last = (k as usize).min(AGE_CAP - 1);
-        for i in 0..=last {
-            sum = sum.saturating_add(self.age_hit[i]);
+        for hit in self.age_hit.iter().take(last + 1) {
+            sum = sum.saturating_add(*hit);
         }
         sum as f64 / n as f64
     }

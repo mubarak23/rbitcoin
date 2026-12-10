@@ -3,13 +3,13 @@
 //! Head key = first 16 B of SHA256(spk). Value = pack8 (8 B).
 //!
 //! **Schema 18:** Empty / Inline (1 FK) / **Slab** `{class,used,off}` /
-//! **Paged** (megakey last 4 KiB page off) / **Extent** (mode 11).
-//! See [`crate::scripthash_pages`] for page buffer layout.
+//! **Extent** (mode 11, megakey last 4 KiB page off). Mode 10 (old Paged)
+//! refuses on unpack. See [`crate::scripthash_pages`] for page buffer layout.
 //!
 //! Store open refuses a durable pre-15 SH index.
 
 use crate::error::StoreError;
-use rbitcoin_primitives::Fk;
+use rbitcoin_primitives::{DisjointBits, Fk};
 
 /// Body / page entry: create Class A fk only.
 pub const SH_ENTRY_LEN: usize = 8;
@@ -124,7 +124,7 @@ impl ShHeadValue {
         }
     }
 
-    /// All create_tx_fks in this value (inline only; paged needs body read).
+    /// All create_tx_fks in this value (inline only; an extent needs a body read).
     pub fn inline_fks(&self) -> Vec<Fk> {
         self.inline_entries().to_vec()
     }
@@ -163,16 +163,23 @@ pub fn pack8(v: &ShHeadValue) -> Result<u64, StoreError> {
             if *off > SH8_OFF_MASK || u64::from(*class) > SH8_CLASS_MASK {
                 return Err(StoreError::Corrupt("sh pack8: slab field overflow"));
             }
-            Ok((1u64 << SH8_MODE_SHIFT)
-                | (*off & SH8_OFF_MASK)
-                | ((u64::from(*used) & SH8_USED_MASK) << SH8_USED_SHIFT)
-                | ((u64::from(*class) & SH8_CLASS_MASK) << SH8_CLASS_SHIFT))
+            let fields = DisjointBits::place_above(
+                *off & SH8_OFF_MASK,
+                u64::from(*used) & SH8_USED_MASK,
+                SH8_USED_SHIFT,
+            );
+            let fields = DisjointBits::place_above(
+                fields,
+                u64::from(*class) & SH8_CLASS_MASK,
+                SH8_CLASS_SHIFT,
+            );
+            Ok(DisjointBits::place_above(fields, 1, SH8_MODE_SHIFT))
         }
         ShHeadValue::Extent { last_page } => {
             if *last_page > SH8_PAYLOAD62 || *last_page == 0 {
                 return Err(StoreError::Corrupt("sh pack8: last_page overflow"));
             }
-            Ok((3u64 << SH8_MODE_SHIFT) | *last_page)
+            Ok(DisjointBits::place_above(*last_page, 3, SH8_MODE_SHIFT))
         }
         ShHeadValue::Inline { .. } => Err(StoreError::Corrupt("sh pack8: inline cap 1")),
     }

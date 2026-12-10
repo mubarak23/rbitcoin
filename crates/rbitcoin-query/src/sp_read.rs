@@ -78,8 +78,9 @@ pub fn tweaks_from_pruned_keep(
     height: Height,
 ) -> Result<BTreeMap<[u8; 32], TxTweak>, ConfirmError> {
     if query
-        .witnessed_pruneheight()
+        .witnessed_pruneheight()?
         .is_some_and(|ph| height.0 <= ph)
+        && !query.seqsigwit_pin_contains(height.0)
     {
         return Err(StoreError::Layout(
             "silent payment tweak index does not cover this height".into(),

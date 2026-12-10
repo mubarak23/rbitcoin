@@ -106,8 +106,7 @@ pub mod output_flags {
     pub const MULTI_SPENDER: u8 = 1 << 2;
 }
 
-/// Schema-17 `txout` script-kind nibble (bits 0–3). Production still uses
-/// [`output_flags`] until Class A cutover.
+/// Schema-17 `txout` script-kind nibble (bits 0–3 of the output flags byte).
 pub const SCRIPT_KIND_V17_RAW: u8 = 0;
 pub const SCRIPT_KIND_V17_EMPTY: u8 = 1;
 pub const SCRIPT_KIND_V17_OP_TRUE: u8 = 2;
@@ -226,7 +225,6 @@ pub fn encode_script_kind_v17(script: &[u8], out: &mut Vec<u8>) -> u8 {
     kind
 }
 
-/// Read an on-disk v17 script payload and expand it to the wire scriptPubKey.
 #[doc(hidden)]
 pub fn span_fits(buf_len: usize, off: usize, n: u64) -> bool {
     match buf_len.checked_sub(off) {
@@ -235,6 +233,7 @@ pub fn span_fits(buf_len: usize, off: usize, n: u64) -> bool {
     }
 }
 
+/// Read an on-disk v17 script payload and expand it to the wire scriptPubKey.
 pub fn decode_script_kind_v17(kind: u8, buf: &[u8]) -> Result<(Vec<u8>, usize), StoreError> {
     if kind > SCRIPT_KIND_V17_MAX {
         return Err(StoreError::Corrupt("v17 reserved script kind"));

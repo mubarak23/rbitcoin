@@ -367,7 +367,18 @@ let
   onionListenInboundMsg = "services.rbitcoin.p2p.onionListen requires p2p.maxInbound > 0";
   onionListenPortMsg = "services.rbitcoin.p2p.onionListen needs its own port, not the P2P, Electrum, Esplora, RPC, health, or SV2 port";
   onionListenTrustMsg = "services.rbitcoin.trustPeer cannot be combined with p2p.onionListen";
-  onionListenI2pMsg = "services.rbitcoin.i2p.acceptIncoming with p2p.onionListen requires p2p.listen (the onion listener is reserved for Tor)";
+  i2pSamMsg = "services.rbitcoin.i2p.acceptIncoming requires i2p.sam";
+  i2pInboundMsg = "services.rbitcoin.i2p.acceptIncoming requires p2p.maxInbound > 0";
+  nativeI2pOpts = {
+    p2p = {
+      listen = false;
+      maxInbound = 8;
+    };
+    i2p = {
+      sam = "127.0.0.1:7656";
+      acceptIncoming = true;
+    };
+  };
   onionListenOpts = {
     p2p = {
       listenOnion = true;
@@ -537,7 +548,7 @@ let
         };
         ids.gids.tor = lib.mkOption {
           type = lib.types.int;
-          # nixos/modules/misc/ids.nix on nixos-26.05. The ids module is not
+          # nixos/modules/misc/ids.nix on nixos-26.11. The ids module is not
           # in this eval, so the default has to be the same number.
           default = 35;
         };
@@ -1119,13 +1130,24 @@ assert builtins.elem onionListenTrustMsg (failedAssertions (badSystem {
   trustPeer = "192.0.2.10:8333";
   p2p.onionListen = "127.0.0.1:8334";
 }));
-assert builtins.elem onionListenI2pMsg (failedAssertions (badSystem {
-  p2p = onionListenOpts.p2p // { listen = false; };
-  i2p = {
-    sam = "127.0.0.1:7656";
-    acceptIncoming = true;
+assert rbitcoinFailures (moduleOnly nativeI2pOpts) == [ ];
+assert nixpkgs.lib.hasInfix "--no-listen" (execOf nativeI2pOpts);
+assert nixpkgs.lib.hasInfix "--i2p-accept-incoming" (execOf nativeI2pOpts);
+assert rbitcoinFailures (moduleOnly (nativeI2pOpts // {
+  p2p = onionListenOpts.p2p // {
+    listen = false;
+    maxInbound = 8;
   };
-}));
+})) == [ ];
+assert builtins.elem i2pSamMsg (failedAssertions (badSystem (nativeI2pOpts // {
+  i2p = { acceptIncoming = true; };
+})));
+assert builtins.elem i2pInboundMsg (failedAssertions (badSystem (nativeI2pOpts // {
+  p2p = nativeI2pOpts.p2p // { maxInbound = 0; };
+})));
+assert builtins.elem i2pInboundMsg (failedAssertions (badSystem (nativeI2pOpts // {
+  p2p = { listen = true; maxInbound = 0; };
+})));
 assert builtins.elem signetChallengeMsg (failedAssertions (badSystem {
   signet.challenge = "51";
 }));

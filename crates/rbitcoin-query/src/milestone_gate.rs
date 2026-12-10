@@ -4,7 +4,8 @@ use rbitcoin_consensus::Milestone;
 
 use crate::Query;
 
-/// Notes `milestone_gate_ns` (`ibd: perf_dbg milestone_us`).
+/// Times the gate into `confirm_stats().milestone_gate_ns` (the `ibd: perf_dbg`
+/// field of that name).
 pub fn skips_on_query(milestone: Milestone, query: &Query, height: u32, block: &[u8; 32]) -> bool {
     let t = std::time::Instant::now();
     let skip = milestone.skips_scripts(height, block, |h| query.milestone_header_at(h));

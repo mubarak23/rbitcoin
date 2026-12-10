@@ -1,36 +1,72 @@
 # Compatibility with Bitcoin Core
 
 Pinned reference version: **Bitcoin Core v32.1** (the release nightly fuzz
-runs). Core's tests run from master `e211dd01`, after v32.1
+runs).
+Core's tests run from master `e211dd01`, after v32.1
 ([`docs/core-functional.md`](./docs/core-functional.md)).
-BIP324 v2 interop. Package wire tracks BIP331 when rust-bitcoin exposes the
-messages (**Q-48** / RB-007).
 
-**0.x** is not a full Bitcoin Core RPC clone and not Fulcrum. A consensus
-split on mainnet is vanishingly unlikely. Design contrasts:
-[`docs/architecture.md`](./docs/architecture.md). The runbook is
-[`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
+BIP324 v2 interop.
+Package wire tracks BIP331 when rust-bitcoin exposes the messages
+(**Q-48** / RB-007).
+
+**0.x** is not a full Bitcoin Core RPC clone.
+It is not Fulcrum.
+A consensus split on mainnet is vanishingly unlikely.
+Design contrasts: [`docs/architecture.md`](./docs/architecture.md).
+The runbook is [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
 
 A Core, Electrum, or Esplora difference that looks like a bug is often
-**intentional**. Read this file before changing shipped behavior. Name the
-row you are changing; do not mix unrelated dialect work into the same step.
+**intentional**.
+Read this file before changing shipped behavior.
+Name the row you are changing.
+Do not mix unrelated dialect work into the same step.
 
 ## Active product track
 
 Full **P2P participant** (blocks + tip-mode tx relay) and **wallet-client
-backends**: in-process **Electrum** (confirmed + unconfirmed, libre-relay-class
+backends**.
+
+Those backends are in-process **Electrum** (confirmed + unconfirmed, libre-relay-class
 admission) and optional **Esplora-compatible REST** for the same role (history,
 UTXO, broadcast, block/tx fetch by id). Optional **Core-class JSON-RPC subset**
 (see [`docs/rpc.md`](./docs/rpc.md)) — not full Core wallet / mining parity.
+
 **Scripthash index (`--sh-index`) defaults off**. Electrum/Esplora **start without it**; address/scripthash methods fail closed (`scripthash index disabled`). Txid/outpoint/block/broadcast/fees work. Which wallets use that surface: [`docs/wallets.md`](./docs/wallets.md). Lightning chain sources: [`docs/lightning.md`](./docs/lightning.md).
+
 On/off costs and start/IBD/tip behavior: [`docs/operator/storage.md`](./docs/operator/storage.md)
 (Scripthash index). Disable later leaves SH files on disk; follow does not
 wait on SH materialize.
 
-**Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies, both of which mean "ask again":
+**Scripthash index availability.** Address and scripthash reads can be refused with two more 503 bodies.
+Both mean "ask again".
 
-- `scripthash index rebuilding`: the index hit a fault (a torn page after ENOSPC, a failed unlink or append, a history read that tripped over a torn key) and is being rebuilt from the chain in the background. Every address and scripthash route answers it, for every script, until the replacement index is published (minutes on a small store, longer on a large one). Blocks keep connecting meanwhile and the txid, outpoint, block, broadcast and fee routes are unaffected. Electrum returns the same text as a JSON-RPC error, and sends no `blockchain.scripthash.subscribe` notifications while it lasts; `blockchain.scripthash.unsubscribe` still works. When it ends every subscribed script is read again. Retry with backoff. `RBITCOIN_SH_AUTO_REBUILD=0` leaves it in place until a restart ([`docs/crash-recovery.md`](./docs/crash-recovery.md)).
-- `scripthash index updating`: a disconnect (a reorg) is rewriting the index for the block it removes, or a read overlapped one. It is answered while that rewrite runs, once per disconnected block, so a reorg of N blocks can refuse requests N times, each for the length of that block's unlink and flush. A request already running when the rewrite starts is refused after it finishes rather than answered from the half-rewritten index. Retry at once, or after a short pause.
+### scripthash index rebuilding
+
+`scripthash index rebuilding`: the index hit a fault and is being rebuilt from the chain in the background.
+
+A fault is one of:
+
+- a torn page after ENOSPC
+- a failed unlink or append
+- a history read that tripped over a torn key
+
+Every address and scripthash route answers it, for every script, until the replacement index is published (minutes on a small store, longer on a large one).
+Blocks keep connecting meanwhile.
+The txid, outpoint, block, broadcast and fee routes are unaffected.
+Electrum returns the same text as a JSON-RPC error, and sends no `blockchain.scripthash.subscribe` notifications while it lasts.
+`blockchain.scripthash.unsubscribe` still works.
+When it ends every subscribed script is read again.
+Retry with backoff.
+`RBITCOIN_SH_AUTO_REBUILD=0` leaves it in place until a restart ([`docs/crash-recovery.md`](./docs/crash-recovery.md)).
+
+### scripthash index updating
+
+`scripthash index updating`: a disconnect (a reorg) is rewriting the index for the block it removes, or a read overlapped one.
+
+It is answered while that rewrite runs, once per disconnected block.
+A reorg of N blocks can refuse requests N times, each for the length of that block's unlink and flush.
+A request already running when the rewrite starts is refused after it finishes rather than answered from the half-rewritten index.
+Retry at once, or after a short pause.
 
 Neither body means the data is wrong, and neither is a reason to rescan the wallet.
 
@@ -41,26 +77,35 @@ clients that already know their addresses/scripthashes or exact txids/block
 ids).
 
 **0.8:** drop-in **mempool/electrs or Blockstream electrs HTTP** so nginx
-`/api/` can retire electrs. Core JSON-RPC for that stack is TCP plus an
+`/api/` can retire electrs.
+
+Core JSON-RPC for that stack is TCP plus an
 opt-in Core cookie (`--rpc-cookie-file`), which stock mempool `CORE_RPC`
 uses unpatched; a unix-socket patch (filesystem auth) stays optional.
+
 mempool.space **Node `/api/v1/`** (MariaDB, cubes, mining, lightning) stays
 their process. Address-prefix
 search is **not** in 0.8 (**404**). Surface table below.
 
 **Non-goal (stays):** address-prefix autocomplete, Liquid/assets, in-binary
-mempool.space catalogue UI (`/api/v1/`). Opt-in `GET /block-template`
-is GBT (same JSON as RPC), not explorer search. Block/tx **by full id** and
+mempool.space catalogue UI (`/api/v1/`).
+
+Opt-in `GET /block-template`
+is GBT (same JSON as RPC), not explorer search.
+
+Block/tx **by full id** and
 address/**exact** scripthash history exist so wallets, APIs, and (after 0.8)
 electrs-shaped explorers can verify and sync.
 
-`--max-sh-creates N` (default **10000**; **0** = unlimited) refuses an unpaged Electrum/Esplora SH
-joins with more than N creates: Esplora HTTP **503**, Electrum JSON-RPC error
+`--max-sh-creates N` (default **10000**; **0** = unlimited) refuses unpaged Electrum/Esplora SH
+joins with more than N creates. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
+
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs unpaged joins with
 more than N creates one at a time across the node; lighter joins stay parallel.
 Outspends replies over 10,000 entries share that one turn whatever the flag
 says (see the Tx row).
+
 A create is a transaction that pays the script, not an output. The unix-socket
 `/internal/address/:address` and `/internal/scripthash/:hash` stats skip
 `--max-sh-creates` (still under `--heavy-sh-creates`), and so do their
@@ -68,9 +113,12 @@ A create is a transaction that pays the script, not an output. The unix-socket
 
 **Coins only.** Scripthash balance, Electrum `listunspent`, Esplora `/utxo`,
 the funded and spent counts in Esplora `chain_stats` and `mempool_stats`,
-and the `/txs/summary` `value` skip an output Core never adds to the coins view: a script that starts with
+and the `/txs/summary` `value` skip an output Core never adds to the coins view.
+
+That output is a script that starts with
 `OP_RETURN` (the witness commitment too), or one longer than 10,000 bytes.
 The transaction that paid it stays in that script's history and `tx_count`.
+
 The genesis coinbase is in no scripthash view: no history row, balance, or
 UTXO. It cannot be spent, and Electrum height `0` means mempool.
 
@@ -80,6 +128,7 @@ Shape and owner row: [Esplora REST surface](#esplora-rest-surface).
 **Product:** `/tx/:txid/outspend/:vout` and `/outspends` emit Blockstream
 `vin` (spending input index) from the schema-22 spent slot. Mempool overlay
 uses the hub tx’s input index. Unspent remains `{spent:false}` with no `vin`.
+
 Full `/tx/:txid` JSON still has `vin[]`. Electrum has no outspend-vin surface.
 
 ## Intentional differences
@@ -93,16 +142,18 @@ changes is [When a script is red](./docs/core-functional.md#when-a-script-is-red
 | Chainstore | Relational archive (fd tables; [`docs/io-modality.md`](./docs/io-modality.md)) | blocks/undo + LevelDB chainstate |
 | Historical blocks | Reconstruct from archive; tip via body queue + peer wire | `blocks/` blk*.dat |
 | Transport | **BIP324 v2**; v1 only on a `--net-permission-bind v1@` listener for a local wallet indexer (own port, loopback or private address) | v1 + v2 |
+| CJDNS peer reporting | With `--cjdns-reachable`, an accepted `fc00::/8` peer reports `cjdns` in `getpeerinfo` and `rbitcoin_peers{network}` even when `--only-net` excludes CJDNS. The label describes the connection; outbound eligibility and `getnetworkinfo` reachability still follow `--only-net` | v32.1 and master `e3a72a3` report that inbound peer as `not_publicly_routable` when `-onlynet` excludes CJDNS: [the IPv6-to-CJDNS conversion requires CJDNS in the reachable-network set](https://github.com/bitcoin/bitcoin/blob/e3a72a374435ad3266c8931846bbcdb7b0e5e7c2/src/netbase.cpp#L910-L916) |
 | Mempool structure | Cluster graph + chunks. Each cluster is linearized by ancestor-set feerate, then Core's `PostLinearize`, then chunked with Core's rule (a chunk absorbs the one before it only at a strictly higher feerate, so equal feerates stay separate chunks). No spanning-forest search: a cluster whose best chunk is a union of overlapping ancestor sets can get a lower chunk feerate than Core, so `fees.chunk` / `chunkweight`, `getmempoolcluster`, `getmempoolfeeratediagram`, template order and eviction rank can differ for it. On random clusters of up to 16 transactions under 1% of transactions got a different chunk feerate than the optimal diagram | Cluster mempool: spanning-forest linearization (SFL) under a cost budget, optimal with minimal chunks when the budget allows |
 | Admission policy | **Libre-relay-class** (0.1 sat/vB, no dust, full RBF). P2P admits any nVersion. RPC-submit (`sendrawtransaction` / `testmempoolaccept` / `submitpackage`) rejects `"version"` outside 1–3, as Core does. That check runs before admission, so a tx that also fails `CheckTransaction` or is a coinbase says `version`, where Core, which asks version in `IsStandardTx`, gives the other reason. Version 3 follows BIP 431 TRUC as Core does (one unconfirmed parent and one unconfirmed child, both version 3; at most 10,000 vB, or 1,000 vB with an unconfirmed parent). A second child that pays its own fee floor evicts the first when it pays Core's replacement fee, which Libre's replace-by-feerate does not relax (sibling eviction, Core `insufficient fee (including sibling eviction)` otherwise), sent alone or as a package member, as Core's per-transaction pass does. A package member that needs the package feerate and a 1p1c pair get `TRUC-violation`, as in Core. A multi-tx `testmempoolaccept` member that breaks TRUC with another member gets `reject-reason` `TRUC-violation` on its own row, as every member gets its own row there; Core stops at that failure and gives every row `package-error` with its detail text. A 0-value spendable output is still dust, with Core's ephemeral-dust exception: a tx may carry one when it pays no fee (base or modified), and any child of that tx must spend it (`missing-ephemeral-spends`). Alone such a tx is only a low-fee parent, so it enters through `submitpackage` or 1p1c beside the child that pays for it. 1p1c from a peer is only for that pair, in either arrival order, including when the parent is under the rolling floor (`mempool min fee`); a peer's child of any other low-fee parent waits in the orphanage. A peer pair that failed is not tried again until the next block, and a waiting child that failed hard is dropped. Not a pay-to-anchor special case. Feerate, RBF, min relay and `-blockmintxfee` use Core's sigop-adjusted size `max(weight, sigop_cost × 20)` (`--bytes-per-sigop`, `0` disables). Cluster and package count/size limits and the block weight budget count raw weight, unlike Core, so the adjustment never becomes a per-tx sigop cap. No 16,000 sigop-cost standardness cap; admission and template selection share a strict 80,000 minus `--block-reserved-sigops` budget (default reserve 400). P2P `accept_tx` has the minimum relay feerate and no absurd-fee or `-maxtxfee` cap; RPC submit keeps Core's default `maxfeerate` of 0.10 BTC/kvB (`0` unlimited). That split is intentional: the signer chose the fee. Admission runs Core `CheckTransaction` before its other checks, as block validation does for each transaction, so a negative output, an output above `MAX_MONEY`, and an output sum above it carry Core's reasons. Then, as in Core `PreChecks`, the checks that need only the tx and the tip (Libre shape, locktime finality) come before the mempool and coin lookups, so a non-final tx with a missing parent is `non-final`, not an orphan, and BIP68 comes before coinbase maturity. Admission keeps a constant scriptCode, as Core standardness does (a legacy `OP_CODESEPARATOR` or a signature inside scriptCode is a policy reject and adds no ban score). It also bounds the legacy sighash work of one transaction at 32,000,000 bytes in all (`MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES`): each base hash is charged the bytes its preimage serializes (the transaction with every other scriptSig blank, plus the scriptCode and the hash type), a P2PKH input's one hash included, and an input that hashes nothing, such as a bare `OP_TRUE` or a witness input, adds nothing to it. A repeated (hash type, scriptCode) of one input is hashed and charged once. A P2PKH-only spend at the 400,000 weight limit serializes about 23.4 MB (467 inputs and 3,000 outputs), and a P2SH multisig spend with a hash type per signature stays near that, so a standard spend of any input count and any mix of hash types fits. A transaction that asks for more is refused with `legacy sighash work`. At the pinned Core this work is bounded by `MAX_TX_LEGACY_SIGOPS` (2,500 non-witness sigops per transaction, `CheckSigopsBIP54`), `MAX_P2SH_SIGOPS` (15 per redeem script) and the standard-prevout check, all in `ValidateInputsStandardness`. Admission has no counterpart of those three, so it bounds the hashed bytes directly instead. Block validation applies neither check. | Standardness + policy knobs (nVersion 1–3, `MAX_STANDARD_TX_SIGOPS_COST` 16,000, `-bytespersigop`) |
 | Compact blocks | BIP152 **v2** receive + reconstruct + `getblocktxn` serve. Fill is live mempool + orphanage + `extra_compact` (cap 100). Outbound extra prefill is **on** unless `--prefill-compact=0` (10 KiB cap, extra-pool last; generate / submit / NewPoWValid pack txs not in the live mempool without delaying forward) | v1/v2 high-bandwidth + `extra_txn` cache (`-blockreconstructionextratxn`); Core #35558 prefill still unmerged |
 | WTx inventory | BIP339 when peer also sends `wtxidrelay` | BIP339 |
 | External P2P endpoints | `--external-ip` accepts literal IPs and Tor v3 onions with optional public ports. Omitted ports use the P2P listen port. With Tor-only listening, an omitted onion port uses the network default. An external onion is reported by RPC and eligible for Tor self-announcement with discovery and listening enabled, including on a marked inbound listener. With an external onion and no explicit marked listener, ordinary inbound loopback peers skip self-announcements | [Registers `-externalip` independently of peer permissions](https://github.com/bitcoin/bitcoin/blob/f0de87f040621468b956f01f526a43a010310501/src/init.cpp#L1861-L1867), uses the listen port when the port is omitted, and can resolve DNS |
 | Tor listener permissions | `--listen=ADDR:PORT=onion` explicitly marks the Tor forwarding target. `--listen-onion` opens a dedicated marked loopback listener when no explicit mark is supplied. Both skip source-IP grants. With an external onion and no explicit marked listener, ordinary inbound loopback peers also skip source-IP grants. Explicit bind grants still apply | [`-bind=ADDR:PORT=onion` marks a Tor listener](https://github.com/bitcoin/bitcoin/blob/f0de87f040621468b956f01f526a43a010310501/src/init.cpp#L2237-L2245). [Core skips source-IP whitelist matching on onion binds and applies it normally on unmarked loopback](https://github.com/bitcoin/bitcoin/blob/f0de87f040621468b956f01f526a43a010310501/src/net.cpp#L1778-L1799) |
-| GetAddr | Core `MAX_ADDR_TO_SEND` / `MAX_PCT_ADDR_TO_SEND` (**1000** / **23%**), 24h per-bind cache. Each reply row carries the time it was learned: a gossiped `addrv2` time inside Core's window, discounted two hours, else five days back fixed at first serve; a catch-up reply keeps the same time. A full outbound session refreshes it after 20 minutes when it ends, never while live; newer gossip after Core's 1h/1d interval. A catch-up book flush merges only the time and keeps a session's cleared flags. A stored time more than 10 minutes ahead is backdated. A relayed `addrv2` row carries the same sanitized time. Named copies in `rbitcoin-net` — do not “improve” without a named reason to diverge. `MAX_ADDR_MAN` (8192) is **our** HashMap DoS cap and must stay above `1000/0.23`. DNS and fixed inject, IBD and steady-state addr gossip, getaddr replies, and peers-file load ignore unroutable clearnet (loopback, private, `0.0.0.0/8`, CGNAT, link-local, documentation including `3fff::/20`, benchmarking (`198.18.0.0/15` and `2001:2::/48`), class E, and the matching IPv6 ranges). 6to4, well-known NAT64 `64:ff9b::/96`, local NAT64 `64:ff9b:1::/48`, IPv4-compatible `::/96`, and SIIT `::ffff:0:0:0/96` stay only when the embedded IPv4 is routable and the non-IPv4 bits are zero. Teredo `2001::/32` is dropped. Addr gossip also drops port 0 except I2P (advertised with port 0), Tor v2, and CJDNS addresses outside `fc00::/8`. Unknown BIP155 network ids are still relayed. `addpeeraddress` and `--connect` do not. Onion, I2P, and CJDNS are not IP bogons | Core new/tried buckets (~80k); same 1000 / 23% |
+| I2P P2P | Native SAM acceptance, SAM 3.1-only negotiation and rejection of nonzero I2P peer ports align with the [Core reference](https://github.com/bitcoin/bitcoin/blob/cc27c50e87f348c154512a15f53cd552d4cd8844/src/i2p.cpp#L222-L232). Bare valid I2P peer targets default to port 0, following Core's network-specific default selection. Incoming is explicitly opt-in and requires positive inbound capacity. Ready I2P self-announcements work with `listen=0`. Electrum/Esplora forwarding retains SAM 3.1–3.3 negotiation; [operator behavior](./docs/operator/operations.md) | SAM 3.1 and port 0 only. Incoming defaults on with SAM configured; `-listen=0` disables it unless explicitly overridden. Self-announcement selection is gated by global listening |
+| GetAddr | Core `MAX_ADDR_TO_SEND` / `MAX_PCT_ADDR_TO_SEND` (**1000** / **23%**), 24h per-bind cache. Each reply row carries the time it was learned: a gossiped `addrv2` time inside Core's window, discounted two hours, else five days back fixed at first serve; a catch-up reply keeps the same time. A full outbound session refreshes it after 20 minutes when it ends, never while live; newer gossip after Core's 1h/1d interval. A catch-up book flush merges only the time and keeps a session's cleared flags. A stored time more than 10 minutes ahead is backdated. Gossiped `addrv2` relay follows Core `ProcessAddrs`: it forwards a row only when the incoming message carries at most 10 addresses and the sanitized timestamp is strictly within the last 10 minutes (`> now - 600`); larger messages and older or backdated rows still enter `AddrMan`. Named copies in `rbitcoin-net` — do not “improve” without a named reason to diverge. `MAX_ADDR_MAN` (8192) is **our** HashMap DoS cap and must stay above `1000/0.23`. DNS and fixed inject, IBD and steady-state addr gossip, getaddr replies, and peers-file load ignore unroutable clearnet (loopback, private, `0.0.0.0/8`, CGNAT, link-local, documentation including `3fff::/20`, benchmarking (`198.18.0.0/15` and `2001:2::/48`), class E, and the matching IPv6 ranges). 6to4, well-known NAT64 `64:ff9b::/96`, local NAT64 `64:ff9b:1::/48`, IPv4-compatible `::/96`, and SIIT `::ffff:0:0:0/96` stay only when the embedded IPv4 is routable and the non-IPv4 bits are zero. Teredo `2001::/32` is dropped. Addr gossip also drops port 0 except I2P (advertised with port 0), Tor v2, and CJDNS addresses outside `fc00::/8`. Unknown BIP155 network ids are still relayed. `addpeeraddress` and `--connect` do not. Onion, I2P, and CJDNS are not IP bogons | Core new/tried buckets (~80k); same 1000 / 23% |
 | Address book eviction | One capped book (`MAX_ADDR_MAN`). A learned address that finds it full evicts an incompatible row, else a failed-last-connect row, else the oldest row without `HAS_CONNECTED`. In a full book a source netgroup (the sending peer's IPv4 `/16`, IPv6 `/32`, ASN under `--asmap`, or overlay group; `addpeeraddress` uses the address itself, as Core) that already taught `MAX_ROWS_PER_SOURCE_GROUP` (512, 1/16) of the rows cannot evict another; its addresses are dropped. Rows it taught while the book had room count toward that share, so one peer can still fill an empty book and its rows stay. Not stopped: about 16 groups can still replace every untried row, 512 each. The source lives in RAM and survives copies between live books, but rows from the `peers` file have none, so after a restart their groups start uncharged. Every Tor inbound arrives from `127.0.0.1` and shares one group, as in Core | New buckets keyed by (address group, source group): one source group reaches at most 64 of 1,024 new buckets (6.25%). An occupied slot is overwritten only when its entry is terrible, or when it has several references and the incoming address has none (that drops one reference, not the address), so an untried address with one reference stays whatever the number of source groups. The source is kept in `peers.dat` |
 | Package submit | RPC `submitpackage` / Esplora `POST /txs/package` (no P2P package command). `submitpackage` skips Core's `IsChildWithParentsTree` `-25` unless `RBITCOIN_RPC_PACKAGE_DIALECT` is on, so a 3-generation chain or unrelated transactions are evaluated. When package evaluation fails, a member that was missing inputs alone keeps `bad-txns-inputs-missingorspent` ([`docs/rpc.md`](./docs/rpc.md)). `package_msg` is Core's bare `unspent-dust` or `too-large-cluster` when that evaluation fails one of those rules alone (an unspent ephemeral anchor, or the cluster cap); Core's TRUC and package-RBF reasons carry detail text, so those stay `transaction failed`. Check order differs: members are admitted one at a time (scripts, TRUC, ephemeral, RBF, cluster cap), while Core checks the package as a whole (TRUC, feerate, package RBF, cluster cap, ephemeral, then scripts), so a package that fails several rules, or a script, may report a different reason | BIP331 wire. `submitpackage` rejects any other topology with `-25`, and a failed package evaluation names the member that failed and its reason |
-| Pruning / GUI | Unpruned: `seqsigwit.body`. `--prune-seqsigwit`: witness only in 288 height files under `store/seqsigwit.window/` plus a RAM cap (`--prune-seqsigwit-ram-threshold-bytes`, `0` = files only); `seqsigwit.body` stays a header, and enabling the flag on an archive copies that window out and cuts the stem. `txout`, `input`, `txstat`, and filters stay. `--sp-tweaks` is allowed when enabled before taproot; sealed rows serve from `sp_tweaks` plus `txout`, and a restart gap still inside the keep window is repaired from those height files. A later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still in the last 288 blocks. It is refused when the index does not cover every dropped height. Prune can be turned on after the index is built when that index covers every height the cut will drop; sealed rows still serve from `sp_tweaks` plus `txout`. Not a rolling stem. Not Core `-prune` of headers/txout | Supported |
+| Pruning / GUI | Unpruned: `seqsigwit.body`. `--prune-seqsigwit`: witness only in the keep-window height files under `store/seqsigwit.keep/` (`--prune-seqsigwit-keep-heights`, default and floor 288) plus a RAM cap (`--prune-seqsigwit-ram-threshold-bytes`, `0` = files only); `seqsigwit.body` stays a header, and enabling the flag on an archive copies that window out and cuts the stem. `txout`, `input`, `txstat`, and filters stay. `--sp-tweaks` is allowed when enabled before taproot; sealed rows serve from `sp_tweaks` plus `txout`, and a restart gap still inside the keep window is repaired from those height files. A later enable is allowed before taproot, and after taproot once every height from that origin through the dropped range is sealed or still inside that keep window. It is refused when the index does not cover every dropped height. Prune can be turned on after the index is built when that index covers every height the cut will drop; sealed rows still serve from `sp_tweaks` plus `txout`. Not a rolling stem. Not Core `-prune` of headers/txout | Supported |
 | Mining template RPC | `getblocktemplate` / `getmininginfo` / `prioritisetransaction` (selector; no stratum) | GBT + stratum / pool stack |
 | SV2 Template Distribution | In-process TDP v2 server over Noise NX (`--sv2-tp-listen`, default off): `NewTemplate` / `SetNewPrevHash` per tip, `NewTemplate` on a same-tip fee gain (`--sv2-tp-fee-delta`, `--sv2-tp-template-interval`, sv2-tp defaults), `RequestTransactionData`, `SubmitSolution` → block accept. No templates during IBD; every template on the tip kept, up to 64 per session. No plaintext, no pool / JD roles | No TDP in Core; sv2-apps `bitcoin-core-sv2` bridges Core's IPC mining interface to TDP |
 | Wallets | Electrum clients (requires `--sh-index`) | Descriptor + legacy |
@@ -110,7 +161,8 @@ changes is [When a script is red](./docs/core-functional.md#when-a-script-is-red
 | JSON-RPC | Documented **subset** ([`docs/rpc.md`](./docs/rpc.md)); Bearer token or opt-in Core cookie (`--rpc-cookie-file`), no `--rpcuser` / `--rpcpassword`; `rbitcoin-cli`. `--rpc-work-queue` defaults to **16** (HTTP occupancy, 503 when full; **0** is that default); a JSON-RPC array is one POST. `rbitcoin-cli` refuses a negative `--rpcclienttimeout` or `--rpcwaittimeout`, and `--rpcwaittimeout` defaults to 30 s. `--rest` replies not yet written share a 64 MiB budget; a new REST request is 503 while it is spent | Full Core RPC; `-rpcworkqueue` is in-flight HTTP jobs (503); REST replies have no byte budget; `bitcoin-cli` reads a negative `-rpcclienttimeout` or `-rpcwaittimeout` as no limit, and waits forever by default |
 | GetData serve | Every hash is served in order. While **16** (`MAX_SERVE_BLOCKS`) getdata bodies or 4 MiB sit in the peer's queue (RAM cap), the rest waits on the session and no new message is read; none is dropped. Pings and the ping timeout still run | Core `ProcessGetData` pauses on `fPauseSend` and serves the rest before the next message |
 | Automatic outbound netgroups | At most one automatic outbound peer (full-relay, IBD catch-up, stale-tip replacement) per IPv4 `/16`, IPv6 `/32` (Hurricane Electric `2001:470::/32` by `/36`), or asmap ASN. An IPv6 address that carries an IPv4 (IPv4-mapped, NAT64 `64:ff9b::/96`, SIIT, 6to4, Teredo) is grouped and asmap-mapped as that IPv4; an unmapped address keeps its prefix group. Live full-relay, block-relay, and manual peers hold their group, an `addnode` peer during IBD too; inbound, addr-fetch, and feeler peers do not. A book with fewer groups than `--max-outbound` leaves slots empty. Tor, I2P, CJDNS, and `--connect` peers are exempt. Loopback and other unroutable rows (only `addpeeraddress` and `--connect` can add them) are exempt too, so a local test network fills. A dial still in flight holds its group | Core `ThreadOpenConnections` `outbound_ipv46_peer_netgroups`, same groups and exemptions; Core never stores an unroutable address, and dials one at a time |
-| Inbound eviction victim | Core `SelectNodeToEvict`: protect 4 by keyed netgroup (a per-process secret SipHash key), the 8 lowest min-pings, the 4 latest txs, up to 8 non-tx-relay peers with the wanted services by latest block, the 4 latest blocks, then half of the rest by uptime with up to half of that for onion, local, I2P and CJDNS peers. Disconnect the **newest** inbound in the largest remaining netgroup; a tie goes to the group with the newest member. A fully protected set rejects the new inbound. No bloom-filter tie-break and no `prefer_evict` (no bloom serving; a discouraged inbound is refused). Netgroups are the outbound prefix groups without `--asmap`, and each unroutable `/16` (IPv6 `/32`) is its own group. A netgroup that loses a slot waits 10 minutes to refill it | Core `GetGroup` uses the asmap and puts every local and unroutable address in one group; Core has no refill wait |
+| Automatic outbound network diversity | IPv4, IPv6, onion, I2P and CJDNS have separate full-relay/manual representation; inbound and block-only peers do not satisfy it. Normal filling preserves tiers, cooldown and netgroups. At configured targets of at least 16, steady tip-follow uses a five-minute-mean exponential timer for at most one temporary extra full-relay to an eligible missing network. Only successful handshakes justify surplus pruning, checked every 45 seconds, protecting sole network representatives and manual peers. Active headers requests are protected; the least useful candidate must be older than 30 seconds with no blocks in flight, otherwise pruning defers within target + 1. Pinned connect, trust-peer and noban hubs skip extras. IBD keeps its separate scheduler without periodic full-table maintenance. Details: [Outbound diversity](docs/operator/operations.md) | Core v32.1 uses 8 normal full-relay peers plus a shared transient allowance; small effective connection budgets can prevent extras. Its shuffled missing-network selection and successful-handshake-first pruning are the reference. Core also allocates persistent chain-sync protection to up to four peers; rbitcoin protects its existing active headers requests instead |
+| Inbound eviction victim | Core `SelectNodeToEvict`: protect 4 by keyed netgroup (a per-process secret SipHash key), the 8 lowest min-pings, the 4 latest txs, up to 8 non-tx-relay peers with the wanted services by latest block, the 4 latest blocks, then half of the rest by uptime with up to half of that for onion, local, I2P and CJDNS peers. Disconnect the **newest** inbound in the largest remaining netgroup; a tie goes to the group with the newest member. A fully protected set rejects the new inbound. No bloom-filter tie-break and no `prefer_evict` (no bloom serving; a discouraged inbound is refused). Netgroups are the outbound prefix groups without `--asmap`, and each unroutable `/16` (IPv6 `/32`) is its own group. For IP peers, a netgroup that loses a slot waits 10 minutes to refill it. Native I2P groups peers by destination prefix for victim selection, but applies the refill wait only to the evicted destination; other destinations in the same group remain eligible | Core `GetGroup` uses the asmap and puts every local and unroutable address in one group; Core has no refill wait |
 | Tx-relaying inbound share | Peers whose `version.relay` is set hold at most half of `--max-inbound` (fixed; no `-inboundrelaypercent`). The check runs once the handshake completes: past half, the new peer evicts another tx-relaying inbound under the same protection, or is closed after VERACK | Core #28463: `-inboundrelaypercent` (default 50). The check runs on VERSION, so a closed peer never gets VERACK |
 | `--sp-tweaks-dust` | Serve-time floor default **1000** sat (omit P2TR outs `value <=` floor). **545** matches Cake electrs at its 546 floor, which keeps `value >= 546`. Not Cake/Electrum protocol | n/a (Electrum tweaks are not Core) |
 | IBD empty-headers EOF | Empty `headers` to **our locator** + idle path latches `headers_done` even if a peer advertises a taller less-work height / junk `version.start_height`. A proven header walk at the tip that every taller peer failed to extend also ends IBD | Core header sync follows most-work; advertised `start_height` is not a remaining header count |
@@ -119,6 +171,8 @@ changes is [When a script is red](./docs/core-functional.md#when-a-script-is-red
 | BIP 54 | Enforced on `--network testnet5` from block 1, and on no other network. A period's first header more than two hours before its parent is `time-timewarp-attack`, and a period's last header before the period's first is `time-negative-interval`, on every header path (confirm, header sync, branch accept, IBD lookahead, block proposal). A block is invalid with a transaction whose witness-stripped size is 64 bytes (`bad-txns-size`), a coinbase whose `nLockTime` is not the height before the block's (`bad-cb-locktime`) or whose `nSequence` is final (`bad-cb-sequence`), or a transaction whose inputs carry more than 2,500 signature operations (`bad-txns-legacy-sigops`). The mempool refuses the 64-byte transaction (`txn-size-64`) and the sigop count there, and admits both elsewhere. `getblocktemplate` lists `!consensuscleanup` and needs the `consensuscleanup` client rule, and an SV2 template carries the timelocked coinbase fields. `--trust-peer` applies `time-timewarp-attack` with a warning as on testnet4; the other BIP 54 rejects stay rejects. `getdeploymentinfo` has no `consensuscleanup` row, and regtest does not enforce BIP 54: its miner builds the untimelocked coinbase | Not in Core v32.1. Bitcoin Core #35793 and #35861 (open) add a `consensuscleanup` deployment that is always active on testnet5 and regtest and never active elsewhere, list it in `getdeploymentinfo`, and reject a 64-byte transaction from the mempool on every network |
 | `--regtest-pow-bits` | Regtest only. Without retargeting, every block at height 1 and above expects the given compact bits, except that a block more than two spacings after its parent may still use the pow-limit bits and a retarget height keeps the parent's bits, including the pow limit; a chain that already carries harder bits keeps them whatever the flag says, so a new value needs a fresh chain. With `--regtest-block-time` or `--regtest-retarget-interval`, heights 1 through the first retarget height expect the given bits, on a new chain or an existing one, and later heights retarget; none of those exceptions applies. Setting the field on another network does not change that network's next-work bits | Core has no such option; regtest difficulty is the fixed pow limit |
 | `--regtest-block-time`, `--regtest-retarget-interval` | Regtest only. Mainnet retargeting (Core `CalculateNextWorkRequired`, no min-difficulty blocks) toward the given block time every given number of blocks. The clamp is Core's integer arithmetic: the measured timespan is held between a quarter of the target timespan, rounded down, and four times it. A target timespan under 4 seconds is refused, since its lower bound would be zero. The rounding lets a period rise more than 4x when the target timespan is not a multiple of 4 (7x at 7 seconds, 4.2x at 42), and the excess shrinks as the timespan grows. Heights 1 through the first retarget height keep the start bits, since that period would be measured from the 2011 genesis. A retarget never goes harder than a floor, the smallest target whose hardest step stays above zero (Core's integer arithmetic rounds the hardest step from any smaller target to zero), and never easier than a ceiling below the regtest pow limit, so the retarget product stays inside 256 bits. Start bits outside those bounds are refused. Turned on over an existing chain, heights through the first retarget height expect the start bits, whatever bits the chain carries; above it, a block keeps its parent's bits until the next retarget height, which brings them between the floor and the ceiling | Core regtest never retargets (`fPowNoRetargeting`) and has no option for it |
+| `--version-bits-params` | Core `-vbparams` under an rbitcoin name (conf `version_bits_params=`): `deployment:start:end[:min_activation_height]` with Core's parse errors, `-1` always active and `-2` never active, the last value per deployment winning. Refused on mainnet with `--version-bits-params may not be used on mainnet`. The functional harness maps `-vbparams` to it. A minimum activation height must fit `u32` | `-vbparams`, refused on mainnet; the minimum activation height is read as an `int64` and stored in an `int` |
+| `--block-version` | Core `-blockversion` under an rbitcoin name (conf `block_version=`): the version of `generate*` blocks and `getblocktemplate` in place of `ComputeBlockVersion`. Other networks refuse to start with `block-version is regtest only`, so a leftover flag cannot stop a miner signalling | `-blockversion`, read only when the chain mines blocks on demand (regtest) and ignored without a word elsewhere |
 | Milestone script skip | A height-only `--milestone HEIGHT` skips scripts at and below that height with no anchor hash, including when the header lookup is empty. The default anchor skips once two height-to-hash lookups match: this block, and the anchor hash at the anchor height. It does not walk parents, does not read `min_work_be`, and does not require two weeks of burial. Prevouts, double spends, maturity, and fees still run. An output whose script starts with `OP_RETURN`, or is longer than 10,000 bytes, is still not a coin under the skip | Core runs scripts unless the assumevalid block is an ancestor, the best header is on that chain, chain work meets `nMinimumChainWork`, and the proof-equivalent time from the assumevalid block to the best header is more than two weeks |
 | Invalid marks across restart | A block that failed connect on a consensus rule stays invalid across restart (`store/block.invalid`, the newest 4096). An operator `invalidateblock` does not: it lasts until the process exits | Both live in the block index (`BLOCK_FAILED_VALID`) and survive restart |
 | `getchaintips` side tips across restart | Side tips (`valid-fork`, held `valid-headers`, header-only) live in process memory. After a restart `getchaintips` does not list a side branch until its blocks or headers arrive again. A block from a branch that connected and lost before the restart is `valid-headers` when it arrives again, because the store does not record that it connected: a Class A body can also be left by a connect that failed after the archive write | The block index keeps `BLOCK_VALID_SCRIPTS` and every side tip across restart, so that branch stays `valid-fork` |
@@ -126,54 +180,74 @@ changes is [When a script is red](./docs/core-functional.md#when-a-script-is-red
 | `submitblock` input reads | After Core's `AcceptBlock` rules pass, a submitted block whose parent is on the active chain also has its inputs read against stored coins before it is held or connected. A coin no stored chain block created, a same-block double spend, an immature coinbase, or outputs above inputs is the reject reason at submit, and the block is marked invalid. Their reject stands only if no block connected or disconnected while they ran. Otherwise the block takes the accept path, so a sibling of a block that connected meanwhile is `inconclusive`. A block whose parent is off the active chain is not read. P2P blocks are not read either | Inputs and scripts wait for `ConnectBlock`, so a side block that does not out-work the tip is `inconclusive` and kept until its branch connects |
 | Equal-work fork choice | A connected tip is replaced only by strictly greater chain work, or by `preciousblock` at equal work. After `invalidateblock`, equal work prefers precious, then the earlier held tip. When two equal-work siblings for the same parent are both in hand, this node runs both script phases and connects the first that fully validates; the other is parked and stays a `valid-headers` side tip. With no sibling in hand, the earlier held tip still wins. Header ranking before either chain is connected also stays with the chain already chosen when work is equal ([`docs/architecture.md`](./docs/architecture.md) layer 1). A block that was stored earlier but was not yet connectable does not take the tip later | When work is equal, Core prefers the block seen first (`nSequenceId`). Core validates one block at a time, so it does not race two equal-work siblings. A block stored earlier but not yet connectable becomes the tip once it can be connected, even if a later equal-work block is already the tip. Neither rule makes a block valid on one side and invalid on the other |
 
-Compact reconstruct fills short-ids from the live mempool graph, the
-orphanage, and a small `extra_compact` ring (cap 100): RBF-replaced and
-min-relay-rejected bodies, mempool removals (confirm/evict), inbound
-`cmpctblock` prefills, and `blocktxn` bodies. Coinbase is skipped. That is
-still not Core’s full `-blockreconstructionextratxn` cache of every recently
-seen wire tx. Libre admission (0.1 sat/vB, no dust, full RBF) keeps more
-bodies live than Core standardness, so a larger extra-txn ring would hit
-less often than on Core — not never. Eviction still misses the short-id map
-and costs a `getblocktxn` when the ring has already rolled off. Growing the
-ring to Core’s extra-txn shape is worth later; not scheduled (no Open Q-id).
+Compact reconstruct fills short-ids from the live mempool graph, the orphanage,
+and a small `extra_compact` ring (cap 100).
+
+The ring holds RBF-replaced and min-relay-rejected bodies, mempool removals
+(confirm/evict), inbound `cmpctblock` prefills, and `blocktxn` bodies. Coinbase
+is skipped.
+
+That is still not Core’s full `-blockreconstructionextratxn` cache of every
+recently seen wire tx.
+
+Libre admission (0.1 sat/vB, no dust, full RBF) keeps more bodies live than
+Core standardness, so a larger extra-txn ring would hit less often than on
+Core — not never.
+
+Eviction still misses the short-id map and costs a `getblocktxn` when the ring
+has already rolled off. Growing the ring to Core’s extra-txn shape is worth
+later; not scheduled (no Open Q-id).
 
 Inbound `tx` whose prevouts are spent or missing on a confirmed create is
-`MissingPrevout`, not an orphan park. INV AlreadyHave is live mempool +
-orphanage + a recent-confirmed txid/wtxid ring (filled at tip connect and IBD write) +
-Class A `tx_fk_by_txid_tip`. Re-delivery of an already-parked orphan still
-GETDATAs missing parents (TTL) but does not log a second `txrelay: park`.
+`MissingPrevout`, not an orphan park.
 
-Inbound `cmpctblock` may prefill any well-formed indexes (BIP152). A
-`cmpctblock` that fails Core `InitData` disconnects, requested or not: no txs,
-a null prefilled tx, or a prefilled index that is out of range. The
-`cmpctblock` decoder follows Core's deserializer, not rust-bitcoin's: it reads
-a prefilled tx of version, empty vin, flags 0, and locktime as a null tx,
-refuses flag 1 followed by an empty vin (superfluous witness record), and
-it fails on more than 65,535 txs (an absolute prefill index past that is then
-out of range and scored). A failed
-decode is dropped with no score, as Core swallows the exception, so
+INV AlreadyHave is live mempool + orphanage + a recent-confirmed txid/wtxid
+ring (filled at tip connect and IBD write) + Class A `tx_fk_by_txid_tip`.
+
+Re-delivery of an already-parked orphan still GETDATAs missing parents (TTL)
+but does not log a second `txrelay: park`.
+
+Inbound `cmpctblock` may prefill any well-formed indexes (BIP152).
+
+A `cmpctblock` that fails Core `InitData` disconnects, requested or not: no
+txs, a null prefilled tx, or a prefilled index that is out of range.
+
+The `cmpctblock` decoder follows Core's deserializer, not rust-bitcoin's. It
+reads a prefilled tx of version, empty vin, flags 0, and locktime as a null tx.
+It refuses flag 1 followed by an empty vin (superfluous witness record). It
+fails on more than 65,535 txs; an absolute prefill index past that is then out
+of range and scored.
+
+A failed decode is dropped with no score, as Core swallows the exception. So
 `InitData`'s `MAX_BLOCK_TX_COUNT` (100,000) cap is never reached from the wire
-here either. RPC raw transactions and blocks read prefilled-tx bytes with that
-same decoder ([`docs/rpc.md`](./docs/rpc.md)). P2P `tx`, `block`, and
-`blocktxn` still use rust-bitcoin's: a null tx there does not decode, and a
-flag-1 tx with an empty vin decodes and fails `bad-txns-vin-empty`. Both are
-invalid either way. We always
-log reconstruct fill sources and `fetched=` `blocktxn` bytes, and outbound
-`cmpct announce … prefill=N/bytes` when we send `cmpctblock` (tip announce or
-`MSG_CMPCT_BLOCK` getdata). **Sending** extra prefills (beyond coinbase) is on
-unless `--prefill-compact=0`. A pending compact owns the first-pass slot
-bodies (mempool / extra / orphan hits). `blocktxn` overlays only the missing
-indexes; apply does not re-walk a live short-id map.
+here either.
+
+RPC raw transactions and blocks read prefilled-tx bytes with that same decoder
+([`docs/rpc.md`](./docs/rpc.md)). P2P `tx`, `block`, and `blocktxn` still use
+rust-bitcoin's. A null tx there does not decode, and a flag-1 tx with an empty
+vin decodes and fails `bad-txns-vin-empty`. Both are invalid either way.
+
+We always log reconstruct fill sources and `fetched=` `blocktxn` bytes, and
+outbound `cmpct announce … prefill=N/bytes` when we send `cmpctblock` (tip
+announce or `MSG_CMPCT_BLOCK` getdata).
+
+**Sending** extra prefills (beyond coinbase) is on unless
+`--prefill-compact=0`. A pending compact owns the first-pass slot bodies
+(mempool / extra / orphan hits). `blocktxn` overlays only the missing indexes;
+apply does not re-walk a live short-id map.
 
 As in Core ([bitcoin/bitcoin#32606](https://github.com/bitcoin/bitcoin/pull/32606)),
 a `cmpctblock` is ignored before its header is read under `-blocksonly` or
-from a peer that never sent `sendcmpct` version 2. An unsolicited one is
-reconstructed only from a peer we sent `sendcmpct(1)`. From any other peer
-it is a header announcement: the header path is stored, the bodies that
-path makes fetchable (a path with more work than the tip, not yet held or
-asked by any session) are a full-block `getdata`, and no `getblocktxn` is
-sent. A header below the anti-DoS work floor is dropped. "Unsolicited" means
-this session did not ask for the block. Neither case is misbehavior.
+from a peer that never sent `sendcmpct` version 2.
+
+An unsolicited one is reconstructed only from a peer we sent `sendcmpct(1)`.
+From any other peer it is a header announcement. On that path the header path
+is stored, the bodies that path makes fetchable (a path with more work than the
+tip, not yet held or asked by any session) are a full-block `getdata`, and no
+`getblocktxn` is sent. A header below the anti-DoS work floor is dropped.
+
+"Unsolicited" means this session did not ask for the block. Neither case is
+misbehavior.
 
 ## Core-class JSON-RPC (subset)
 
@@ -183,41 +257,257 @@ Per-method notes, auth, and the shindex matrix live in
 | Method group | Status |
 |--------------|--------|
 | Control (`help`, `uptime`, `stop`, `getrpcinfo`, `echo`) | done (`syncwithvalidationinterfacequeue` omitted; functional proxy no-op for Core `sync_mempools`) |
-| Blockchain (`getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblockhash`, `getblock`/`header`, `getdifficulty`, `getblockstats`) | done (`getblockstats` from `txstat` when stamped; size and count fields match Core, including `utxo_increase_actual` and `utxo_size_inc` / `utxo_size_inc_actual`) |
+| Blockchain (`getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblockhash`, `getblock`/`header`, `getdifficulty`, `getblockstats`) | done (`getblockstats` from `txstat` when stamped; size and count fields match Core, including `utxo_increase_actual` and `utxo_size_inc` / `utxo_size_inc_actual`). `getblockchaininfo` also returns `seqsigwit_keep_heights` (configured keep depth, default 288) and `seqsigwit_pins` (how many heights are pinned) on every chain, including when prune is off. Core does not send either key. `listseqsigwitpins` and `unpinseqsigwit` are rbitcoin methods. |
 | Network (`getnetworkinfo`, `getconnectioncount`, `getpeerinfo`, `addnode`, `disconnectnode`, `addconnection`) | done (BIP324 v2, v1 on a `v1@` listener, `getpeerinfo.transport_protocol_type` per peer, and `bytesrecv_per_msg` / `bytessent_per_msg` count a v2 message as its BIP324 contents plus the 20-byte cipher expansion, as Core does; `getnetworkinfo.version` defaults to the Core 0.19 client integer `190000` and `--rpc-client-version N` sets it in `1..=1000000` without changing response shapes, semver stays in `subversion`, `protocolversion` is `70016`; peer `version` / `conntime` / `lastsend` / `lastrecv` / `timeoffset` / `synced_*` from session state; hostname `addnode` / `--connect` resolve at dial and retry until live) |
-| Mempool / rawtx (`getmempool*`, `getrawtransaction`, `sendrawtransaction`, `testmempoolaccept`, `savemempool`, `importmempool`) | done (Libre; RPC `maxfeerate` / `maxburnamount` / `"version"` only; `mempool.dat` only through those two RPCs, the pool itself persists in `{datadir}/mempool/`). A transaction the active chain holds is `txn-already-known` from every admit (RPC, P2P, Electrum, Esplora), even once all its outputs are spent. Core no longer sees such a tx in its UTXO set, so it says `missing-inputs` from `testmempoolaccept` and `-25` `bad-txns-inputs-missingorspent` from `sendrawtransaction` ([`docs/rpc.md`](./docs/rpc.md)). A multi-tx `testmempoolaccept` does not stop at the first failed member, as Core does: every member gets its own row, so an earlier `allowed: true` stays where Core returns only `txid` and `wtxid` for the rest. A member refused for its scripts or over `maxfeerate` is no parent for a later one, which is `missing-inputs` where Core leaves the later rows blank. A cluster the package would make over the cap is `reject-reason` `too-large-cluster` on its own members' rows only, as for a single transaction over the cap, where Core gives every row `package-error`. As in Core, the cluster counts every member that passes its checks before scripts and comes before scripts and `maxfeerate`. |
+| Mempool / rawtx (`getmempool*`, `getrawtransaction`, `sendrawtransaction`, `testmempoolaccept`, `savemempool`, `importmempool`) | The mempool and raw-transaction RPCs are done. Details follow. |
 | Coin / MiniWallet (`gettxout`) | done |
 | Index / tips (`getindexinfo`, `getchaintips`, `waitforblock*`) | done (`txindex` = Class A reconstruct; `basic block filter index` with `--block-filter-index`; `scripthashindex`, our own, with `--sh-index`) |
 | Fee (`estimatesmartfee`) | done (**10-minute inclusion** — not Core historical; target 1 answers as 2, like Core, until mempool flow is warm) |
 | Decode (`decoderawtransaction`, `decodescript`, `validateaddress`) | done (node subset). Every RPC `asm` is Core `ScriptToAsmStr`, with sighash names on scriptSig signatures. `decodescript` prints Core's `p2sh` and `segwit` wraps; its `segwit.desc` infers `wsh(multi(...))` but no other miniscript, where Core prints `wsh(<miniscript>)` and rbitcoin prints `addr(...)`. `validateaddress` is the happy path. Official Core dialect scripts stay `rpc-dialect` |
 | Regtest `generatetoaddress` / `generatetodescriptor` / `generateblock` / `generate` / `submitblock` / `setmocktime` | harness (`generate*` also on signet whose challenge is exactly `OP_TRUE`; `setmocktime` / `mockscheduler` stay regtest; `submitblock` is all networks) |
 | `invalidateblock` / `reconsiderblock` / `preciousblock` | done |
-| Mining template (`getblocktemplate`, `getmininginfo`, `prioritisetransaction`, `getmempoolcluster`) | done (no stratum / wallet keys; `getdeploymentinfo` does not list BIP9 `testdummy`) |
-| Wallet RPC; `createrawtransaction` / `combinerawtransaction`; `gettxoutsetinfo`; `scantxoutset` | **never** (no UTXO set, no descriptor scan). The functional harness answers MiniWallet `raw()` `scantxoutset` from Esplora; it does not implement descriptors or `gettxoutsetinfo` |
+| Mining template (`getblocktemplate`, `getmininginfo`, `prioritisetransaction`, `getmempoolcluster`) | done (no stratum / wallet keys) |
+| `gettxoutsetinfo` | done (scan of best-chain creates and confirmed-strong spends through the tip or `hash_or_height`, a height or block hash). `hash_type` is `muhash` (default) or `none`; `none` omits `muhash` from the result. `hash_serialized_3` is rejected, where Core defaults to it, so a Core caller that omits `hash_type` gets MuHash only. No `disk_size`. The scan can be expensive; this node does not build a coinstats index |
+| Wallet RPC; `createrawtransaction` / `combinerawtransaction`; `scantxoutset` | **never** (no keystore, no descriptor scan). The functional harness answers MiniWallet `raw()` `scantxoutset` from Esplora; it does not implement descriptors |
+
+### Mempool / rawtx
+
+Done (Libre; RPC `maxfeerate` / `maxburnamount` / `"version"` only; `mempool.dat` only through those two RPCs, the pool itself persists in `{datadir}/mempool/`).
+A transaction the active chain holds is `txn-already-known` from every admit (RPC, P2P, Electrum, Esplora), even once all its outputs are spent.
+Core no longer sees such a tx in its UTXO set, so it says `missing-inputs` from `testmempoolaccept` and `-25` `bad-txns-inputs-missingorspent` from `sendrawtransaction` ([`docs/rpc.md`](./docs/rpc.md)).
+A multi-tx `testmempoolaccept` does not stop at the first failed member, as Core does: every member gets its own row, so an earlier `allowed: true` stays where Core returns only `txid` and `wtxid` for the rest.
+A member refused for its scripts or over `maxfeerate` is no parent for a later one, which is `missing-inputs` where Core leaves the later rows blank.
+A cluster the package would make over the cap is `reject-reason` `too-large-cluster` on its own members' rows only, as for a single transaction over the cap, where Core gives every row `package-error`.
+As in Core, the cluster counts every member that passes its checks before scripts and comes before scripts and `maxfeerate`.
+Electrum `testmempoolaccept` and Esplora `POST /txs/test` use the same walk.
 
 ## Electrum surface
 
 | Method | Status | Notes |
 |--------|--------|-------|
-| server.version / banner / features | done | Banner: libre-relay-class. `server.version[0]` is `rbitcoin-electrs <workspace.package.version> electrumx` — **not electrs**; see below. `server.version` negotiates: omitted → `1.6`; `"1.4"` → `1.4`; `["1.4","1.4.2"]` → `1.4.2`; `["1.4","1.6"]` → `1.6`; `"1.4.2-asof"` (or a range containing it) → the legacy as-of dialect, which pins 1.4.x shapes; `asof:` does not need it. First call wins. `features.protocol_max` is `1.6`; `features.asof_protocol` names that legacy dialect. `features.genesis_hash` is display-order hex (refuse a wrong-chain server before a tweaks scan). `features.tweaks` / `silent_payments` advertise the method; they are not a substitute for the stream. |
+| server.version / banner / features | done | `server.version`, `server.banner` and `server.features` negotiate the protocol, banner and feature advertisement. Details follow. |
 | server.ping / donation_address / peers.subscribe | done | `donation_address` is `""`; `peers.subscribe` is `[]`. |
-| JSON-RPC batch | done | A line holding a JSON array is a JSON-RPC 2.0 batch: one array line back, same order, each slot `{id, result}` or `{id, error}`. Read-only items (scripthash `get_history` / `get_balance` / `listunspent` / `get_mempool`, `transaction.get` / `get_merkle` / `id_from_pos`, `block.header(s)`, `estimatefee`, `outpoint.get_status`, `mempool.get_fee_histogram` / `get_info`) run up to half the node's blocking pool at a time (at least 1; 2 on a 4-thread pool), and each reports only its own dispatch time; any other item waits for every earlier slot, then runs alone, so a `subscribe` is seen by the items after it. Slots are written in request order as soon as each is answered, and slot `i` is written before read `i + window` starts. A notification (no `id` member) is skipped: it is not run and gets no slot, and a batch of only notifications writes nothing. A non-object item gets a `-32600` `Invalid Request` slot. `[]` is one `-32600` `empty batch`; more than 345 items is one `-32600` `batch too large`. `blockchain.tweaks.subscribe` and `blockchain.silentpayments.subscribe` stream several lines, so inside a batch they get a `-32600` slot; send them alone. |
-| blockchain.tweaks.subscribe | done | **Stream**, not a one-shot result: JSON-RPC `result` is the **first** height only; remaining heights are unsolicited notifications; `{"message":"done"}` ends the **chunk** (60s wall at a wave boundary, or the requested `count` if sooner) — Cake electrs clamps `count` to 1000 instead. Cake Wallet resubscribes from `syncHeight+1` ([cake_wallet#3574](https://github.com/cake-tech/cake_wallet/issues/3574) persist still lags one event). [kiss-bdk](https://github.com/kkdao/kiss-bdk) today treats `done` as the asked range finished ([kiss-bdk#10](https://github.com/kkdao/kiss-bdk/issues/10)). Each height carries tweak + txid + taproot `output_pubkeys` (client scans locally; no block fetch). Naive walk, or `--sp-tweaks` thin index (`len:tweak` only; one `txout` span per wave; the first height shares that span when indexed). Pre-taproot: **one** notify with ≤1024 empty height keys (Cake `fromJson` last key is progress); probe `[0,1,false]` stays `{"0": {}}`. Param `[2]` (Cake `historicalMode`): `false` **cut-through** (omit confirmed-spent P2TR outs / txs); `true` keeps spent outs. Serve-time `--sp-tweaks-dust` (default **1000**) omits P2TR outs with `value <=` the floor (`0` = all; **545** matches Cake electrs `sp_min_dust` 546, which keeps `value >= 546`). Sparrow Silent Payments uses Frigate `blockchain.silentpayments.subscribe` (server-side scan) — **not** this method. Cake isolate may still hardcode `electrs.cakewallet.com`. |
+| JSON-RPC batch | done | A line holding a JSON array is a JSON-RPC 2.0 batch. Details follow. |
+| blockchain.tweaks.subscribe | done | `blockchain.tweaks.subscribe` streams tweak heights. Details follow. |
 | headers / block headers | done | Tip push on subscribe |
-| scripthash history / balance / listunspent | done | Unconf when mempool attached; `get_history` optional BCH-style `from_height` / exclusive `to_height` (`-1` = tip + mempool); 1-arg = full history; a `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks, and takes the same `--max-sh-creates` refusal and heavy-join turn as open history; unconfirmed `get_history` rows include `fee` (same as `get_mempool`); `listunspent` mempool height is `0` or `-1` (unconfirmed parent); **subscribe status always full**; `blockchain.scripthash.unsubscribe` returns whether the connection was watching (frees a slot under `--electrum-max-subs`, default 10000 per connection). `listunspent` loads `txid.body` only for unspent creates; one TCP connection reuses the last SH outs+spent join until SH-view **hash** changes. Confirmed methods stamp live tip: a RAM SH head (pending write-behind) joins with durable SH so mempool can drop confirmed txs without a hole. Durable Class B seed waits until after tip announce. `get_history` skips mempool rows already in the confirmed list. `server.features.chain_tip = true`. Trailing **`asof:<blockhash>`** after the official args, on any negotiated protocol (`server.features.asof`): confirmed rows as of that still-live ancestor **at or behind visible SH** (durable + pending), **no** mempool; stamp is the asof block; unknown hash or ahead of visible SH → `asof not on chain`. Prefix keeps it off the future positional-string landmine. Electrum `protocol_max` is **1.6**. While a connect, disconnect or reorg holds the pool, a non-empty `listunspent` and a nonzero `get_balance` answer the error `chain view moved`: a coin whose spend is re-entering the pool would read unspent. A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly); a read refused because the tip moved during it samples once more, which can wait up to another 5 s on a new hold, and answers at the new tip. The error is for a longer hold, or a second tip move during that retry. |
-| scripthash.get_mempool / subscribe | done | Status on mempool announce **and** when SH applies a height that creates or spends the hash (a set lookup in the script hashes of the outputs the block creates and spends, kept for the last 8 blocks and shared by every connection; no posting list is loaded on a miss). Headers subscribe still live tip. Reorg (`TipNotify.reorg_from_height`) restatuses every watch even if the new block misses the script. So does a height whose block cannot be read. Status preimage is the protocol's `txid:height:` for every row: Electrum desktop recomputes it from `get_history` and drops the history on a mismatch. A same-height replace that keeps every `(txid, height)` keeps the status; the `chain_tip` stamp carries that A-B-A. Row **order** is confirmed height-asc then mempool tail, same as `get_history`. A script with no history has status `null` (subscribe reply and pushes), never `""`: wallets read any non-null status as a used address. `unsubscribe` is implemented. |
-| transaction.get / get_merkle | done | get falls back to mempool unless `asof:`; confirmed responses stamp `chain_tip`. Verbose get is electrs-shaped: `time`/`blocktime`/`confirmations`/`blockhash` from the confirming header (mempool verbose is `confirmations: 0` with no block stamp), plus `vin`/`vout`/`size`/`version`/`locktime`/`hash` (wtxid) filled from the transaction, and `hex` is that transaction's encoding. Trailing `asof:<blockhash>` (as for scripthash, on any protocol): get returns the tx only if confirmed at or behind that ancestor (**no** mempool); get_merkle rejects a `height` above the asof pin (`asof not on chain`). `id_from_pos` is a txid string; third arg `merkle=true` returns `{tx_hash, merkle}` (same walk as `get_merkle`). |
-| transaction.broadcast | done | Mempool accept + P2P inv. A tx whose txid is already in the mempool, under this witness or another, answers the txid, as electrs in front of Core does. A refused tx's error message carries the reason `sendrawtransaction` gives (`min relay fee not met`, `bad-txns-inputs-missingorspent`, `Transaction outputs already in utxo set`), as electrs reports it, at electrs's daemon-error code 2 (a malformed request is still 1). The `-27` test needs the tx index, as RPC's does. `broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48). |
-| relayfee / estimatefee / histogram / `mempool.get_info` | done | `minrelaytxfee` is the configured minimum. `relayfee` and `mempoolminfee` are the enforced floor. `incrementalrelayfee` stays 100 sat/kvB. Estimates are the 10-minute flow/history product ([`docs/mempool-fee-estimation.md`](./docs/mempool-fee-estimation.md)), at least `mempoolminfee` like `estimatesmartfee`. `estimatefee` 1 is the target-2 rate, as Core-backed servers return, until mempool flow is warm. `mempool.get_info` is 1.6 (`minrelaytxfee` replaces `relayfee` for 1.6 clients; `relayfee` stays for 1.4). |
-| outpoint.get_status / subscribe / unsubscribe | done | Electrum **1.7** methods; `protocol_max` stays **1.6** until `scriptpubkey.*`. Spent = confirmed-strong or mempool. A confirmed spend's `height` is the spending block's, so the status changes only when a block touches the outpoint. A mempool accept that spends a subscribed outpoint, or frees it by replacing its spender, pushes that outpoint at once. Each tip pushes the subscribed outpoints its block creates or spends, and those whose pool spender is no longer the one last pushed: a spender that leaves the mempool any other way (eviction, expiry, a block conflict, a package that is rolled back) is reported at the next tip, and so is the spender a rollback puts back. That check reads the pool only. A reorg, a skipped or missed tip, or a block that cannot be read pushes every subscribed outpoint, and so does the tip after a status that could not be read. An unspent answer waits for the pool to settle the same way (`chain view moved`). |
-| silentpayments.subscribe / unsubscribe | done | Frigate remote-scanner: session-only scan key; historical + tip notifies via tweak index / keep window. `start` is a height, a closed range `"FROM-TO"`, or above 500,000,000 a Unix time: the scan starts at the last block whose header time is at least two hours before it. The history runs from the returned `start_height` to the tip (or to `TO`) beside the session, 256 heights per step. Notes are positional `[subscription, progress, history]`; history arrives as found with `progress` below 1.0, then 1.0. Up to 16 addresses per connection (`--electrum-max-sp-subs`), each with its own scan, and at most 32 history scans in the process. A connection runs at most 3 of those scans at once; its other subscribes are accepted and scanned in turn, each taking the slot of the connection's scan that finishes first. A subscribe past 16, or one that finds the process's 32 taken while the connection runs fewer than 3, is refused; a subscribe to a held address scans again and keeps the earlier start. A reorg scans again from its fork, also during a history scan. A start that is not a height, a time or a range, or that cannot be read, is the error of the subscribe; a live subscription whose new heights cannot be read ends with that note; a height that fails later ends the scan without progress 1.0 and sends a note whose `params` hold `subscription` and `error`, which Frigate does not define. Mempool transactions are not scanned. Not Cake `tweaks.subscribe`. |
+| scripthash history / balance / listunspent | done | `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance` and `blockchain.scripthash.listunspent` serve scripthash rows. Details follow. |
+| scripthash.get_mempool / subscribe | done | `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe` and `blockchain.scripthash.unsubscribe` serve mempool rows and status. Details follow. |
+| transaction.get / get_merkle | done | `blockchain.transaction.get` and `blockchain.transaction.get_merkle` serve transaction rows. Details follow. |
+| transaction.broadcast | done | `blockchain.transaction.broadcast` and `blockchain.transaction.broadcast_package` submit transactions. Details follow. |
+| transaction.testmempoolaccept | done | `blockchain.transaction.testmempoolaccept` tests transactions without admitting them. Details follow. |
+| relayfee / estimatefee / histogram / `mempool.get_info` | done | `blockchain.relayfee`, `blockchain.estimatefee`, `mempool.get_fee_histogram` and `mempool.get_info` report fees and mempool state. Details follow. |
+| outpoint.get_status / subscribe / unsubscribe | done | `blockchain.outpoint.get_status`, `blockchain.outpoint.subscribe` and `blockchain.outpoint.unsubscribe` serve outpoint status. Details follow. |
+| silentpayments.subscribe / unsubscribe | done | `blockchain.silentpayments.subscribe` and `blockchain.silentpayments.unsubscribe` run the remote scanner. Details follow. |
 | TLS | external | terminate at reverse proxy for **clearnet**; onion is plain TCP (`ADD_ONION` to loopback). In-binary 50002 + TLS is parked **Q-63**. |
+
+### server.version / banner / features
+
+Banner: libre-relay-class.
+`server.version[0]` is `rbitcoin-electrs <workspace.package.version> electrumx` — **not electrs**.
+See below.
+`server.version` negotiates the protocol:
+
+- omitted → `1.6`
+- `"1.4"` → `1.4`
+- `["1.4","1.4.2"]` → `1.4.2`
+- `["1.4","1.6"]` → `1.6`
+- `"1.4.2-asof"` (or a range containing it) → the legacy as-of dialect, which pins 1.4.x shapes
+
+`asof:` does not need it.
+First call wins.
+`features.protocol_max` is `1.6`.
+`features.asof_protocol` names that legacy dialect.
+`features.genesis_hash` is display-order hex (refuse a wrong-chain server before a tweaks scan).
+`features.tweaks` / `silent_payments` advertise the method.
+They are not a substitute for the stream.
+
+### JSON-RPC batch
+
+A line holding a JSON array is a JSON-RPC 2.0 batch.
+It returns one array line back, in the same order.
+Each slot is `{id, result}` or `{id, error}`.
+Read-only items run up to half the node's blocking pool at a time (at least 1; 2 on a 4-thread pool).
+Each read-only item reports only its own dispatch time.
+The read-only items are:
+
+- scripthash `get_history` / `get_balance` / `listunspent` / `get_mempool`
+- `transaction.get` / `get_merkle` / `id_from_pos`
+- `block.header(s)`
+- `estimatefee`
+- `outpoint.get_status`
+- `mempool.get_fee_histogram` / `get_info`
+
+Any other item waits for every earlier slot, then runs alone, so a `subscribe` is seen by the items after it.
+Slots are written in request order as soon as each is answered.
+Slot `i` is written before read `i + window` starts.
+A notification (no `id` member) is skipped: it is not run and gets no slot.
+A batch of only notifications writes nothing.
+A non-object item gets a `-32600` `Invalid Request` slot.
+`[]` is one `-32600` `empty batch`.
+More than 345 items is one `-32600` `batch too large`.
+`blockchain.tweaks.subscribe` and `blockchain.silentpayments.subscribe` stream several lines, so inside a batch they get a `-32600` slot.
+Send them alone.
+
+### blockchain.tweaks.subscribe
+
+This is a **stream**, not a one-shot result.
+JSON-RPC `result` is the **first** height only.
+Remaining heights are unsolicited notifications.
+`{"message":"done"}` ends the **chunk** (60s wall at a wave boundary, or the requested `count` if sooner).
+Cake electrs clamps `count` to 1000 instead.
+Cake Wallet resubscribes from `syncHeight+1` ([cake_wallet#3574](https://github.com/cake-tech/cake_wallet/issues/3574)).
+Persist still lags one event.
+[kiss-bdk](https://github.com/kkdao/kiss-bdk) today treats `done` as the asked range finished ([kiss-bdk#10](https://github.com/kkdao/kiss-bdk/issues/10)).
+Each height carries tweak + txid + taproot `output_pubkeys`.
+The client scans locally; no block fetch.
+It is a naive walk, or `--sp-tweaks` thin index (`len:tweak` only; one `txout` span per wave; the first height shares that span when indexed).
+Pre-taproot is **one** notify with ≤1024 empty height keys.
+Cake `fromJson` last key is progress.
+Probe `[0,1,false]` stays `{"0": {}}`.
+Param `[2]` is Cake `historicalMode`.
+`false` is **cut-through** (omit confirmed-spent P2TR outs / txs).
+`true` keeps spent outs.
+Serve-time `--sp-tweaks-dust` omits P2TR outs with `value <=` the floor.
+The default is **1000**.
+`0` = all.
+**545** matches Cake electrs `sp_min_dust` 546, which keeps `value >= 546`.
+Sparrow Silent Payments uses Frigate `blockchain.silentpayments.subscribe` (server-side scan) — **not** this method.
+Cake isolate may still hardcode `electrs.cakewallet.com`.
+
+### scripthash history / balance / listunspent
+
+Unconfirmed rows appear when the mempool is attached.
+`get_history` takes optional BCH-style `from_height` / exclusive `to_height` (`-1` = tip + mempool).
+With 1 argument it is full history.
+A `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks.
+That read takes the same `--max-sh-creates` refusal and heavy-join turn as open history.
+Unconfirmed `get_history` rows include `fee` (same as `get_mempool`).
+`listunspent` mempool height is `0` or `-1` (unconfirmed parent).
+**Subscribe status is always full**.
+`blockchain.scripthash.unsubscribe` returns whether the connection was watching (frees a slot under `--electrum-max-subs`, default 10000 per connection).
+`listunspent` loads `txid.body` only for unspent creates.
+One TCP connection reuses the last SH outs+spent join until SH-view **hash** changes.
+Confirmed methods stamp live tip.
+A RAM SH head (pending write-behind) joins with durable SH so mempool can drop confirmed txs without a hole.
+Durable Class B seed waits until after tip announce.
+`get_history` skips mempool rows already in the confirmed list.
+`server.features.chain_tip = true`.
+A trailing **`asof:<blockhash>`** after the official args works on any negotiated protocol (`server.features.asof`).
+It returns confirmed rows as of that still-live ancestor **at or behind visible SH** (durable + pending), with **no** mempool.
+The stamp is the asof block.
+An unknown hash or one ahead of visible SH is `asof not on chain`.
+The prefix keeps it off the future positional-string landmine.
+Electrum `protocol_max` is **1.6**.
+While a connect, disconnect or reorg holds the pool, a non-empty `listunspent` and a nonzero `get_balance` answer the error `chain view moved`: a coin whose spend is re-entering the pool would read unspent.
+A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+A read refused because the tip moved during it samples once more, which can wait up to another 5 s on a new hold, and answers at the new tip.
+The error is for a longer hold, or a second tip move during that retry.
+
+### scripthash.get_mempool / subscribe
+
+Status is sent on a mempool announce **and** when SH applies a height that creates or spends the hash.
+That check is a set lookup in the script hashes of the outputs the block creates and spends, kept for the last 8 blocks and shared by every connection.
+No posting list is loaded on a miss.
+Headers subscribe still uses the live tip.
+A reorg (`TipNotify.reorg_from_height`) restatuses every watch even if the new block misses the script.
+So does a height whose block cannot be read.
+Status preimage is the protocol's `txid:height:` for every row.
+Electrum desktop recomputes it from `get_history` and drops the history on a mismatch.
+A same-height replace that keeps every `(txid, height)` keeps the status.
+The `chain_tip` stamp carries that A-B-A.
+Row **order** is confirmed height-asc then mempool tail, same as `get_history`.
+A script with no history has status `null` (subscribe reply and pushes), never `""`.
+Wallets read any non-null status as a used address.
+`unsubscribe` is implemented.
+
+### transaction.get / get_merkle
+
+`get` falls back to mempool unless `asof:` is used.
+Confirmed responses stamp `chain_tip`.
+Verbose `get` is electrs-shaped.
+`time`/`blocktime`/`confirmations`/`blockhash` come from the confirming header.
+Mempool verbose is `confirmations: 0` with no block stamp.
+`vin`/`vout`/`size`/`version`/`locktime`/`hash` (wtxid) are filled from the transaction.
+`hex` is that transaction's encoding.
+A trailing `asof:<blockhash>` works as for scripthash, on any protocol.
+`get` returns the tx only if confirmed at or behind that ancestor (**no** mempool).
+`get_merkle` rejects a `height` above the asof pin (`asof not on chain`).
+`id_from_pos` is a txid string.
+Third arg `merkle=true` returns `{tx_hash, merkle}` (same walk as `get_merkle`).
+
+### transaction.broadcast
+
+Broadcast does mempool accept + P2P inv.
+A tx whose txid is already in the mempool, under this witness or another, answers the txid, as electrs in front of Core does.
+A refused tx's error message carries the reason `sendrawtransaction` gives (`min relay fee not met`, `bad-txns-inputs-missingorspent`, `Transaction outputs already in utxo set`), as electrs reports it, at electrs's daemon-error code 2.
+A malformed request is still 1.
+The `-27` test needs the tx index, as RPC's does.
+`broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
+
+### transaction.testmempoolaccept
+
+Electrum **1.7** method. `protocol_max` stays **1.6**, as for `outpoint.*`.
+Same walk as RPC `testmempoolaccept`, at Core's default `maxfeerate` (0.10 BTC/kvB).
+Takes 1 to 25 hex transactions.
+Two or more are tested as a package, so a child may spend a parent from the same call.
+A row is `{txid, wtxid, allowed}`, plus `reason` (Core's `reject-reason`) when `allowed` is false.
+A package-wide failure such as `conflict-in-package` has `reason` and no `allowed`.
+Nothing stays in the pool.
+
+### relayfee / estimatefee / histogram / `mempool.get_info`
+
+`minrelaytxfee` is the configured minimum.
+`relayfee` and `mempoolminfee` are the enforced floor.
+`incrementalrelayfee` stays 100 sat/kvB.
+Estimates are the 10-minute flow/history product ([`docs/mempool-fee-estimation.md`](./docs/mempool-fee-estimation.md)).
+They are at least `mempoolminfee` like `estimatesmartfee`.
+`estimatefee` 1 is the target-2 rate, as Core-backed servers return, until mempool flow is warm.
+`mempool.get_info` is 1.6.
+`minrelaytxfee` replaces `relayfee` for 1.6 clients.
+`relayfee` stays for 1.4.
+
+### outpoint.get_status / subscribe / unsubscribe
+
+These are Electrum **1.7** methods.
+`protocol_max` stays **1.6** until `scriptpubkey.*`.
+Spent = confirmed-strong or mempool.
+A confirmed spend's `height` is the spending block's, so the status changes only when a block touches the outpoint.
+A mempool accept that spends a subscribed outpoint, or frees it by replacing its spender, pushes that outpoint at once.
+If the session's mempool announce channel lags past its buffer, it resubscribes at the current tail and pushes every subscribed outpoint whose pool spender changed.
+Each tip pushes the subscribed outpoints its block creates or spends, and those whose pool spender is no longer the one last pushed.
+A spender that leaves the mempool any other way (eviction, expiry, a block conflict, a package that is rolled back) is reported at the next tip, and so is the spender a rollback puts back.
+That check reads the pool only.
+A reorg, a skipped or missed tip, or a block that cannot be read pushes every subscribed outpoint, and so does the tip after a status that could not be read.
+An unspent answer waits for the pool to settle the same way (`chain view moved`).
+
+### silentpayments.subscribe / unsubscribe
+
+This is a Frigate remote-scanner.
+The scan key is session-only.
+Historical + tip notifies go via the tweak index / keep window.
+`start` is a height, a closed range `"FROM-TO"`, or above 500,000,000 a Unix time.
+The scan starts at the last block whose header time is at least two hours before it.
+The history runs from the returned `start_height` to the tip (or to `TO`) beside the session, 256 heights per step.
+Notes are positional `[subscription, progress, history]`.
+History arrives as found with `progress` below 1.0, then 1.0.
+Up to 16 addresses per connection (`--electrum-max-sp-subs`), each with its own scan, and at most 32 history scans in the process.
+A connection runs at most 3 of those scans at once.
+Its other subscribes are accepted and scanned in turn, each taking the slot of the connection's scan that finishes first.
+A subscribe past 16, or one that finds the process's 32 taken while the connection runs fewer than 3, is refused.
+A subscribe to a held address scans again and keeps the earlier start.
+A reorg scans again from its fork, also during a history scan.
+A start that is not a height, a time or a range, or that cannot be read, is the error of the subscribe.
+A live subscription whose new heights cannot be read ends with that note.
+A height that fails later ends the scan without progress 1.0 and sends a note whose `params` hold `subscription` and `error`, which Frigate does not define.
+Mempool transactions are not scanned.
+This is not Cake `tweaks.subscribe`.
 
 ### Protocol versions
 
 `features.protocol_max` is **1.6** (plus the legacy as-of dialect `1.4.2-asof`).
-Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7. `block.headers`
-is concatenated `hex` for 1.4.x and a `headers` list for 1.6.
+Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7.
+
+`block.headers` is concatenated `hex` for 1.4.x and a `headers` list for 1.6.
 `scriptpubkey.*` still missing — do **not** advertise 1.7 yet.
 
 P2P BIP331 package messages remain **Q-48**. Local Electrum
@@ -231,10 +521,11 @@ We are **not** electrs. Cake Wallet `getNodeIsElectrs()` lowercases
 lowercased `version[0]` contains `electrumx` (or starts with `electrs/` at
 0.9.0 or later); otherwise it sends one request per line. BlueWallet stops
 batching when `version[0]` starts with `electrs` (case-sensitive) unless
-the first word is exactly `electrs` at 0.9.0 or later. The first element is
-therefore `rbitcoin-electrs <ver> electrumx` (`ver` from
-`workspace.package.version`): Cake will probe tweaks, Sparrow will batch,
-and BlueWallet keeps batching. Other tweaks clients (kiss-bdk) do not need that
+the first word is exactly `electrs` at 0.9.0 or later.
+
+The first element is therefore `rbitcoin-electrs <ver> electrumx` (`ver` from
+`workspace.package.version`): Cake will probe tweaks, Sparrow will batch, and
+BlueWallet keeps batching. Other tweaks clients (kiss-bdk) do not need that
 substring; they discover the chain via `server.features.genesis_hash`.
 Cake isolate may still hardcode `electrs.cakewallet.com` after a passing
 probe.
@@ -243,11 +534,15 @@ probe.
 
 `blockchain.tweaks.subscribe` is a **client-side** BIP-352 scan: the
 server never sees a scan key. A client that treats the JSON-RPC call as
-request/response reads one height and stops. Sparrow’s Silent Payments
+request/response reads one height and stops.
+
+Sparrow’s Silent Payments
 path talks Frigate `blockchain.silentpayments.subscribe` (scan key on
 the server, RAM-only for the session). That RPC is implemented on the
 tweak index (or naive height walk). `tweaks.subscribe` remains the Cake
-client-local scan. Connection, line, idle, subscription, and broadcast-hex
+client-local scan.
+
+Connection, line, idle, subscription, and broadcast-hex
 caps are the DoS table in
 [`docs/operator/interfaces.md`](docs/operator/interfaces.md).
 
@@ -255,9 +550,15 @@ caps are the DoS table in
 
 A same-height reorg can leave an Electrum status of `txid:height`, and a
 height-keyed join cache, unchanged while the merkle proof and the confirming
-block hash move. Esplora stamps the published tip hash on each response.
+block hash move.
+
+Esplora stamps a chain-tip hash on each response that sends the headers.
+An as-of response stamps the requested hash. An empty chain omits the
+headers. The Tip row of the Esplora REST surface table says which routes
+stamp the published tip and which stamp the scripthash watermark.
 Electrum adds `chain_tip` beside `result`. The pin and the retry are
 [`docs/concurrency.md`](docs/concurrency.md#confirmed-tx-readers-pin--retry-not-a-lock).
+
 The HTTP header follows
 [mempool/mempool#6584](https://github.com/mempool/mempool/issues/6584).
 Electrum 1.7 discussed `chaintip` in
@@ -270,21 +571,27 @@ and reverted it in
 | Esplora HTTP | `X-Bitcoin-Chain-Tip` + `X-Bitcoin-Chain-Tip-Height` | Unchanged JSON. Client: if two sequential fetches disagree on the hash, drop the batch and restart. |
 | Electrum TCP | JSON-RPC extra members `chain_tip` / `chain_tip_height` next to `result` (ping/version omit). `server.features.chain_tip`. | `result` shape unchanged. Status preimage stays the protocol's `txid:height:`; a same-height replace shows in `chain_tip`, not in the status. Notification `params` stay `[scripthash, status]`. |
 
-The stamp is the published tip. An empty history and a list envelope carry
-it too.
+Where that stamp is the published tip, an empty history and a list
+envelope carry it too.
 
 **As-of.** A client can ask for the chain as of a block that is still on
 the best chain. Esplora `?asof=<hash>` and an Electrum trailing
 `asof:<hash>`, after the official positional arguments, join under
-`pin_chain_view_at`. The stamp is that hash. If the block leaves the tip
+`pin_chain_view_at`. The stamp is that hash.
+
+If the block leaves the tip
 chain the answer is **404** or `asof not on chain`. The node does not
 retry onto another block at the same height. An `asof` pin cannot name a
 disconnected fork hash; direct block-by-hash archive reads can.
 
-A 1.6 connection keeps its 1.6 shapes. `server.version(name, "1.4.2-asof")` (or a
+A 1.6 connection keeps its 1.6 shapes.
+
+`server.version(name, "1.4.2-asof")` (or a
 `[min, max]` range containing that string) is still accepted for clients
 that negotiate it, and pins that connection to 1.4.x shapes.
-`server.features.protocol_max` stays `"1.6"`. As-of discovery is
+`server.features.protocol_max` stays `"1.6"`.
+
+As-of discovery is
 `server.features.asof`, not `protocol_max`; `asof_protocol` names the legacy
 dialect and is not needed to send the token.
 
@@ -298,38 +605,286 @@ App `ServeLimits` always on (same model as Electrum).
 
 | Endpoint group | Status | Notes |
 |----------------|--------|-------|
-| Tip | done | `/blocks/tip/height`, `/blocks/tip/hash`. REST stamps `X-Bitcoin-Chain-Tip` / `X-Bitcoin-Chain-Tip-Height` (CORS-exposed): **live tip** for block/tx/header routes; **SH watermark** for `/address/` and `/scripthash/` so wallet JSON matches the SH join. Empty chain omits them (existing 503). If the pin dies mid-request: **503** `chain view moved`. |
+| Tip | done | `/blocks/tip/height` and `/blocks/tip/hash` stamp **live tip** on block/tx/header routes and the **SH watermark** on `/address/` and `/scripthash/`. Details follow. |
 | Blocks list | done | `/blocks`, `/blocks/:start_height` (10 summaries, newest-first) |
-| Block | done | `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]`, `/txs/summary` (dialect; row below the `/txs/summary` row). Stale blocks disconnected during the current process are readable by hash. Restart forgets that membership, so reopened stale blocks return **404** until reconnected and disconnected again. Header-only and never-connected bodies are **404** on all block routes before any ancestry walk. `/status` reports their original height, `in_best_chain: false`, and `next_best: null`. Height resolution walks at most 10,000 headers to an active ancestor or genesis; beyond that, summary and status return **404**. Stale median time uses up to 11 headers on that branch. Stale JSON summaries require stamped `txstat`; unstamped stale summaries return **404** without reconstructing witnesses. `?asof=` still requires a best-chain ancestor. JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex). `size` / `weight` are BIP144 total size and BIP141 weight (witness included). |
-| Tx | done | `/tx/:txid` full JSON, `/hex`, `/raw`, `/status`, Electrum `/merkle-proof`, BIP37 `/merkleblock-proof`, `/outspend(s)` (`vin` from the spent slot; unspent omits it). Below seqsigwit prune: JSON is 200 partial (`pruned: true`, vout+status; `vin` is one object per stored input edge, with `txid`, `vout`, `is_coinbase`, and `prevout` when that output is stored, and the key is absent when no edges are stored); stamped `txstat` fills `fee`/`size`/`weight`. Mempool-only txs (not in Class A) use the wire body from the mempool hub (`vin`/`vout`/`size`/`weight`/`fee`/`sigops`, `status.confirmed` false) including `GET /tx/:txid/status`. Live `/outspend(s)` overlay mempool spends of confirmed coins; `?asof=` omits mempool. `?asof=<hash>` on `/status` and `/outspend(s)`: confirmed/spent as of that ancestor; 404 if not on chain. `GET /tx/:txid/outspends` answers every output, as Esplora does. An outspends reply over 10,000 entries (this route, `GET /txs/outspends`, or `/internal/txs/outspends/by-txid`) is built under the node's single heavy turn, the one heavy unpaged SH joins take, so such replies are built one at a time and the rest wait. `?start_index=N` (dialect, any offset) answers vouts `N..N+10,000` without the turn; a `start_index` past the last output is **404** `start index out of range` (0 on a tx with no outputs is `[]`), and a non-integer one is **400**. `GET /txs/outspends?txids=` takes at most 50 txids (else 400 `Too many txids requested`); their output counts, repeats included, may sum to at most 250,000 (else 400 `Too many outputs requested`). `GET /tx/:txid?asof=` stays **404**. A transaction that was confirmed, was reorged out, and is not in the mempool (a conflict took its input, or nobody re-broadcast it) is **404** on `/tx/:txid`, `/hex`, `/raw`, `/outspend` and `/outspends`, answers `200 {"confirmed":false}` on `/status`, and has no row on `GET /txs/outspends`, `/internal/txs` and the bulk outspends (those stay 200: `/internal/txs` omits the row, the outspends routes return an empty array for that txid). On the routes that return the transaction, `status.confirmed` false means the mempool holds the tx, and when it does the body (`/tx/:txid`, `/hex`, `/raw`, `/internal/txs`) is the mempool's copy, not the stored row of that txid, whose witness can differ. A txid that is neither stored nor in the mempool answers the same on `/status`, as electrs, blockstream.info and mempool.space do for both, so a client can ask before it broadcasts. The other routes answer 404 for it, and so does `/status?asof=` for a txid the store never saw. While a connect, disconnect or reorg holds the pool, or one finished since the request began, a stored row that is neither confirmed nor in the mempool yet answers **503** `chain view moved` (a bulk route answers 503 for the whole batch) instead of 404, or of `confirmed: false` on `/status`: the disconnected blocks' transactions are not back in the mempool until the reorg ends. A request that arrives during the hold first waits for it to end, up to 5 s, so the 503 is for a longer hold or a tip move during the request. `/status` reads its answer on the pinned view and asks the mempool only for an unconfirmed one. `GET /block/:hash/txs` is not covered by that rule: it builds each row against the live tip, so a stale block this process disconnected still lists its transactions with `confirmed: false` even when they are not in the mempool. `?asof=` never reads the mempool and keeps its answer. `/outspend(s)` answers **503** `chain view moved` instead of unspent while a connect, disconnect or reorg holds the pool. A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly); the error is for a longer hold or one that starts during the read. |
-| Output by position | done | `GET /block-height/:height/tx/:index` is the same JSON as `GET /tx/:txid` for that confirmed tx, including a pruned partial and the genesis coinbase. A missing height or index is **404**. A non-integer segment is **400**. `GET /block-height/:height/tx/:index/out/:vout`, `GET /tx/:txid/out/:vout`, and `POST /block-heights/txs/outs` return one confirmed output: Esplora vout fields plus boolean `spent` and `status` of the creating transaction. `spent: true` is **200** and still includes the script and value (`gettxout` returns null once spent). A mempool spend stays `spent: false` with the script present. Genesis coinbase outputs, a mempool-only tx, a header with no body, and a missing vout are **404** on a GET and JSON `null` in a batch slot. The batch body is `[[height, index, vout], …]` (same length and order, duplicates kept). One bad element is **400** for the whole body. More than 300 is **422** `body too long`. An empty array is **200** `[]`. `?asof=<hash>` on all four pins one best-chain ancestor: tip headers and status name that pin, a height above it is **404** or batch `null`, a later spend stays `spent: false`, and a dead or disconnected hash is **404** `Not Found` for the whole GET or POST (no sibling at that height). `out` is this output. `outspend` is the spender. No `--sh-index`. |
-| Address / scripthash | done | `:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed). stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row). `/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed); `/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub). `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain); unknown or unparseable → **422** `after_txid not found`. A mempool-only cursor past the first 50 mempool rows returns the confirmed page. `POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`); unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, 50 per script). A later page walks past each script's first 25. Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`. Public TCP ignores the header (stack-local join). Concurrent different GET scripts replace last-1. Unbounded process LRU stays **X-M3**. Needs SH finalize. Stamp is visible SH (durable + pending write-behind), matching live tip while jobs sit in RAM. `?asof=<hash>` on `/`, `/utxo`, `/txs`, `/txs/chain`, `/txs/summary`: confirmed join at that ancestor **at or behind visible SH**, **no** mempool; headers are the asof hash; 404 if not on chain or ahead of visible SH. A non-empty `/utxo` and the stats of a funded script answer **503** `chain view moved` while a connect, disconnect or reorg holds the pool. A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly); the error is for a longer hold or one that starts during the read. |
-| `/txs/summary` | dialect | **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md). Compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`. Confirmed only (25/page, newest first, including a multi-script post of that same merged page); path cursor `/:last_seen_txid` and mempool.space `?after_txid=` (unknown → **422**). `value` is net sats for that script in that tx (funded − spent). `time` is the confirming header timestamp (`0` if the header is missing). `tx_position` is that tx's index in the block. Mempool rows stay on `/txs` and `/txs/mempool`. A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`; a longer list, at any cursor, takes the cap from its create count before the list is read; unpaged stats and `/utxo` still **503**. |
-| `/block/:hash/txs/summary` | dialect | **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md). One row per tx in block order, coinbase first: a JSON **array** `[txid, fee, weight, value]`, not an object, to keep a full block small. `fee` is sats (coinbase `0`), `weight` is BIP141 weight units (not sigop-adjusted), `value` is the sum of that tx's outputs in sats. Malformed, unknown, and header-only hashes are **404** like `/txids`; stale blocks disconnected by this process are readable; same live-tip stamp. Reads stamped `txstat` plus `txout` values, so a `--prune-seqsigwit` block still answers. An active block whose `txstat` rows predate schema 25 is answered from the reconstructed block and nothing is written; pruned that is **404** `pruned`. An unstamped stale block is **404** without reconstruction. No `--sh-index`. |
-| Mempool / fees | done | `/mempool`, `/mempool/txids`, `/mempool/txids/page[/:last]`, `/mempool/recent` (accept-order ring), `/mempool/removed` (dialect; next row), `/fee-estimates` (sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`; a target without an estimate is left out; when none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`). mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**) |
-| `/mempool/removed` | dialect | **Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md). `{oldest, removed}`: the committed removals the pool still holds, oldest first, each `{seq, txid, reason}` with Core's `MemPoolRemovalReason` name (`expiry`, `sizelimit`, `reorg`, `block`, `conflict`, `replaced`); a `replaced` row adds `by`, the replacing txid. `seq` is the RPC `mempool_sequence` that removal took. Every removal numbered `oldest` or later is listed. The list holds 16,666 rows, the removals of one maximal block of the smallest transactions; past that the oldest row drops. A package or 1p1c admit the node takes back writes no row. `testmempoolaccept` admits nothing. A `replaced` row whose replacement did not stay is dropped once the replaced transaction is back in the pool. No query parameters, no long-poll. Without a mempool: `{"oldest":1,"removed":[]}`. Not stamped. The client procedure is in [`docs/operator/interfaces.md`](./docs/operator/interfaces.md#mempool-removal-reasons). |
-| `POST /tx` | done | broadcast via mempool hub; **503** if hub absent. A tx whose txid is already in the mempool, under this witness or another, is **200** with the txid, as Esplora in front of Core answers. A refused tx is **400** `sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}`: the code and reason `sendrawtransaction` gives, in Esplora's body. `GET /broadcast` is not served (**404**). |
-| `POST /txs/test` | done | mempool/electrs route (Blockstream has none). JSON array of hex (1 to 25; an empty array is `400` with bitcoind's error, as electrs relays it) → `MempoolHub::test_accept_rows_async`, the walk RPC `testmempoolaccept` uses (no admit). Two or more are tested as a package, as bitcoind does behind mempool/electrs, so a child may spend a parent from the same request. Rows have mempool's fields (`allowed`, `vsize`, `fees.base` / `effective-feerate` / `effective-includes`, `reject-reason`) plus Core's `package-error` for a package-wide failure. `?maxfeerate=` is BTC/kvB like electrs (`0` unlimited; omitted → 0.1 BTC/kvB). |
-| `POST /txs/package` | done | JSON array of hex txs → `accept_package`; **503** without hub; max 25 txs |
-| electrs `/internal/*` | done | **Unix listen only.** TCP GET/POST `/internal/…` → **404** (same unknown-path fallback). `POST /internal/txs` (400 on unparseable id; a txid neither confirmed nor in the mempool is omitted; a pruned confirmed txid is the pruned partial, the same body as `GET /tx/:txid`); `POST /internal/mempool/txs` (mempool only); `GET /internal/mempool/txs[/all or /:last]` (txid-sort pages, default `max_txs=10000`; `/all` registered first); `GET /internal/block/:hash/txs` (full list; public `/txs` stays 25/page); `POST /internal/txs/outspends/by-txid` (same-length slots, unknown → `[]`; at most 1,000 txids, else 400 `Too many txids requested`; output counts summed over the txids at most 250,000, else 400 `Too many outputs requested`); `POST /internal/txs/outspends/by-outpoint` (`txid:vout`; malformed → `{"spent":false}`); `GET /internal/address/:address` and `GET /internal/scripthash/:hash` (the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`; the public routes on the socket keep the cap; an unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route); `GET /internal/address/:address/history` and `GET /internal/scripthash/:hash/history` (`:hash` is `sha256(scriptPubKey)` hex in digest order, not Electrum's reversed scripthash, same as public `/scripthash/:hash`; every confirmed tx of the script as a JSON array of `{"tx_hash", "height"}`, Electrum `get_history` rows and order: height, then txid bytes; one row per confirmed instance, so a BIP30 duplicate coinbase is listed at both heights, as the stats' `tx_count` counts it, where `get_history` keeps only the first; `?asof=` and the stats' chain-tip headers; no mempool rows; not refused by `--max-sh-creates`; written one create wave at a time, each wave under the `--heavy-sh-creates` turn; a failure after the headers, or a reader that stalls for the idle timeout, aborts the chunked body instead of ending it; `/internal/scripthash/` + 64 zeros + `/history` is 200 `[]`, 404 on an older node). Snapshot JSON is published on the hub (no admit-path build). `GET /mempool/txids/page` is public electrs (both listeners). |
-| Unix listen | done | `--esplora-listen` filesystem path (mode **0660**). Public REST plus `/internal/*`. TCP `--esplora-listen host:port` never mounts `/internal`. |
+| Block | done | `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]` and `/txs/summary` serve a block. Details follow. |
+| Tx | done | `/tx/:txid`, `/hex`, `/raw`, `/status`, `/merkle-proof`, `/merkleblock-proof` and `/outspend(s)` serve a transaction. Details follow. |
+| Output by position | done | `GET /block-height/:height/tx/:index` returns the confirmed transaction. `/out/:vout` and `/tx/:txid/out/:vout` return one confirmed output. `POST /block-heights/txs/outs` returns one array slot per requested position. Details follow. |
+| Address / scripthash | done | `/address/`, `/scripthash/`, `/utxo`, `/txs`, `/txs/mempool`, `/txs/chain` and `/txs/summary` serve an address or scripthash. Details follow. |
+| `/txs/summary` | dialect | `/txs/summary` serves compact confirmed history. Details follow. |
+| `/block/:hash/txs/summary` | dialect | `/block/:hash/txs/summary` serves one compact row per block tx. Details follow. |
+| Mempool / fees | done | `/mempool`, `/mempool/txids`, `/mempool/txids/page`, `/mempool/recent`, `/mempool/removed` and `/fee-estimates` serve mempool and fee data. Details follow. |
+| `/mempool/removed` | dialect | `/mempool/removed` lists committed removals. Details follow. |
+| `POST /tx` | done | `POST /tx` broadcasts a transaction. Details follow. |
+| `POST /txs/test` | done | `POST /txs/test` tests transactions without admitting them. Details follow. |
+| `POST /txs/package` | done | JSON array of at most 25 hex txs, `?maxfeerate=` in BTC/kvB (satoshi precision, as bitcoind reads it) and `?maxburnamount=` in BTC, as mempool/electrs. Answers RPC `submitpackage`'s object (200 once evaluated, a failed member included). Refused before evaluation: the route's own checks answer plain-text 400 (`invalid json: …`, more than 25 members, a member of the wrong length or not hex, `Invalid maxfeerate` / `Invalid maxburnamount` for a value that is not a non-negative number); what bitcoind refuses (empty array, undecodable member, a fee rate or burn amount it does not accept, a burn over `maxburnamount`, members out of topological order) is 400 `submitpackage RPC error: {…}`. The route evaluates like default `submitpackage`: Core's `IsChildWithParentsTree` `-25` does not run; a body over the limit is **413**. **503** without hub |
+| electrs `/internal/*` | done | `POST /internal/txs`, `/internal/mempool/txs`, `/internal/block/:hash/txs`, `/internal/txs/outspends/*`, `/internal/address/*` and `/internal/scripthash/*` serve electrs internals. Details follow. |
+| Unix listen | done | `--esplora-listen` takes a filesystem path (mode **0660**) for public REST plus `/internal/*`. Details follow. |
 | Unknown path | 404 | plain body (including `/address-prefix`) |
-| `GET /block-template` | opt-in | `--esplora-block-template` (default off → **404**). Same JSON as RPC `getblocktemplate` `{"rules":["segwit"]}` template mode. **503** without tip. `Cache-Control: no-store`. 15 s cache, invalidated on a new tip, or on a mempool change (`template_updates`) once the template is 5 s old (Core `getblocktemplate`). Concurrent misses share one build. No proposal/longpoll HTTP (parked **Q-64**). |
+| `GET /block-template` | opt-in | `GET /block-template` serves a GBT template when `--esplora-block-template` is on. Details follow. |
 | **Non-goal / never** | — | Address-prefix search, Liquid/assets. mempool.space `/api/v1/` catalogue stays their Node. |
+
+### Tip
+
+`/blocks/tip/height` and `/blocks/tip/hash` are served.
+REST stamps `X-Bitcoin-Chain-Tip` / `X-Bitcoin-Chain-Tip-Height` (CORS-exposed).
+The stamp is the **live tip** for block/tx/header routes.
+It is the **SH watermark** for `/address/` and `/scripthash/` so wallet JSON matches the SH join.
+An empty chain omits them (existing 503).
+If the pin dies mid-request: **503** `chain view moved`.
+
+### Block
+
+This row covers `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]` and `/txs/summary` (dialect; row below the `/txs/summary` row).
+Stale blocks disconnected during the current process are readable by hash.
+Restart forgets that membership, so reopened stale blocks return **404** until reconnected and disconnected again.
+Header-only and never-connected bodies are **404** on all block routes before any ancestry walk.
+`/status` reports their original height, `in_best_chain: false`, and `next_best: null`.
+Height resolution walks at most 10,000 headers to an active ancestor or genesis.
+Beyond that, summary and status return **404**.
+Stale median time uses up to 11 headers on that branch.
+Stale JSON summaries require stamped `txstat`.
+Unstamped stale summaries return **404** without reconstructing witnesses.
+`?asof=` still requires a best-chain ancestor.
+JSON `bits` is the compact-target **u32** (Esplora schema, not Core hex).
+`size` / `weight` are BIP144 total size and BIP141 weight (witness included).
+
+### Tx
+
+This row covers `/tx/:txid` full JSON, `/hex`, `/raw`, `/status`, Electrum `/merkle-proof`, BIP37 `/merkleblock-proof`, and `/outspend(s)`.
+`/outspend(s)` takes `vin` from the spent slot; unspent omits it.
+Below seqsigwit prune, JSON is 200 partial (`pruned: true`, vout+status).
+`vin` is one object per stored input edge, with `txid`, `vout`, `is_coinbase`, and `prevout` when that output is stored.
+The key is absent when no edges are stored.
+Stamped `txstat` fills `fee`/`size`/`weight`.
+Mempool-only txs (not in Class A) use the wire body from the mempool hub (`vin`/`vout`/`size`/`weight`/`fee`/`sigops`, `status.confirmed` false), including `GET /tx/:txid/status`.
+Live `/outspend(s)` overlay mempool spends of confirmed coins.
+`?asof=` omits mempool.
+`?asof=<hash>` on `/status` and `/outspend(s)` gives confirmed/spent as of that ancestor.
+It is 404 if not on chain.
+`GET /tx/:txid/outspends` answers every output, as Esplora does.
+An outspends reply over 10,000 entries (this route, `GET /txs/outspends`, or `/internal/txs/outspends/by-txid`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
+Such replies are built one at a time and the rest wait.
+`?start_index=N` (dialect, any offset) answers vouts `N..N+10,000` without the turn.
+A `start_index` past the last output is **404** `start index out of range`.
+0 on a tx with no outputs is `[]`.
+A non-integer one is **400**.
+`GET /txs/outspends?txids=` takes at most 50 txids (else 400 `Too many txids requested`).
+Their output counts, repeats included, may sum to at most 250,000 (else 400 `Too many outputs requested`).
+`GET /tx/:txid?asof=` stays **404**.
+A transaction that was confirmed, was reorged out, and is not in the mempool (a conflict took its input, or nobody re-broadcast it) is **404** on `/tx/:txid`, `/hex`, `/raw`, `/outspend` and `/outspends`.
+It answers `200 {"confirmed":false}` on `/status`.
+It has no row on `GET /txs/outspends`, `/internal/txs` and the bulk outspends.
+Those stay 200: `/internal/txs` omits the row, the outspends routes return an empty array for that txid.
+On the routes that return the transaction, `status.confirmed` false means the mempool holds the tx.
+When it does, the body (`/tx/:txid`, `/hex`, `/raw`, `/internal/txs`) is the mempool's copy, not the stored row of that txid, whose witness can differ.
+A txid that is neither stored nor in the mempool answers the same on `/status`, as electrs, blockstream.info and mempool.space do for both, so a client can ask before it broadcasts.
+The other routes answer 404 for it, and so does `/status?asof=` for a txid the store never saw.
+While a connect, disconnect or reorg holds the pool, or one finished since the request began, a stored row that is neither confirmed nor in the mempool yet answers **503** `chain view moved` (a bulk route answers 503 for the whole batch) instead of 404, or of `confirmed: false` on `/status`.
+The disconnected blocks' transactions are not back in the mempool until the reorg ends.
+A request that arrives during the hold first waits for it to end, up to 5 s, so the 503 is for a longer hold or a tip move during the request.
+`/status` reads its answer on the pinned view and asks the mempool only for an unconfirmed one.
+`GET /block/:hash/txs` is not covered by that rule.
+It builds each row against the live tip, so a stale block this process disconnected still lists its transactions with `confirmed: false` even when they are not in the mempool.
+`?asof=` never reads the mempool and keeps its answer.
+`/outspend(s)` answers **503** `chain view moved` instead of unspent while a connect, disconnect or reorg holds the pool.
+A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+The error is for a longer hold or one that starts during the read.
+
+### Output by position
+
+`GET /block-height/:height/tx/:index` is the same JSON as `GET /tx/:txid` for that confirmed tx, including a pruned partial and the genesis coinbase.
+A missing height or index is **404**.
+A non-integer segment is **400**.
+`GET /block-height/:height/tx/:index/out/:vout` and `GET /tx/:txid/out/:vout` return one confirmed output: Esplora vout fields plus boolean `spent` and `status` of the creating transaction.
+`POST /block-heights/txs/outs` returns a JSON array of those outputs, one element per requested position.
+`spent: true` is **200** and still includes the script and value (`gettxout` returns null once spent).
+A mempool spend stays `spent: false` with the script present.
+Genesis coinbase outputs, a mempool-only tx, a header with no body, and a missing vout are **404** on a GET and JSON `null` in a batch slot.
+The batch body is `[[height, index, vout], …]` (same length and order, duplicates kept).
+One bad element is **400** for the whole body.
+More than 300 is **422** `body too long`.
+An empty array is **200** `[]`.
+`?asof=<hash>` on all four pins one best-chain ancestor.
+Tip headers and status name that pin.
+A height above it is **404** or batch `null`.
+A later spend stays `spent: false`.
+A dead or disconnected hash is **404** `Not Found` for the whole GET or POST (no sibling at that height).
+`out` is this output.
+`outspend` is the spender.
+No `--sh-index`.
+
+### Address / scripthash
+
+`:hash` and `POST /scripthashes/*` entries are `sha256(scriptPubKey)` hex in digest order, as electrs reads them (Electrum's scripthash is the same bytes reversed).
+This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_seen_txid]` + `/txs/summary[/:last_seen_txid]` (dialect; next row).
+`/utxo` matches Electrum listunspent (mempool funding + drop mempool-spent confirmed).
+`/txs` and `/txs/mempool` use full Esplora tx JSON for mempool-only rows (wire from the hub).
+`?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
+Unknown or unparseable → **422** `after_txid not found`.
+A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
+`POST /addresses/txs` and `POST /scripthashes/txs` (and `/txs/summary`) take a JSON array (max **300**; over → **422** `body too long`).
+Unique scripts join once per request and merge newest-first into one page of 25 confirmed rows (mempool rows stay in front on `/txs`, up to 50 per page merged from each script's first 50; continuing through mempool rows beyond 50 requires passing the 50th mempool txid as `?after_txid=`, since a confirmed cursor advances only the confirmed page).
+A later page walks past each script's first 25.
+Unix/loopback `X-Rbitcoin-Client`: last-1 GET join + last-bulk POST (16 MiB packed/client), 30s idle, 256 clients, singleflight on the same `(client, sh)`.
+Public TCP ignores the header (stack-local join).
+Concurrent different GET scripts replace last-1.
+Unbounded process LRU stays **X-M3**.
+It needs SH finalize.
+Stamp is visible SH (durable + pending write-behind), matching live tip while jobs sit in RAM.
+`?asof=<hash>` on `/`, `/utxo`, `/txs`, `/txs/chain`, `/txs/summary` gives a confirmed join at that ancestor **at or behind visible SH**, with **no** mempool.
+Headers are the asof hash.
+It is 404 if not on chain or ahead of visible SH.
+A non-empty `/utxo` and the stats of a funded script answer **503** `chain view moved` while a connect, disconnect or reorg holds the pool.
+A read that arrives during such a hold first waits for it to end, up to 5 s (each block connect holds the pool briefly).
+The error is for a longer hold or one that starts during the read.
+
+### `/txs/summary`
+
+**Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
+The row is compact `{txid, value, height, time, tx_position}` like mempool.space `/address/:addr/txs/summary`.
+It is confirmed only (25/page, newest first, including a multi-script post of that same merged page).
+The path cursor is `/:last_seen_txid`, and mempool.space `?after_txid=` works (unknown → **422**).
+`value` is net sats for that script in that tx (funded − spent).
+`time` is the confirming header timestamp (`0` if the header is missing).
+`tx_position` is that tx's index in the block.
+Mempool rows stay on `/txs` and `/txs/mempool`.
+A newest page of a script with no more creates than the page limit is served above `--max-sh-creates`.
+A longer list, at any cursor, takes the cap from its create count before the list is read.
+Unpaged stats and `/utxo` still **503**.
+
+### `/block/:hash/txs/summary`
+
+**Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
+It has one row per tx in block order, coinbase first: a JSON **array** `[txid, fee, weight, value]`, not an object, to keep a full block small.
+`fee` is sats (coinbase `0`).
+`weight` is BIP141 weight units (not sigop-adjusted).
+`value` is the sum of that tx's outputs in sats.
+Malformed, unknown, and header-only hashes are **404** like `/txids`.
+Stale blocks disconnected by this process are readable.
+It uses the same live-tip stamp.
+It reads stamped `txstat` plus `txout` values, so a `--prune-seqsigwit` block still answers.
+An active block whose `txstat` rows predate schema 25 is answered from the reconstructed block and nothing is written.
+Pruned that is **404** `pruned`.
+An unstamped stale block is **404** without reconstruction.
+No `--sh-index`.
+
+### Mempool / fees
+
+This row covers `/mempool`, `/mempool/txids`, `/mempool/txids/page[/:last]`, `/mempool/recent` (accept-order ring), `/mempool/removed` (dialect; next row), and `/fee-estimates`.
+`/mempool/txids` is encoded directly to JSON bytes.
+It is shared across concurrent and sequential hits at the same `mempool_sequence` via singleflight.
+It is bounded with `GET /block-template` by a 64 MiB reply-byte budget held across 64 KiB write frames until dropped.
+A miss waits up to 30 s and answers **503** `reply budget exceeded` when spent.
+A single reply larger than 64 MiB takes the whole budget so one still goes out at a time.
+`/fee-estimates` is sat/vB at the estimator's 1 sat/kvB resolution, each at least `mempoolminfee`.
+A target without an estimate is left out.
+When none has one, mainnet is **503** `fee estimates unavailable` and every other network is **200** `{}`.
+mempool.space `/api/v1/fees/recommended` is its backend's surface, not served here (**404**).
+
+### `/mempool/removed`
+
+**Not** in Blockstream Esplora [`API.md`](https://github.com/Blockstream/esplora/blob/master/API.md).
+The body is `{oldest, removed}`: the committed removals the pool still holds, oldest first.
+Each row is `{seq, txid, reason}` with Core's `MemPoolRemovalReason` name (`expiry`, `sizelimit`, `reorg`, `block`, `conflict`, `replaced`).
+A `replaced` row adds `by`, the replacing txid.
+`seq` is the RPC `mempool_sequence` that removal took.
+Every removal numbered `oldest` or later is listed.
+The list holds 16,666 rows, the removals of one maximal block of the smallest transactions.
+Past that the oldest row drops.
+A package or 1p1c admit the node takes back writes no row.
+`testmempoolaccept` admits nothing.
+A `replaced` row whose replacement did not stay is dropped once the replaced transaction is back in the pool.
+There are no query parameters, no long-poll.
+Without a mempool: `{"oldest":1,"removed":[]}`.
+It is not stamped.
+The client procedure is in [`docs/operator/interfaces.md`](./docs/operator/interfaces.md#mempool-removal-reasons).
+
+### `POST /tx`
+
+Broadcast goes via the mempool hub.
+It is **503** if the hub is absent.
+A tx whose txid is already in the mempool, under this witness or another, is **200** with the txid, as Esplora in front of Core answers.
+A refused tx is **400** `sendrawtransaction RPC error: {"code":-26,"message":"min relay fee not met"}`: the code and reason `sendrawtransaction` gives, in Esplora's body.
+`GET /broadcast` is not served (**404**).
+
+### `POST /txs/test`
+
+This is a mempool/electrs route (Blockstream has none).
+It takes a JSON array of hex (1 to 25; an empty array is `400` with bitcoind's error, as electrs relays it) → `MempoolHub::test_accept_rows_async`, the walk RPC `testmempoolaccept` uses (no admit).
+Two or more are tested as a package, as bitcoind does behind mempool/electrs, so a child may spend a parent from the same request.
+Rows have mempool's fields (`allowed`, `vsize`, `fees.base` / `effective-feerate` / `effective-includes`, `reject-reason`) plus Core's `package-error` for a package-wide failure.
+`?maxfeerate=` is BTC/kvB like electrs, read at satoshi precision as bitcoind `testmempoolaccept` reads it (`0` unlimited; omitted → 0.1 BTC/kvB). A value that is not a non-negative number is plain-text 400 `Invalid maxfeerate`; one bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400 `testmempoolaccept RPC error: {…}`.
+
+### electrs `/internal/*`
+
+These routes are **Unix listen only**.
+TCP GET/POST `/internal/…` → **404** (same unknown-path fallback).
+`POST /internal/txs` is served.
+It is 400 on unparseable id.
+A txid neither confirmed nor in the mempool is omitted.
+A pruned confirmed txid is the pruned partial, the same body as `GET /tx/:txid`.
+`POST /internal/mempool/txs` is mempool only.
+`GET /internal/mempool/txs[/all or /:last]` returns txid-sort pages, default `max_txs=10000`.
+`/all` is registered first.
+`GET /internal/block/:hash/txs` returns the full list.
+Public `/txs` stays 25/page.
+`POST /internal/txs/outspends/by-txid` returns same-length slots, unknown → `[]`.
+It takes at most 1,000 txids, else 400 `Too many txids requested`.
+Output counts summed over the txids are at most 250,000, else 400 `Too many outputs requested`.
+`POST /internal/txs/outspends/by-outpoint` takes `txid:vout`.
+Malformed → `{"spent":false}`.
+`GET /internal/address/:address` and `GET /internal/scripthash/:hash` return the public stats body, `?asof=`, and chain-tip headers, not refused by `--max-sh-creates`.
+The public routes on the socket keep the cap.
+An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.
+`GET /internal/address/:address/history` and `GET /internal/scripthash/:hash/history` are served.
+`:hash` is `sha256(scriptPubKey)` hex in digest order, not Electrum's reversed scripthash, same as public `/scripthash/:hash`.
+The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then txid bytes.
+There is one row per confirmed instance, so a BIP30 duplicate coinbase is listed at both heights, as the stats' `tx_count` counts it, where `get_history` keeps only the first.
+The route accepts `?asof=` and the stats' chain-tip headers.
+It has no mempool rows.
+It is not refused by `--max-sh-creates`.
+It is written one create wave at a time, each wave under the `--heavy-sh-creates` turn.
+A failure after the headers, or a reader that stalls for the idle timeout, aborts the chunked body instead of ending it.
+`/internal/scripthash/` + 64 zeros + `/history` is 200 `[]`, 404 on an older node.
+Snapshot JSON is published on the hub (no admit-path build).
+`GET /mempool/txids/page` is public electrs (both listeners).
+
+### Unix listen
+
+`--esplora-listen` filesystem path (mode **0660**).
+It serves public REST plus `/internal/*`.
+TCP `--esplora-listen host:port` never mounts `/internal`.
+
+### `GET /block-template`
+
+`--esplora-block-template` is required (default off → **404**).
+It returns the same JSON as RPC `getblocktemplate` `{"rules":["segwit"]}` template mode.
+It is **503** without tip or when the shared 64 MiB Esplora reply-byte budget stays spent for 30 s (`reply budget exceeded`).
+`Cache-Control: no-store`.
+It caches pre-encoded bytes for 15 s, invalidated on a new tip, or on a mempool change (`template_updates`) once the template is 5 s old (Core `getblocktemplate`).
+Concurrent misses share one build and cache hits share the encoded buffer zero-copy.
+No proposal/longpoll HTTP (parked **Q-64**).
 
 ### BlindBit oracle v1 (silent payments over HTTP)
 
 With `--sp-tweaks`, the Esplora listener also serves the BlindBit oracle
-v1 HTTP API under `/blindbit/v1/`. BlindBit v2 moved to gRPC. The v1 HTTP
+v1 HTTP API under `/blindbit/v1/`. BlindBit v2 moved to gRPC.
+
+The v1 HTTP
 clients are Dana's [`spdk`](https://github.com/cygnet3/spdk)
 (`backends/blindbit-v1`), Bull Bitcoin mobile, and blindbitd. Point the client
 at `http://host:port/blindbit/v1`. Without `--sp-tweaks` the prefix is **404**.
+
 The served height is the lower of the tip and the tweak index's last height.
 Until the index passes its origin there is no served height: `info` and
 `block-height` are **503** `no height indexed`, and every height route is **404**.
+
 `tweaks`, `tweak-index` and `utxos` start at Taproot activation (the tweak
-index origin) and are **404** below it. `block-hash`, `filter/*` and `spent-index`
-answer any height up to the served height; below the origin both filters and
+index origin) and are **404** below it.
+
+`block-hash`, `filter/*` and `spent-index`
+answer any height up to the served height. Below the origin both filters and
 the spent index are empty and read nothing, since no output there can be a
 silent payment.
 
@@ -347,7 +902,9 @@ silent payment.
 A bad height is **400** `could not parse block height`; a height above the
 served height is **404** `height not indexed`. Store errors use the
 listener's statuses (**404** not found or pruned, **503** rejected or stale)
-with an `{"error"}` body. A reorg of that height between
+with an `{"error"}` body.
+
+A reorg of that height between
 the reads one answer is built from is **503** `chain view moved`; ask again.
 Eligibility is BIP-352 as for `blockchain.tweaks.subscribe`.
 
@@ -361,7 +918,9 @@ returns, even after a timeout or a client disconnect.
 
 Esplora and electrs have no WebSocket. mempool.space's `/api/v1/ws`
 (`want`, `track-address`, `track-tx`, …) is its backend's surface, so
-`/ws` and `/v1/ws` are **404** here. Wallets watching live use Electrum
+`/ws` and `/v1/ws` are **404** here.
+
+Wallets watching live use Electrum
 subscriptions, or mempool's backend in front of this Esplora.
 
 ## BIP324 v2 short-ID surface (live paths)
@@ -385,12 +944,14 @@ Long-form (no short ID): `version`, `verack`, `wtxidrelay`, `sendheaders`,
 `sendaddrv2`, and unknown/extension commands.
 
 **Not implemented as product features** (short slots 29–36 placeholders, 37
-`feature`): decode may reject unknown short IDs. Slots 22–27 are live for
-BIP158 basic filters while `--block-filter-index` is on
-(`NODE_COMPACT_FILTERS` once filters first reach the tip, `getcfilters`, `getcfheaders`,
-`getcfcheckpt`, `getblockfilter`). A request whose stop height is past the
-filter watermark is silence, not an empty filter or a short batch. As in
-Core's `PrepareBlockFilterRequest`, start past stop, 1000+ `getcfilters`,
+`feature`): decode may reject unknown short IDs.
+
+Slots 22–27 are live for BIP158 basic filters while `--block-filter-index` is
+on (`NODE_COMPACT_FILTERS` once filters first reach the tip, `getcfilters`,
+`getcfheaders`, `getcfcheckpt`, `getblockfilter`). A request whose stop height
+is past the filter watermark is silence, not an empty filter or a short batch.
+
+As in Core's `PrepareBlockFilterRequest`, start past stop, 1000+ `getcfilters`,
 or 2000+ `getcfheaders` heights disconnects the peer.
 
 ## Deferred surfaces
@@ -401,6 +962,8 @@ shipped (see above); stratum / pool software is not.
 
 **Permanent non-goals for Electrum/Esplora:** address-prefix autocomplete,
 Liquid/assets, in-binary mempool.space `/api/v1/` (MariaDB cubes / mining /
-lightning). **0.8** is electrs HTTP drop-in except prefix. Core RPC for that
+lightning).
+
+**0.8** is electrs HTTP drop-in except prefix. Core RPC for that
 stack is TCP plus an opt-in Core cookie (`--rpc-cookie-file`, stock mempool);
 the unix-socket patch is optional.

@@ -126,6 +126,12 @@ fn ovf_row_matches_slot(row: &[u8; 16], slot: &[u8; 2], pair: bool) -> bool {
 }
 
 #[doc(hidden)]
+pub const CREATE_OVF_HOLE: &str =
+    "Class A create.loc.ovf lost a synced row below the named creates; wipe the datadir and reindex";
+#[doc(hidden)]
+pub const SEQSIGWIT_OVF_HOLE: &str =
+    "Class A seqsigwit.loc.ovf lost a synced row below the named creates; wipe the datadir and reindex";
+#[doc(hidden)]
 pub const CREATE_OVF_MISSING: &str = "invariant: create.loc overflow missing";
 #[doc(hidden)]
 pub const SEQSIGWIT_OVF_MISSING: &str = "invariant: seqsigwit.loc overflow missing";
@@ -260,12 +266,21 @@ impl DeltaLoc {
     }
 
     pub fn open(dir: &Path, stem: &str) -> Result<Self, StoreError> {
-        Self::open_above(dir, stem, 0)
+        Self::open_above(dir, stem, 0, None)
     }
 
     /// [`Self::open`] that refuses, before it cuts anything, to keep fewer
     /// than `floor` creates.
-    pub fn open_above(dir: &Path, stem: &str, floor: u64) -> Result<Self, StoreError> {
+    ///
+    /// `keep_through` is the highest create a durable record names: open
+    /// keeps no overflow row past the prefix it names ([`load_u16_ovf`]); a
+    /// dropped row is read only to decide a refusal. `None` keeps every row.
+    pub fn open_above(
+        dir: &Path,
+        stem: &str,
+        floor: u64,
+        keep_through: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let loc = open_loc_file(&dir.join(format!("{stem}.loc")), TableKind::DeltaLoc)?;
         let ovf_path = dir.join(format!("{stem}.loc.ovf"));
         let ovf = if ovf_path.exists() {
@@ -292,7 +307,14 @@ impl DeltaLoc {
                 checkpoints[i] = le_u64!(row, 0);
             }
         }
-        let ovf_rows = load_u16_ovf(&ovf)?;
+        let OvfLoad {
+            rows: ovf_rows,
+            tail,
+        } = load_u16_ovf(&ovf, keep_through)?;
+        if let Some(k) = keep_through {
+            let keys: Vec<u64> = ovf_rows.iter().map(|r| r.0).collect();
+            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), false, SEQSIGWIT_OVF_HOLE)?;
+        }
         let opened = Self {
             loc,
             ovf,
@@ -312,7 +334,9 @@ impl DeltaLoc {
         if full > 0 {
             crate::tx_table::refuse_below_committed(count, floor)?;
         }
-        opened.truncate_to_count(count)?;
+        // Creates past `keep_through` lost their overflow rows above. A
+        // range read decodes its whole window, so they go too.
+        opened.truncate_to_count(keep_through.map_or(count, |k| count.min(k)))?;
         // A row past the overflow header belongs to a create this file does not name.
         let last_ovf = opened
             .ovf_rows
@@ -621,31 +645,160 @@ pub fn pack_u16_strides_seqsigwit(strides: u32) -> Result<(u16, Option<u32>), St
     Ok((strides as u16, None))
 }
 
-#[doc(hidden)]
-pub fn load_u16_ovf(ovf: &TableFile) -> Result<Vec<(u64, u32)>, StoreError> {
+/// Overflow rows a locator family keeps on open, and the rows past them.
+pub struct OvfLoad<R> {
+    /// The kept prefix, in file order.
+    pub rows: Vec<R>,
+    /// Rows past the prefix, inside the file's length, as read. Open cuts
+    /// them; `refuse_ovf_hole` checks none is a synced row the prefix lost.
+    pub tail: Vec<[u8; 16]>,
+}
+
+/// Read the overflow rows of a locator family.
+///
+/// `keep_through` is the highest create a durable record names. Every
+/// overflow row of a create through it was synced, and those rows are the
+/// file's prefix. A row past them belongs to an append no sync covered. Its
+/// bytes may still be zero, may be a row an earlier cut left, or may be the
+/// append's own row, so open does not judge it (#2251). The kept prefix is
+/// the longest run of rows that are non-zero, strictly increasing, and at
+/// most `keep_through`; open cuts the file there. A row an earlier cut left
+/// can still extend that run when its create came back without an overflow
+/// slot. No read consults it: lookups are by key, from an overflow slot.
+/// [`refuse_ovf_hole`] then checks the prefix is not missing a synced row.
+/// `None` (a table opened alone) refuses any row out of order.
+fn load_ovf<const W: usize, R>(
+    ovf: &TableFile,
+    keep_through: Option<u64>,
+    size_err: &'static str,
+    order_err: &'static str,
+    decode: impl Fn(&[u8; W]) -> R,
+) -> Result<OvfLoad<R>, StoreError> {
     let data = ovf.data_len();
-    if !data.is_multiple_of(12) {
-        return Err(StoreError::Corrupt("invariant: loc ovf size"));
+    if !data.is_multiple_of(W as u64) {
+        return Err(StoreError::Corrupt(size_err));
     }
-    let n = (data / 12) as usize;
-    if n == 0 {
-        return Ok(Vec::new());
+    let mut out = OvfLoad {
+        rows: Vec::new(),
+        tail: Vec::new(),
+    };
+    if data == 0 {
+        return Ok(out);
     }
     let mut bytes = vec![0u8; data as usize];
     ovf.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
-    let mut rows = Vec::with_capacity(n);
+    let (raw, _) = bytes.as_chunks::<W>();
+    out.rows.reserve(raw.len());
     let mut prev = 0u64;
-    let (raw, _) = bytes.as_chunks::<12>();
-    for row in raw {
+    for (i, row) in raw.iter().enumerate() {
         let fk = le_u64!(row, 0);
-        let strides = le_u32!(row, 8);
-        if fk == 0 || (prev != 0 && fk <= prev) {
-            return Err(StoreError::Corrupt("invariant: loc ovf order"));
+        let ordered = fk != 0 && (prev == 0 || fk > prev);
+        let named = keep_through.is_none_or(|k| fk <= k);
+        if !(ordered && named) {
+            if keep_through.is_none() {
+                return Err(StoreError::Corrupt(order_err));
+            }
+            out.tail = raw[i..]
+                .iter()
+                .map(|r| {
+                    let mut padded = [0u8; 16];
+                    padded[..W].copy_from_slice(&r[..]);
+                    padded
+                })
+                .collect();
+            break;
         }
         prev = fk;
-        rows.push((fk, strides));
+        out.rows.push(decode(row));
     }
-    Ok(rows)
+    Ok(out)
+}
+
+/// Refuse when the kept overflow prefix is missing a synced row.
+///
+/// With no `tail` the file ends at its prefix, and nothing is checked: no
+/// row past it needs judging, so open reads no locator slot. A device that
+/// lost a synced row together with the length covering it then opens, as
+/// it did before the prefix rule; that create's read reports the row
+/// missing. The scan below runs only on the open after a crash left rows
+/// past the prefix, and open cuts them, so the next open skips it again.
+///
+/// Every create through `bound` (the named floor, within the locator
+/// count) was synced with its locator slot and its overflow row, and those
+/// rows are the prefix. Two shapes mean the device lost a synced write:
+///
+/// - An overflow slot past `last_kept`, the last kept key: its row is not in
+///   the prefix, whether or not a later row survived. Reads the 2-byte slots
+///   in `(last_kept, bound]`, a window at a time. `pair` is `create.loc`
+///   (either byte 0 marks an overflow); otherwise a `u16` slot of 0 does.
+/// - A dropped `tail` row at or below `bound` whose key the prefix lacks and
+///   whose slot it matches: a damaged key ended the prefix early. An
+///   unsynced tail never holds one: such a create's own synced row is in the
+///   prefix, so a row an earlier cut left repeats a kept key or belongs to a
+///   create with no overflow slot.
+///
+/// The scope is lost pages, not changed bytes. A synced key that reads the
+/// next kept row's key, or a last row whose key reads a later compact
+/// create's, passes: the slots below `last_kept` are not read, since that
+/// would read every locator slot below the floor on each open.
+pub(crate) fn refuse_ovf_hole(
+    loc: &TableFile,
+    kept: &[u64],
+    tail: &[[u8; 16]],
+    bound: u64,
+    pair: bool,
+    err: &'static str,
+) -> Result<(), StoreError> {
+    const CHUNK: u64 = 32 * LOC_WINDOW;
+    if tail.is_empty() {
+        return Ok(());
+    }
+    let last_kept = kept.last().copied().unwrap_or(0);
+    let mut fk = last_kept + 1;
+    let mut buf = Vec::new();
+    while fk <= bound {
+        let n = (bound - fk + 1).min(CHUNK);
+        buf.resize((n * 2) as usize, 0);
+        loc.read_at(loc_file_off(fk, 2), &mut buf)?;
+        let (slots, _) = buf.as_chunks::<2>();
+        let marked = slots.iter().any(|s| {
+            if pair {
+                s[0] == 0 || s[1] == 0
+            } else {
+                s[0] == 0 && s[1] == 0
+            }
+        });
+        if marked {
+            return Err(StoreError::Corrupt(err));
+        }
+        fk += n;
+    }
+    for row in tail {
+        let fk = le_u64!(row, 0);
+        if fk == 0 || fk > bound || kept.binary_search(&fk).is_ok() {
+            continue;
+        }
+        let mut slot = [0u8; 2];
+        loc.read_at(loc_file_off(fk, 2), &mut slot)?;
+        if ovf_row_matches_slot(row, &slot, pair) {
+            return Err(StoreError::Corrupt(err));
+        }
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn load_u16_ovf(
+    ovf: &TableFile,
+    keep_through: Option<u64>,
+) -> Result<OvfLoad<(u64, u32)>, StoreError> {
+    load_ovf::<12, _>(
+        ovf,
+        keep_through,
+        "invariant: loc ovf size",
+        "invariant: loc ovf order",
+        |row| (le_u64!(row, 0), le_u32!(row, 8)),
+    )
 }
 
 #[doc(hidden)]
@@ -693,31 +846,17 @@ pub fn encode_create_ovf_row(fk: u64, strides: u32, n_out: u32) -> [u8; 16] {
     row
 }
 
-pub fn load_create_ovf(ovf: &TableFile) -> Result<Vec<(u64, u32, u32)>, StoreError> {
-    let data = ovf.data_len();
-    if !data.is_multiple_of(CREATE_OVF_SLOT) {
-        return Err(StoreError::Corrupt("invariant: create.loc ovf size"));
-    }
-    let n = (data / CREATE_OVF_SLOT) as usize;
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let mut bytes = vec![0u8; data as usize];
-    ovf.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
-    let mut rows = Vec::with_capacity(n);
-    let mut prev = 0u64;
-    let (raw, _) = bytes.as_chunks::<{ CREATE_OVF_SLOT as usize }>();
-    for row in raw {
-        let fk = le_u64!(row, 0);
-        let strides = le_u32!(row, 8);
-        let n_out = le_u32!(row, 12);
-        if fk == 0 || (prev != 0 && fk <= prev) {
-            return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
-        }
-        prev = fk;
-        rows.push((fk, strides, n_out));
-    }
-    Ok(rows)
+pub fn load_create_ovf(
+    ovf: &TableFile,
+    keep_through: Option<u64>,
+) -> Result<OvfLoad<(u64, u32, u32)>, StoreError> {
+    load_ovf::<{ CREATE_OVF_SLOT as usize }, _>(
+        ovf,
+        keep_through,
+        "invariant: create.loc ovf size",
+        "invariant: create.loc ovf order",
+        |row| (le_u64!(row, 0), le_u32!(row, 8), le_u32!(row, 12)),
+    )
 }
 
 #[doc(hidden)]
@@ -766,8 +905,13 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
         let fk = le_u64!(row, 0);
         let strides = le_u16!(row, 8);
         let n_out = le_u16!(row, 10);
-        if fk == 0 || (prev != 0 && fk <= prev) {
+        if fk == 0 {
             return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
+        }
+        if prev != 0 {
+            if fk <= prev {
+                return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
+            }
         }
         prev = fk;
         payload.extend_from_slice(&encode_create_ovf_row(

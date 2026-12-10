@@ -167,7 +167,6 @@ pub fn stamp_inflight_hits<'a>(
 }
 
 // Capacity is not an observable result: empty maps insert the same keys.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 #[doc(hidden)]
 pub fn external_parent_stamp(need_len: usize) -> ExternalParentStamp {
     ExternalParentStamp {
@@ -355,7 +354,11 @@ pub fn fill_missing_parent_ranges(
         if in_flight.get_out(id).is_some() {
             continue;
         }
-        if ident.body.is_none() || ident.spent.is_none() || ident.n_out.is_none() {
+        if ident.body.is_none() {
+            need.push(Fk(id));
+        } else if ident.spent.is_none() {
+            need.push(Fk(id));
+        } else if ident.n_out.is_none() {
             need.push(Fk(id));
         }
     }

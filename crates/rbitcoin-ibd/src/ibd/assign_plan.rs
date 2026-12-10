@@ -93,22 +93,22 @@ pub fn densify_slots_for_peer(
     }
 }
 
-/// Whether to request more headers past the soft cap.
-///
-/// Only when the ordered path is **mostly claim-ready** (dense body-queue /
-/// Class A readiness) and the gap from max_ready to max_ordered is short —
-/// never for sparse far-only header floods without bodies.
-///
-/// `live == 0` is **not** “beyond soft cap.” Empty-path getheaders is a
-/// separate cadence (main loop / empty-headers lag). Treating empty as
-/// headroom made every already-known 1-header announce re-issue getheaders
-/// (mainnet tip: ~1k INFO lines/s).
 /// Soft-cap headroom only when headers are wanted and this walk has no
 /// checkpoints yet. A checkpointed walk does not ask past the soft cap.
 pub fn need_ready_headroom(want: bool, have_checkpoints: bool) -> bool {
     want && !have_checkpoints
 }
 
+/// Ask past the soft cap only for a mostly claim-ready path.
+///
+/// The body queue or Class A must already be dense enough (`known_ready`
+/// at least three quarters of `live`), and the max-ready-to-max-ordered gap
+/// must be shorter than `gap_need`. Sparse far-only header runs never earn
+/// headroom.
+///
+/// An empty path (`live == 0`) is not headroom. Its getheaders runs on the
+/// main-loop / empty-headers cadence; treating it as headroom re-issued
+/// getheaders for every already-known single-header announce.
 pub fn want_headers_beyond_soft_cap(
     live: usize,
     known_ready: usize,

@@ -7,6 +7,7 @@ fn pin_empty_store_has_no_view(q: &Query) {
         .is_none());
     let err = q.run_at_chain_view(|_v| Ok(())).unwrap_err();
     assert!(matches!(err, StoreError::NotFound));
+    assert_eq!(q.sample_utxo_view().unwrap(), UtxoViewSample::Empty);
 }
 
 /// Height 1 spends the height-0 create. A pin at either height answers the
@@ -14,6 +15,12 @@ fn pin_empty_store_has_no_view(q: &Query) {
 fn pin_asof_spend(q: &Query, view0: &ChainView, create_txid: [u8; 32]) -> ChainView {
     let sh = script_hash(&[0x51]);
     let view1 = q.pin_chain_view().unwrap().expect("height 1");
+    let utxo1 = match q.sample_utxo_view().unwrap() {
+        UtxoViewSample::Ready(v) => v,
+        other => panic!("expected Ready utxo view, got {other:?}"),
+    };
+    assert_eq!(utxo1.chain, view1);
+    assert!(utxo1.still_current(q).unwrap());
     assert_eq!(view1.height, Height(1));
     assert_eq!(q.pin_view(ChainViewKind::Tip, None).unwrap(), Some(view1));
     assert!(
@@ -110,7 +117,34 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
     t2b.outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0xbb])];
     t2b.tx.txid[30] = 0xbb;
     q.commit_class_a_only(&h2b, &[t2b]).unwrap();
+    assert!(q.confirm_block(Height(1), &h2b.hash).is_err());
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        None,
+        "an unpublished confirm_block failure must clear its own pending marker"
+    );
+    let _ = q.store().note_spend_annotate_pending(0);
+    assert!(q.confirm_block(Height(1), &h2b.hash).is_err());
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(0),
+        "a failed confirm_block must not clear an inherited pending marker"
+    );
     q.confirm_block(Height(2), &h2b.hash).unwrap();
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        Some(0),
+        "confirming a later block must not clear pending work from an earlier height"
+    );
+    let pending_tok = q.store().spend_annotate_token();
+    q.store().clear_spend_annotate_pending(pending_tok);
+    let _ = q.store().note_spend_annotate_pending(2);
+    q.confirm_block(Height(2), &h2b.hash).unwrap();
+    assert_eq!(
+        q.store().spend_annotate_pending(),
+        None,
+        "retrying confirm_block at the pending tip must replay annotations and clear the marker"
+    );
 
     q.apply_sh_job(stolen).unwrap();
     q.finish_sh_job(Height(2));
@@ -177,9 +211,17 @@ fn chain_view_pin_asof_reorg() {
     let view0 = q.pin_chain_view_at(&h0.hash).unwrap().expect("genesis");
     assert_eq!((view0.height, view0.hash), (Height(0), h0.hash));
     assert_eq!(q.pin_chain_view().unwrap(), Some(view0));
+    let utxo0 = match q.sample_utxo_view().unwrap() {
+        UtxoViewSample::Ready(v) => v,
+        other => panic!("expected Ready genesis utxo view, got {other:?}"),
+    };
 
     let (h1, spend, _) = spend_op_true(hfk0, h0.hash, create_fk, create_txid);
     q.connect_block(Height(1), &h1, &[spend]).unwrap();
+    assert!(
+        !utxo0.still_current(&q).unwrap(),
+        "tip advance invalidates an exact-tip utxo view"
+    );
     let view1 = pin_asof_spend(&q, &view0, create_txid);
     let h1b = pin_same_height_replace_kills_tip_pin(&q, &view0, &view1, create_txid);
     pin_stale_sh_job_after_replace(&q, &h1b);

@@ -69,7 +69,7 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatadirOpts {
     pub path: PathBuf,
-    /// When set, cold witness artifacts (`seqsigwit.*`, `seqsigwit.window/*`) live under `{cold}/store`.
+    /// When set, cold witness artifacts (`seqsigwit.*`, `seqsigwit.keep/*`) live under `{cold}/store`.
     pub cold: Option<PathBuf>,
 }
 
@@ -120,7 +120,7 @@ pub struct ListenOpts {
     pub only_net: Vec<rbitcoin_net::OnlyNet>,
     /// SAM v3 TCP port (`--i2p-sam`).
     pub i2p_sam: Option<SocketAddr>,
-    /// Persistent SAM destination + STREAM FORWARD to the P2P bind (`--i2p-accept-incoming`).
+    /// Persistent SAM destination + native STREAM ACCEPT (`--i2p-accept-incoming`).
     pub i2p_accept_incoming: bool,
     /// Tor `ADD_ONION` to an explicit or implicit marked P2P bind (`--listen-onion`).
     pub listen_onion: bool,
@@ -323,6 +323,8 @@ pub struct RpcOpts {
     /// RPC tip waits drain the tip-accept lane. Set only from
     /// [`NodeEnv::rpc_wait_tip_idle`].
     pub wait_tip_idle: bool,
+    /// Also drain received IBD work for peer-sync tip reads.
+    pub wait_received_blocks: bool,
     /// `getnetworkinfo.version`. Default 190000. Bark captaind needs 310000.
     pub client_version: u64,
 }
@@ -341,6 +343,7 @@ impl Default for RpcOpts {
             rest: false,
             package_dialect: false,
             wait_tip_idle: false,
+            wait_received_blocks: false,
             client_version: rbitcoin_rpc::methods::RPC_COMPAT_VERSION,
         }
     }
@@ -374,6 +377,8 @@ pub struct NodeEnv {
     /// `RBITCOIN_RPC_WAIT_TIP_IDLE` is on: `getblockcount`, `getbestblockhash`,
     /// and `wait_height` wait until the tip-accept lane is empty.
     pub rpc_wait_tip_idle: bool,
+    /// `RBITCOIN_RPC_WAIT_TIP_IDLE=received` also waits for the IBD writer.
+    pub rpc_wait_received_blocks: bool,
 }
 
 impl NodeEnv {
@@ -389,6 +394,8 @@ impl NodeEnv {
         let mut var = |key: &'static str| (key, get(key));
         let bq_bytes = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_BYTES"))?;
         let bq_gib = env_num::<u64>(var("RBITCOIN_BLOCK_QUEUE_GB"))?;
+        let wait = var("RBITCOIN_RPC_WAIT_TIP_IDLE");
+        let rpc_wait_received_blocks = wait.1.as_deref() == Some(OsStr::new("received"));
         Ok(Self {
             p2p_max_inbound: env_num(var("RBITCOIN_P2P_MAX_INBOUND"))?,
             bq_assign_stop_bytes: bq_bytes
@@ -398,7 +405,8 @@ impl NodeEnv {
             sh_force_rebuild: env_flag(var("RBITCOIN_SH_FORCE_REBUILD"))?,
             sh_auto_rebuild: env_flag_set(var("RBITCOIN_SH_AUTO_REBUILD"))?,
             rpc_package_dialect: env_flag(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
-            rpc_wait_tip_idle: env_flag(var("RBITCOIN_RPC_WAIT_TIP_IDLE"))?,
+            rpc_wait_tip_idle: rpc_wait_received_blocks || env_flag(wait)?,
+            rpc_wait_received_blocks,
         })
     }
 }
@@ -477,8 +485,11 @@ pub struct NodeConfig {
     pub sh_auto_rebuild: bool,
     /// Build BIP158 basic block filters. Default **off**. Independent of `shindex`.
     pub block_filter_index: bool,
-    /// Drop Class A seqsigwit below a 288-height watermark (`NETWORK_LIMITED`).
+    /// Drop Class A seqsigwit below a keep-depth watermark (`NETWORK_LIMITED`).
     pub prune_seqsigwit: bool,
+    /// Heights of witness kept when [`Self::prune_seqsigwit`] is on.
+    /// Floor and default [`rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS`].
+    pub prune_seqsigwit_keep_heights: u32,
     /// Main datadir is rotating media (`--datadir-hdd`). Default off.
     pub datadir_hdd: bool,
     /// RAM cap for the prune witness window. `0` keeps nothing in RAM.
@@ -568,6 +579,9 @@ pub struct NodeConfig {
     pub uacomments: Vec<String>,
     /// `--test-activation-height=name@height` (regtest).
     pub test_activation_heights: Vec<(String, u32)>,
+    /// `--version-bits-params=deployment:start:end[:min_activation_height]`
+    /// (Core `-vbparams`).
+    pub version_bits_params: Vec<rbitcoin_consensus::versionbits::VersionBitsParams>,
     /// `--test=bip94` (Core `-test=bip94`): BIP94 on regtest.
     pub test_bip94: bool,
     /// `--regtest-pow-bits` compact bits fixed for every regtest block >= 1, or
@@ -599,7 +613,8 @@ pub struct NodeConfig {
     pub mock_time: Option<i64>,
     /// `--max-tip-age` seconds (`None` = 24h default on ChainHub).
     pub max_tip_age_secs: Option<u64>,
-    /// `--block-version` GBT override (`None` = default).
+    /// `--block-version` override of the generate and template version
+    /// (`None` = Core `ComputeBlockVersion`). Regtest only.
     pub block_version: Option<i32>,
     /// `--block-min-tx-fee` as BTC/kvB text (`None` = default 1 sat/kvB).
     pub block_min_tx_fee_btc: Option<String>,
@@ -617,6 +632,9 @@ pub struct NodeConfig {
     /// How often tip-follow checks [`Self::stale_tip`]. Default 60s.
     /// Not a conf key.
     pub stale_poll: Duration,
+    /// How often tip-follow runs its perf tick: meters, mempool persist and
+    /// fee floor. Default 5s. Not a conf key; a test sets a short wait.
+    pub tip_perf_every: Duration,
     /// `--trust-peer` as a [`rbitcoin_net::NetAddr`] (IP, onion, I2P, CJDNS).
     pub trust_peer: Option<rbitcoin_net::NetAddr>,
     /// `--trust-peer` clearnet DNS name. Mutually exclusive with [`Self::trust_peer`].
@@ -668,6 +686,7 @@ impl Default for NodeConfig {
             sh_auto_rebuild: true,
             block_filter_index: false,
             prune_seqsigwit: false,
+            prune_seqsigwit_keep_heights: rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS,
             datadir_hdd: false,
             prune_seqsigwit_ram_threshold_bytes: 256 * 1024 * 1024,
             bq_assign_stop_bytes: rbitcoin_query::BQ_ASSIGN_STOP_BYTES,
@@ -707,6 +726,7 @@ impl Default for NodeConfig {
             asmap: None,
             uacomments: Vec::new(),
             test_activation_heights: Vec::new(),
+            version_bits_params: Vec::new(),
             test_bip94: false,
             regtest_pow_bits: None,
             regtest_block_time: None,
@@ -729,6 +749,7 @@ impl Default for NodeConfig {
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
             stale_tip: Duration::from_secs(600),
             stale_poll: Duration::from_secs(60),
+            tip_perf_every: Duration::from_secs(5),
             trust_peer: None,
             trust_peer_host: None,
         }
@@ -892,6 +913,11 @@ impl NodeConfig {
                     NodeError::Config(format!("test_activation_height {name}@{height}: {e}"))
                 })?;
         }
+        for vb in &self.version_bits_params {
+            params
+                .apply_version_bits_params(vb)
+                .map_err(|e| NodeError::Config(e.into()))?;
+        }
         if self.test_bip94 {
             params
                 .apply_test_bip94()
@@ -954,6 +980,12 @@ impl NodeConfig {
             return Err(NodeError::Config(
                 "signet-block-time must be greater than zero".into(),
             ));
+        }
+        // Core `BlockAssembler` reads `-blockversion` only on regtest
+        // (`MineBlocksOnDemand`) and ignores it elsewhere. Refusing keeps a
+        // leftover flag from silently stopping a miner's signals.
+        if self.block_version.is_some() && self.network != Network::Regtest {
+            return Err(NodeError::Config("block-version is regtest only".into()));
         }
         if self.metrics && self.listen.health.is_none() {
             return Err(NodeError::Config("--metrics needs --health-listen".into()));
@@ -1195,17 +1227,9 @@ impl NodeConfig {
                     "i2p-accept-incoming requires SAM (--i2p-sam)".into(),
                 ));
             }
-            if self.listen.onion_bind.is_some() && self.listen.p2p_bind_addr(self.network).is_none()
-            {
+            if self.listen.max_inbound == 0 {
                 return Err(NodeError::Config(
-                    "i2p-accept-incoming needs a separate --listen address for SAM; the =onion listener is reserved for Tor"
-                        .into(),
-                ));
-            }
-            if self.listen.start_p2p_bind(self.network).is_none() {
-                return Err(NodeError::Config(
-                    "i2p-accept-incoming needs a P2P listener (--listen); --listen=0 has no loopback to STREAM FORWARD"
-                        .into(),
+                    "i2p-accept-incoming requires --max-inbound greater than 0".into(),
                 ));
             }
         }
@@ -1533,6 +1557,7 @@ impl NodeConfig {
 
 impl NodeConfig {
     /// Apply one conf / CLI-equivalent `key=value`. Unknown keys are not errors.
+    #[allow(clippy::cognitive_complexity)] // one arm per conf key
     pub fn apply_kv(&mut self, key: &str, val: &str) -> Result<ConfApply, NodeError> {
         let key_l = key.to_ascii_lowercase().replace('-', "_");
         match key_l.as_str() {
@@ -1585,7 +1610,7 @@ impl NodeConfig {
                 }
             }
             "no_discover" => {
-                self.listen.discover = !is_conf_true(val);
+                self.listen.discover = !conf_bool("no_discover", val)?;
             }
             "discover_from_peers" => {
                 self.listen.discover_from_peers = conf_bool("discover_from_peers", val)?
@@ -1700,6 +1725,18 @@ impl NodeConfig {
             "sh_index" => self.shindex = conf_bool("sh_index", val)?,
             "block_filter_index" => self.block_filter_index = conf_bool("block_filter_index", val)?,
             "prune_seqsigwit" => self.prune_seqsigwit = conf_bool("prune_seqsigwit", val)?,
+            "prune_seqsigwit_keep_heights" => {
+                let n: u32 = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf prune_seqsigwit_keep_heights: {e}"))
+                })?;
+                let floor = rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS;
+                if n < floor {
+                    return Err(NodeError::Config(format!(
+                        "conf prune_seqsigwit_keep_heights: {n} is below {floor}"
+                    )));
+                }
+                self.prune_seqsigwit_keep_heights = n;
+            }
             "datadir_hdd" => self.datadir_hdd = conf_bool("datadir_hdd", val)?,
             "prune_seqsigwit_ram_threshold_bytes" => {
                 self.prune_seqsigwit_ram_threshold_bytes = val.parse().map_err(|e| {
@@ -1937,6 +1974,11 @@ impl NodeConfig {
                 self.test_activation_heights
                     .push((name.to_string(), height));
             }
+            "version_bits_params" => {
+                let vb = rbitcoin_consensus::versionbits::VersionBitsParams::parse(val)
+                    .map_err(|e| NodeError::Config(format!("version_bits_params: {e}")))?;
+                self.version_bits_params.push(vb);
+            }
             "test" => match val {
                 "bip94" => self.test_bip94 = true,
                 other => {
@@ -1975,9 +2017,14 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
-                        || self.listen.p2p_extra.contains(&g.addr)
-                        || self.listen.onion_bind == Some(g.addr);
+                    let mut listening = false;
+                    if self.listen.p2p == P2pListen::Socket(g.addr) {
+                        listening = true;
+                    } else if self.listen.p2p_extra.contains(&g.addr) {
+                        listening = true;
+                    } else if self.listen.onion_bind == Some(g.addr) {
+                        listening = true;
+                    }
                     if !listening {
                         if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
                             self.listen.p2p_extra.push(g.addr);
@@ -2187,7 +2234,7 @@ impl NodeConfig {
                     self.alert_notify = Some(val.to_string());
                 }
             }
-            "no_seeds" => self.listen.use_seeds = !is_conf_true(val),
+            "no_seeds" => self.listen.use_seeds = !conf_bool("no_seeds", val)?,
             "regtest" => {
                 if conf_network_bool("regtest", val)? {
                     self.network = Network::Regtest;
@@ -2246,14 +2293,6 @@ pub fn is_listen_off(val: &str) -> bool {
     matches!(
         val.to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
-    )
-}
-
-#[doc(hidden)]
-pub fn is_conf_true(val: &str) -> bool {
-    matches!(
-        val.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | ""
     )
 }
 

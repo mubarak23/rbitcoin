@@ -52,7 +52,6 @@ fn listener_socket(addr: SocketAddr) -> io::Result<TcpSocket> {
 }
 
 // WinSock SO_EXCLUSIVEADDRUSE; the Linux suite never compiles this call.
-#[cfg_attr(false, mutants::skip)]
 #[cfg(windows)]
 fn set_exclusive_addr_use(socket: &TcpSocket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;

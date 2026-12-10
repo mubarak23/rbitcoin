@@ -6,8 +6,8 @@ use crate::bulk_io::ReadOp;
 use crate::delta_loc::{
     checkpoint_prefix, create_table_file, decode_create_pair, encode_create_ovf_row,
     load_create_ovf, loc_file_off, loc_within, migrate_create_ovf_v22_if_needed, open_table_file,
-    pack_create_pair, strides_from_aligned_len, unresolved_ovf_cut, CREATE_OVF_SLOT, IDX_STRIDE,
-    LOC_WINDOW,
+    pack_create_pair, refuse_ovf_hole, strides_from_aligned_len, unresolved_ovf_cut, OvfLoad,
+    CREATE_OVF_HOLE, CREATE_OVF_SLOT, IDX_STRIDE, LOC_WINDOW,
 };
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
@@ -100,12 +100,20 @@ impl CreateLoc {
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
-        Self::open_above(dir, 0)
+        Self::open_above(dir, 0, None)
     }
 
     /// [`Self::open`] that refuses, before it cuts anything, to keep fewer
     /// than `floor` creates.
-    pub fn open_above(dir: &Path, floor: u64) -> Result<Self, StoreError> {
+    ///
+    /// `keep_through` is the highest create a durable record names: open
+    /// keeps no overflow row past the prefix it names ([`load_create_ovf`]); a
+    /// dropped row is read only to decide a refusal. `None` keeps every row.
+    pub fn open_above(
+        dir: &Path,
+        floor: u64,
+        keep_through: Option<u64>,
+    ) -> Result<Self, StoreError> {
         let loc = open_table_file(&dir.join("create.loc"), TableKind::DeltaLoc)?;
         let ovf_path = dir.join("create.loc.ovf");
         if ovf_path.exists() {
@@ -135,7 +143,14 @@ impl CreateLoc {
                 checkpoints[i] = (le_u64!(row, 0), le_u64!(row, 8));
             }
         }
-        let ovf_rows = load_create_ovf(&ovf)?;
+        let OvfLoad {
+            rows: ovf_rows,
+            tail,
+        } = load_create_ovf(&ovf, keep_through)?;
+        if let Some(k) = keep_through {
+            let keys: Vec<u64> = ovf_rows.iter().map(|r| r.0).collect();
+            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), true, CREATE_OVF_HOLE)?;
+        }
         let opened = Self {
             loc,
             ovf,
@@ -147,7 +162,9 @@ impl CreateLoc {
         if full > 0 {
             crate::tx_table::refuse_below_committed(count, floor)?;
         }
-        opened.truncate_to_count(count)?;
+        // Creates past `keep_through` lost their overflow rows above. A
+        // range read decodes its whole window, so they go too.
+        opened.truncate_to_count(keep_through.map_or(count, |k| count.min(k)))?;
         // A row past the overflow header belongs to a create this file does not name.
         let last_ovf = opened
             .ovf_rows
@@ -473,7 +490,9 @@ impl CreateLoc {
         }
         let mut shorts = Vec::new();
         for (i, op) in ops.iter().enumerate() {
-            if op.result < 0 || (op.result as usize) != windows[i].buf.len() {
+            if op.result < 0 {
+                shorts.push(i);
+            } else if (op.result as usize) != windows[i].buf.len() {
                 shorts.push(i);
             }
         }

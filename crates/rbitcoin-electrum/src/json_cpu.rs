@@ -71,6 +71,7 @@ fn walk(v: &Value, left: &mut usize) -> bool {
 /// The `Arc` moves into the script job. Callers that already own the value
 /// do not clone it on the waiting task. `Err` means the worker dropped the
 /// reply.
+#[allow(clippy::result_unit_err)] // Err is only the script worker dropping the reply
 #[doc(hidden)]
 pub async fn encode_json_body(v: Arc<Value>) -> Result<Vec<u8>, ()> {
     if !json_is_cpu_heavy(&v) {

@@ -147,6 +147,7 @@ fn core_limits_documented() {
     assert_eq!(HEADER_WIRE_BYTES, 81);
     assert_eq!(MAX_HEADERS_CONTENTS, 1 + 12 + 3 + 2_000 * 81);
     assert_eq!(MAX_LOCATOR_SZ, 101);
+    assert_eq!(MAX_SUBVERSION_LENGTH, 256);
     // Stricter than rust-bitcoin's 5MB
     const {
         assert!(MAX_PROTOCOL_MESSAGE_LENGTH < bitcoin::p2p::message::MAX_MSG_SIZE);
@@ -222,6 +223,27 @@ fn frame_helpers_ping_headers_notfound_and_encode_cost() {
     };
     assert!(nf.is_notfound());
     assert!(nf.decode_is_cpu_heavy());
+
+    for cmd in [*b"inv\0\0\0\0\0\0\0\0\0", *b"getdata\0\0\0\0\0"] {
+        let small = FramedMessage {
+            magic,
+            command: cmd,
+            payload: vec![0u8; 1 + 64 * 36],
+        };
+        assert!(
+            !small.decode_is_cpu_heavy(),
+            "<=64 inv/getdata entries stay inline"
+        );
+        let large = FramedMessage {
+            magic,
+            command: cmd,
+            payload: vec![0u8; 1 + 64 * 36 + 1],
+        };
+        assert!(
+            large.decode_is_cpu_heavy(),
+            ">64 inv/getdata entries offload decode off the reactor"
+        );
+    }
 
     // Corrupt payload → Unknown path (not a panic).
     let bad = FramedMessage {
@@ -629,16 +651,38 @@ fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
 }
 
 #[test]
-fn walk_cmpctblock_rejects_one_prefill_in_twelve_bytes() {
+fn walk_cmpctblock_rejects_one_prefill_in_ten_bytes() {
     let mut data = vec![0u8; 88];
     data.push(0);
     data.push(1);
-    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(&[0u8; 10]);
     let mut cur: &[u8] = &data;
     assert!(
         matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
-        "one prefill needs more than twelve bytes"
+        "one prefill needs an index byte and a ten-byte null tx"
     );
+}
+
+#[test]
+fn cmpctblock_null_tx_prefills_reach_the_decoder() {
+    for prefills in 1..=3u8 {
+        let mut payload = vec![0u8; 88];
+        payload.push(0);
+        payload.push(prefills);
+        for _ in 0..prefills {
+            payload.push(0);
+            payload.extend_from_slice(&2024i32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        match frame(*b"cmpctblock\0\0", payload).try_decode() {
+            Ok(m) => assert!(
+                matches!(m.payload(), NetworkMessage::CmpctBlock(c) if c.compact_block.prefilled_txs.len() == usize::from(prefills)),
+                "{prefills} null-tx prefills"
+            ),
+            Err(e) => panic!("{prefills} null-tx prefills must decode, got {e:?}"),
+        }
+    }
 }
 
 /// Each count-prefixed command outside the tx family: the bytes before its
@@ -757,5 +801,85 @@ fn counted_messages_still_decode() {
             .try_decode()
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(got.payload(), &msg, "{name}");
+    }
+}
+
+/// Codec neighborhood for `version.user_agent`: proves zero large allocation on
+/// oversize and `u64::MAX` declarations, and checks truncated / non-minimal wire tails.
+#[test]
+fn version_user_agent_rejects_oversize_before_allocating() {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::error::NetError;
+
+    let sock: std::net::SocketAddr = ([127, 0, 0, 1], 18444).into();
+    let version_payload = |ua: String| {
+        serialize(&VersionMessage {
+            version: 70016,
+            services: ServiceFlags::NETWORK,
+            timestamp: 0,
+            receiver: Address::new(&sock, ServiceFlags::NONE),
+            sender: Address::new(&sock, ServiceFlags::NONE),
+            nonce: 7,
+            user_agent: ua,
+            start_height: 0,
+            relay: false,
+        })
+    };
+
+    let ua_cap = "a".repeat(MAX_SUBVERSION_LENGTH);
+    let ok_frame = frame(*b"version\0\0\0\0\0", version_payload(ua_cap.clone()));
+    match ok_frame
+        .try_decode()
+        .expect("256-byte user_agent")
+        .payload()
+    {
+        NetworkMessage::Version(v) => assert_eq!(v.user_agent, ua_cap),
+        other => panic!("expected Version, got {other:?}"),
+    }
+
+    for len in [MAX_SUBVERSION_LENGTH + 1, 1_000_000] {
+        let oversize = frame(*b"version\0\0\0\0\0", version_payload("b".repeat(len)));
+        let _ = crate::alloc_count::take_largest();
+        let res = oversize.try_decode();
+        let largest = crate::alloc_count::take_largest();
+        assert!(
+            matches!(res, Err(NetError::MessageTooLarge(n)) if n == len),
+            "len={len}: expected MessageTooLarge({len}), got {res:?}"
+        );
+        assert!(
+            largest < 1024,
+            "len={len}: try_decode must reject before allocating user_agent (largest={largest})"
+        );
+    }
+
+    let mut huge_decl = vec![0u8; 80];
+    huge_decl.push(0xff);
+    huge_decl.extend_from_slice(&u64::MAX.to_le_bytes());
+    let huge_frame = frame(*b"version\0\0\0\0\0", huge_decl);
+    let _ = crate::alloc_count::take_largest();
+    let res = huge_frame.try_decode();
+    let largest = crate::alloc_count::take_largest();
+    assert!(
+        matches!(res, Err(NetError::MessageTooLarge(usize::MAX))),
+        "u64::MAX declaration must fail as MessageTooLarge(usize::MAX), got {res:?}"
+    );
+    assert!(
+        largest < 1024,
+        "u64::MAX declaration allocated {largest} bytes"
+    );
+
+    let mut non_minimal = vec![0u8; 80];
+    non_minimal.extend_from_slice(&[0xfd, 0x05, 0x00]);
+    for bad in [vec![0u8; 79], vec![0u8; 80], non_minimal] {
+        let bad_frame = frame(*b"version\0\0\0\0\0", bad);
+        let _ = crate::alloc_count::take_largest();
+        let msg = bad_frame
+            .try_decode()
+            .expect("truncated/non-minimal version stays Unknown");
+        let largest = crate::alloc_count::take_largest();
+        assert!(matches!(msg.payload(), NetworkMessage::Unknown { .. }));
+        assert!(largest < 1024);
     }
 }

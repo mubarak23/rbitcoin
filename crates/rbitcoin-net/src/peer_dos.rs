@@ -18,9 +18,9 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Max application messages per peer per window (after decrypt/frame).
 ///
 /// Tip mempool sync and compact-block reconstruction can burst many small inv /
-/// getdata / tx messages; 200/s was disconnecting useful peers. 4k/s matches a
-/// healthy peer under load without inviting pure message-spam (byte budget
-/// still bounds bulk).
+/// getdata / tx messages; a 200/s cap disconnects useful peers under load.
+/// 4k/s matches a healthy peer without inviting pure message-spam (the byte
+/// budget still bounds bulk).
 pub const DEFAULT_MAX_MSGS_PER_SEC: u32 = 4_000;
 /// Max framed payload bytes per peer per window (BIP324 contents size).
 /// ~16 MiB/s: enough for concurrent block + tx relay; still caps multi-peer floods.

@@ -61,18 +61,6 @@ pub fn disconnect_all_peers(st: &mut IbdWorkState) {
     info!("ibd: disconnected {n} peer(s)");
 }
 
-/// First 80 bytes of a consensus-serialized block → header (no full block decode).
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn decode_block_header_prefix(payload: &[u8]) -> Option<bitcoin::block::Header> {
-    use bitcoin::consensus::Decodable;
-    if payload.len() < 80 {
-        return None;
-    }
-    let mut cur = std::io::Cursor::new(&payload[..80]);
-    bitcoin::block::Header::consensus_decode(&mut cur).ok()
-}
-
 /// Header/control events per turn (anti-livelock under multi-peer header spam).
 const CTRL_DRAIN_EVENT_BUDGET: u64 = 512;
 const CTRL_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(5);
@@ -88,7 +76,6 @@ pub fn ordered_live_has_header_room(live: usize, need_ready_headroom: bool) -> b
 }
 
 // Perf meter only. `drain_events` is not a session result; the drain returns `Ok(true)` either way.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn count_drain_event(events: &mut u64) {
     *events += 1;
 }
@@ -100,7 +87,7 @@ fn count_drain_event(events: &mut u64) {
 /// Delivered block bytes must not wait on header floods (single-FIFO waste).
 /// Headers remain budgeted so apply cannot livelock.
 ///
-/// Archive-job dual-track is gone: sole Class A path is body queue → confirm.
+/// Sole Class A path is body queue → confirm.
 pub fn drain_ready_peer_and_body_events(
     st: &mut IbdWorkState,
     hub: &ChainHub,
@@ -359,13 +346,16 @@ pub fn on_headers_batch(
 }
 
 #[doc(hidden)]
-pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
+pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub, peer: usize) -> bool {
     st.empty_header_streak = st.empty_header_streak.saturating_add(1);
+    if st.slots.iter().any(|s| s.alive && s.id == peer) {
+        st.empty_header_peers.insert(peer);
+    }
     let tip_h = hub.tip_height().unwrap_or(0);
     let lag = header_lag_behind_peers(st, tip_h);
     let path_idle = st.ordered.is_empty() && st.inflight.is_empty();
-    let peers_n = st.slots.iter().filter(|s| s.alive).count() as u32;
-    if st.empty_header_streak >= peers_n.max(2) && path_idle {
+    let confirmed = super::exit::empty_headers_peers_confirmed(st, tip_h);
+    if confirmed && st.empty_header_streak >= 2 && path_idle {
         st.headers_done = true;
     } else if lag > 2 {
         if should_log_empty_headers_lag(st.empty_header_streak) {
@@ -396,7 +386,7 @@ pub fn on_empty_headers(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
         }
     } else if st.empty_header_streak < 8 && st.ordered_set.len() < ORDERED_HEADERS_SOFT_CAP {
         let _ = super::header_walk::send_getheaders(st, hub);
-    } else if st.empty_header_streak >= 8 && lag <= 2 {
+    } else if confirmed && st.empty_header_streak >= 8 && lag <= 2 {
         st.headers_done = true;
     }
     false
@@ -472,15 +462,24 @@ pub fn apply_peer_event(
                 }
             }
         }
-        PeerEvent::Addrs { peer, from, addrs } => {
+        PeerEvent::Addrs {
+            peer,
+            from,
+            rpc_id,
+            mut addrs,
+        } => {
             // The sender's netgroup bounds what it may replace. The event
             // names the sender: a redial installs its slots only after the
             // whole batch returns, and the peer's reader is already running.
-            let allow = take_addr_tokens(st, peer, addrs.len());
+            let allow = take_addr_tokens(st, peer, rpc_id, addrs.len());
+            addrs.truncate(allow);
+            if let Some(peers) = st.perms.as_ref() {
+                addrs.retain(|(_, addr)| !peers.is_own_address(*addr));
+            }
             learn_peer_addrs(
                 hub.query.trust_peer(),
                 peer_book,
-                &addrs[..allow],
+                &addrs,
                 local_addr,
                 from,
                 peer,
@@ -660,25 +659,17 @@ pub fn plan_header_batch(
     {
         return (mark, HeaderPlan::Done);
     }
-    if mark.outer_len > 0 {
-        note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
-        note_peer_headers(st, hub, peer, &headers);
-    } else {
-        if st.header_walk.reserved != Some(peer) {
-            if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
-                s.chain.forget_probe();
-            }
+    if mark.outer_len == 0 {
+        let Some(plan) = plan_empty_header_reply(st, hub, peer, &mark) else {
+            return (mark, HeaderPlan::Done);
+        };
+        if matches!(plan, HeaderPlan::Done) {
+            finish_mark(st, hub, peer, &mark);
         }
-        super::header_walk::settle_walk_peer(
-            st,
-            hub,
-            peer,
-            mark.tip_before,
-            mark.queued_before,
-            mark.challenger_work_before,
-            mark.outer_len,
-        );
+        return (mark, plan);
     }
+    note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
+    note_peer_headers(st, hub, peer, &headers);
     let clock_refused = st.header_walk.clock_refused;
     // Failed proof disconnects in `plan_header_reply`. This mark is the
     // low-work miss, so a proof failure must not take it. Headers that do
@@ -693,6 +684,75 @@ pub fn plan_header_batch(
     (mark, plan)
 }
 
+/// Match an empty `headers` message against the oldest queued ask for `peer`.
+/// Returns `None` when the message is unsolicited, answers a probe/witness ask,
+/// or answers an ask for an older walk tip — skipping retirement and
+/// `finish_mark`.
+fn plan_empty_header_reply(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    peer: usize,
+    mark: &BatchMark,
+) -> Option<HeaderPlan> {
+    if st.header_walk.clock_refused {
+        let _ = super::header_walk::take_asked_tip(st, peer);
+        let _ = super::header_walk::take_lane_ask(st, peer);
+        return None;
+    }
+    let asked = super::header_walk::take_asked_tip(st, peer);
+    let tip_now = st.header_walk.tip_hash();
+    let asked_tip = match asked {
+        Some(super::header_walk::AskedKind::Probe) => {
+            if !super::header_walk::has_queued_ask(st, peer) {
+                let _ = super::header_walk::take_lane_ask(st, peer);
+            }
+            return None;
+        }
+        Some(super::header_walk::AskedKind::Walk(tip)) if tip != tip_now => {
+            if !super::header_walk::has_queued_ask(st, peer) {
+                let _ = super::header_walk::take_lane_ask(st, peer);
+            }
+            return None;
+        }
+        Some(super::header_walk::AskedKind::Walk(tip)) => {
+            let _ = super::header_walk::take_lane_ask(st, peer);
+            tip
+        }
+        None => {
+            if super::header_walk::take_lane_ask(st, peer)
+                == super::header_walk::HeaderAsk::Unsolicited
+            {
+                return None;
+            }
+            None
+        }
+    };
+    let mut inflight = super::header_walk::InFlight::capture(st);
+    if st.header_walk.reserved != Some(peer) {
+        if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
+            s.chain.forget_probe();
+        }
+    }
+    super::header_walk::settle_walk_peer(
+        st,
+        hub,
+        peer,
+        mark.tip_before,
+        mark.queued_before,
+        mark.challenger_work_before,
+        mark.outer_len,
+    );
+    inflight.hold(st);
+    if super::header_walk::note_empty(st, hub, peer, asked_tip) {
+        return Some(HeaderPlan::Done);
+    }
+    Some(if on_empty_headers(st, hub, peer) {
+        HeaderPlan::Resume
+    } else {
+        HeaderPlan::Done
+    })
+}
+
 #[doc(hidden)]
 pub fn plan_header_reply(
     st: &mut IbdWorkState,
@@ -700,21 +760,21 @@ pub fn plan_header_reply(
     peer: usize,
     headers: Vec<bitcoin::block::Header>,
 ) -> HeaderPlan {
-    let asked = super::header_walk::take_asked_tip(st, peer);
     // Failed proof is not a low-work miss. Drop the sender and the ask so
     // the next live peer can walk. Leaving the ask in flight blocks that peer.
     if headers
         .iter()
         .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
     {
-        let _ = super::header_walk::take_header_ask(st, peer);
+        let _ = super::header_walk::take_lane_ask(st, peer);
         super::header_walk::forget_walk_peer(st, peer);
         super::header_walk::punish_header_peer(st, peer);
         return HeaderPlan::Done;
     }
     if st.header_walk.clock_refused {
         if st.header_walk.probe_open != Some(peer) {
-            let _ = super::header_walk::take_header_ask(st, peer);
+            let _ = super::header_walk::take_asked_tip(st, peer);
+            let _ = super::header_walk::take_lane_ask(st, peer);
         }
         return HeaderPlan::Done;
     }
@@ -722,20 +782,10 @@ pub fn plan_header_reply(
     let ask = if st.header_walk.probe_open == Some(peer) {
         super::header_walk::HeaderAsk::Unsolicited
     } else {
-        super::header_walk::take_header_ask(st, peer)
+        let _ = super::header_walk::take_asked_tip(st, peer);
+        super::header_walk::take_lane_ask(st, peer)
     };
-    let mut inflight = super::header_walk::InFlight::capture(st);
-    if headers.is_empty() {
-        inflight.hold(st);
-        if super::header_walk::note_empty(st, hub, peer, asked) {
-            return HeaderPlan::Done;
-        }
-        return if on_empty_headers(st, hub) {
-            HeaderPlan::Resume
-        } else {
-            HeaderPlan::Done
-        };
-    }
+    let inflight = super::header_walk::InFlight::capture(st);
     if super::header_walk::short_below_floor(st, hub, &headers) {
         return HeaderPlan::Done;
     }
@@ -871,8 +921,7 @@ pub fn complete_stored_headers(
 ) -> bool {
     inflight.hold(st);
     if added > 0 {
-        st.empty_header_streak = 0;
-        st.headers_done = false;
+        st.reset_empty_headers();
         let live = st.ordered_set.len();
         let need_ready_headroom = want_headers_beyond_soft_cap(
             live,
@@ -1123,7 +1172,7 @@ fn answer_probe(
     // This reply does not reach `plan_header_reply`, which takes the entry
     // for every other headers message.
     let _ = super::header_walk::take_asked_tip(st, peer);
-    let _ = super::header_walk::take_header_ask(st, peer);
+    let _ = super::header_walk::take_lane_ask(st, peer);
     let past_tip = headers.first().is_some_and(|first| {
         parent_height(&st.hash_height, hub, first.prev_blockhash)
             .is_some_and(|h| h.saturating_add(headers.len() as u32) > tip.saturating_add(1))
@@ -1229,17 +1278,39 @@ pub fn apply_notfound(st: &mut IbdWorkState, peer: usize, hashes: Vec<BlockHash>
     st.reopen_for_densify(&freed);
 }
 
-/// How many of `want` addresses from `peer` may enter the dial book. The
-/// bucket counts from the peer's connect on the IBD mono clock. A peer with
-/// the `addr` permission spends tokens but is never limited, as in tip-follow.
+fn unreported_peer_permissions(
+    peers: &rbitcoin_net::PeerHub,
+    net: rbitcoin_net::NetAddr,
+) -> rbitcoin_net::net_permissions::NetPermissionFlags {
+    net.socket_addr().map_or(
+        rbitcoin_net::net_permissions::NetPermissionFlags::NONE,
+        |addr| peers.permission_flags(addr, false, addr),
+    )
+}
+
+/// Charge advertised addresses to the reported peer's bucket, or the IBD bucket
+/// for an unreported slot. The `addr` permission exempts the logical peer from
+/// rate limits while its bucket still spends tokens.
 #[doc(hidden)]
-pub fn take_addr_tokens(st: &mut IbdWorkState, peer: usize, want: usize) -> usize {
-    let now = super::peer_io::ibd_mono_ms();
+pub fn take_addr_tokens(
+    st: &mut IbdWorkState,
+    peer: usize,
+    rpc_id: Option<u64>,
+    want: usize,
+) -> usize {
     let slot = st.slots.iter().find(|s| s.id == peer);
+    let rpc_id = rpc_id.or_else(|| slot.and_then(|s| s.rpc_id));
+    if let Some(reported) = st
+        .perms
+        .as_ref()
+        .and_then(|peers| rpc_id.and_then(|id| peers.get(id)))
+    {
+        return reported.take_addr_tokens(want, reported.clock_now().saturating_mul(1000));
+    }
+    let now = super::peer_io::ibd_mono_ms();
     let start = slot.map_or(now, |s| s.connected_ms);
-    // IBD dials outbound only, so the peer address fills the bind slot.
     let exempt = slot.zip(st.perms.as_ref()).is_some_and(|(s, p)| {
-        p.permission_flags(s.addr, false, s.addr)
+        unreported_peer_permissions(p, s.net)
             .has(rbitcoin_net::net_permissions::NetPermissionFlags::ADDR)
     });
     let took = st
@@ -1320,7 +1391,9 @@ pub fn inject_learned_addrs(
     }
     let mut added = 0usize;
     for &(time, a) in addrs {
-        if a.port() == 0 || rbitcoin_net::netaddr::netaddr_unroutable_gossip(a) {
+        if (a.port() == 0 && !matches!(a, rbitcoin_net::NetAddr::I2p { .. }))
+            || rbitcoin_net::netaddr::netaddr_unroutable_gossip(a)
+        {
             continue;
         }
         match a {
@@ -1335,13 +1408,11 @@ pub fn inject_learned_addrs(
 }
 
 // Learned-address tally only feeds the debug line. The book insert is the session result.
-#[cfg_attr(false, mutants::skip)]
 fn tally_learned_addr(added: &mut usize) {
     *added += 1;
 }
 
 // The total only chooses whether the debug line is emitted.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn log_learned_addrs(from_peer: usize, added: usize, book_len: usize) {
     if added > 0 {
         rbitcoin_log::debug!(
@@ -1351,11 +1422,6 @@ fn log_learned_addrs(from_peer: usize, added: usize, book_len: usize) {
     }
 }
 
-/// Permanent confirm failure: drop from the work path and never re-offer.
-///
-/// Without this, `offer_confirm_ready` re-noted ghost/re-queued hashes and the
-/// confirm engine spun on the same BadPrev / missing-prevout tip+1 (signet log:
-/// same hash every ~30s with tip frozen).
 pub fn update_confirm_lag(lag: &AtomicU32, tip: Option<u32>, max_ready: u32) {
     let t = tip.unwrap_or(0);
     lag.store(max_ready.saturating_sub(t), Ordering::Relaxed);
@@ -1469,6 +1535,15 @@ pub fn take_confirm_events(
             super::state::ConfirmQuiesce::Refund => f.clear(hub.tip_height().unwrap_or(0)),
             super::state::ConfirmQuiesce::Plan => f.drop_plan(),
             super::state::ConfirmQuiesce::Live => {}
+        }
+    }
+    // Every batch above the confirmed tip went stale and its bodies come back
+    // to the queue, so the mark goes no higher than the tip. Lower it only
+    // after the epoch moved: lookup can take again between the rewind and
+    // the plan drop, and that batch goes stale too.
+    if quiesce != super::state::ConfirmQuiesce::Live {
+        if let Some(tip) = hub.tip_height() {
+            hub.query.lower_lookup_taken_hi(tip);
         }
     }
     deferred
@@ -1712,7 +1787,7 @@ fn apply_soft_wire_reject(
     };
     let retry_tip_child = parent != BadPrevParent::OffPath;
     if bad_prev {
-        st.headers_done = false;
+        st.unlatch_headers_done();
         if let Some(h) = hub {
             st.reorg
                 .register_explore(std::iter::empty::<bitcoin::BlockHash>(), Some(hash));
@@ -1989,11 +2064,11 @@ fn abandon_mutated(st: &mut IbdWorkState, hash: BlockHash) {
 /// re-get bound in [`note_mutated_copy`] exists for.
 #[doc(hidden)]
 pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash) -> bool {
-    let Some((addr, conn_type)) = st
+    let Some((net, rpc_id, conn_type)) = st
         .slots
         .iter()
         .find(|s| s.id == peer && s.alive)
-        .map(|s| (s.addr, s.conn_type))
+        .map(|s| (s.net, s.rpc_id, s.conn_type))
     else {
         // The slot is gone: this copy is a stale answer from a peer that is
         // no longer kept, so it does not count toward the abandon bound.
@@ -2003,12 +2078,12 @@ pub fn punish_mutated_sender(st: &mut IbdWorkState, peer: usize, hash: BlockHash
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing manually connected peer");
         return false;
     }
-    // IBD dials outbound only. A bind address only matters for inbound
-    // (`-whitebind`), so the peer address fills that slot.
-    let noban = st.perms.as_ref().is_some_and(|p| {
-        p.is_noban()
-            || p.permission_flags(addr, false, addr)
-                .has(rbitcoin_net::net_permissions::NetPermissionFlags::NOBAN)
+    let noban = st.perms.as_ref().is_some_and(|peers| {
+        let flags = rpc_id.and_then(|id| peers.get(id)).map_or_else(
+            || unreported_peer_permissions(peers, net),
+            |reported| reported.net_perm_flags(),
+        );
+        peers.is_noban() || flags.has(rbitcoin_net::net_permissions::NetPermissionFlags::NOBAN)
     });
     if noban {
         warn!("ibd: peer[{peer}] sent mutated block {hash}; not punishing noban peer");
@@ -2050,7 +2125,6 @@ fn apply_tip_child_bad_prev(
 }
 
 // Clock-wait log rate only. The halt reads `cascade_at`, not this sample.
-#[cfg_attr(false, mutants::skip)]
 fn log_time_too_new_wait(height: u32, hash: BlockHash, err: &str) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2136,7 +2210,6 @@ pub fn apply_engine_fault_reject(
 }
 
 // Consensus-invalid log rate only. Stuck, rewind, and the height map do not read it.
-#[cfg_attr(false, mutants::skip)]
 fn log_consensus_invalid(height: u32, hash: BlockHash, err: &str) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;

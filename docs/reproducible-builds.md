@@ -24,11 +24,11 @@ pinned flake (or `default.nix` + `flake.lock`) musl package.
 
 | Policy | Detail |
 |--------|--------|
-| Channel | NixOS **stable/large** branch (`nixos-YY.MM`) — currently **`nixos-26.05`** |
+| Channel | NixOS **stable/large** branch (`nixos-YY.MM`) — currently **`nixos-26.11`** |
 | Why not unstable | Hydra-tested channel + official binary cache; less churn for release digests |
 | Lock | Exact commit via `flake.lock`; `shell.nix` / `default.nix` read the same lock |
 | Update cadence | Deliberate (`nix flake update`), ~each stable release or near EOL — not daily |
-| Co-bumps | **crane**, root `rust-toolchain.toml` (GHA runners' rustup reads it), shell `llvmPackages`, AGENTS toolchain strings |
+| Co-bumps | **crane**, root `rust-toolchain.toml` (GHA runners' rustup reads it), `rust-forward.toml`, shell `llvmPackages`, AGENTS toolchain strings |
 | Verify after bump | `nix develop` → fmt/clippy/test; `nix build .#rbitcoin-musl` static install |
 | Dependabot | [`.github/dependabot.yml`](../.github/dependabot.yml) opens **monthly** Nix PRs (plus weekly Cargo / Actions). Treat flake PRs as proposals — still co-bump and verify as above before merge |
 
@@ -87,8 +87,8 @@ Windows operator binary the same way:
 
 | OS | Why not Nix `pkgsStatic` | What ships / what PR CI runs |
 |----|--------------------------|----------------|
-| **Windows** | No musl-style fully static PE from this flake; mingw cross is a different CRT than operators run | **Release:** `windows-2022` + rustc **1.95** + `-C target-feature=+crt-static`. Stage script refuses VC++ / MinGW runtime DLLs. **PR `ci`:** `./scripts/ci-os-smoke.sh` (store IO + mmap fuse + query confirm + `--smoke`) |
-| **Darwin** | Apple forbids a static `libSystem` link. `nix build` on a Mac is store-rpath (not portable) | **Release:** `macos-26` + rustc **1.95**. Stage script allows only `/usr/lib` and `/System/Library` dylibs. Ad-hoc `codesign -s -` (not notarized). **aarch64 only**. **PR `ci`:** `./scripts/ci-os-smoke.sh` |
+| **Windows** | No musl-style fully static PE from this flake; mingw cross is a different CRT than operators run | **Release:** `windows-2022` + rustc **1.99** + `-C target-feature=+crt-static`. Stage script refuses VC++ / MinGW runtime DLLs. **PR `ci`:** `./scripts/ci-os-smoke.sh` (store IO + mmap fuse + query confirm + `--smoke`) |
+| **Darwin** | Apple forbids a static `libSystem` link. `nix build` on a Mac is store-rpath (not portable) | **Release:** `macos-26` + rustc **1.99**. Stage script allows only `/usr/lib` and `/System/Library` dylibs. Ad-hoc `codesign -s -` (not notarized). **aarch64 only**. **PR `ci`:** `./scripts/ci-os-smoke.sh` |
 
 Staging for Releases: `scripts/stage-native-artifacts.sh`. Not byte-identical
 with the musl package. Windows IoRing is not supported.

@@ -15,7 +15,7 @@
 //! 16      …     delta stream   (uleb fk0 + uleb gaps), n = n_fks
 //! ```
 //!
-//! [`SH_PAGE_FK_CAP`] = 510 is the raw-u64 historical fill. Delta pages hold
+//! [`SH_PAGE_FK_CAP`] = 511 is the raw-u64 historical fill. Delta pages hold
 //! more when gaps are small (page full when the next uleb does not fit).
 //!
 //! Chain is **singly linked** first → … → last. Pack8 paged/extent stores the
@@ -25,7 +25,7 @@ use crate::error::StoreError;
 use crate::scripthash_layout::SH_ENTRY_LEN;
 use crate::scripthash_slabs::{decode_fk_delta_stream_into, encode_fk_delta_stream_into};
 use rbitcoin_primitives::{
-    le_u16, le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128_into, Fk,
+    le_u16, le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128_into, DisjointBits, Fk,
 };
 
 /// Disk page size for SH FK chains (aligned allocations).
@@ -105,7 +105,7 @@ pub fn sh_page_write_packed(
     if idx >= (1u64 << 39) {
         return Err(StoreError::Corrupt("scripthash page index overflow"));
     }
-    let v = (idx << 1) | u64::from(last);
+    let v = DisjointBits::place_above(u64::from(last), idx, 1);
     let b = v.to_le_bytes();
     page[SH_PAGE_OFF_PACKED..SH_PAGE_OFF_PACKED + 5].copy_from_slice(&b[..5]);
     Ok(())
@@ -431,9 +431,11 @@ pub fn split_last_chunk_for_extent(fks: &[Fk], chunks: &mut Vec<(usize, usize)>)
             } else {
                 uleb128_len(fks[i].0.saturating_sub(fks[i - 1].0))
             };
-            if i > start && used + add > SH_PAGE_EXTENT_STREAM_MAX {
-                split = i;
-                break;
+            if i > start {
+                if used + add > SH_PAGE_EXTENT_STREAM_MAX {
+                    split = i;
+                    break;
+                }
             }
             used += add;
         }

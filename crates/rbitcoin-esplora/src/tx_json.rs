@@ -77,27 +77,32 @@ pub fn tx_listing(
 /// A pin that is still `confirmed[view.height]` shares that prefix, so the
 /// confirmed index is the ancestor. A pin whose height was replaced must not
 /// read that index: the sibling now sits there. Walk `prev_fk` from the pin.
-fn header_on_view(
+pub(crate) fn header_on_view(
     query: &Query,
     view: &ChainView,
     height: u32,
-) -> Result<Option<rbitcoin_store::HeaderRecord>, QueryError> {
+) -> Result<Option<(Fk, rbitcoin_store::HeaderRecord)>, QueryError> {
     if height > view.height.0 {
         return Ok(None);
     }
     if view.still_live(query)? {
-        return Ok(query.header_at_height(Height(height))?.map(|(_, rec)| rec));
+        return query.header_at_height(Height(height));
     }
-    let mut rec = query.store().get_header(view.header_fk)?;
+    let mut fk = view.header_fk;
+    let mut rec = query.store().get_header(fk)?;
     let mut at = view.height.0;
     while at > height {
         if rec.prev_fk.is_null() {
             return Ok(None);
         }
-        rec = query.store().get_header(rec.prev_fk)?;
+        fk = rec.prev_fk;
         at -= 1;
+        if query.store().confirmed.get(Height(at))? == Some(fk) {
+            return query.header_at_height(Height(height));
+        }
+        rec = query.store().get_header(fk)?;
     }
-    Ok(Some(rec))
+    Ok(Some((fk, rec)))
 }
 
 /// Confirmation status as of `view`.
@@ -125,7 +130,7 @@ pub fn confirmed_status_json_in(
         "confirmed": true,
         "block_height": height,
     });
-    if let Some(rec) = header_on_view(query, view, height)? {
+    if let Some((_, rec)) = header_on_view(query, view, height)? {
         out["block_hash"] = Value::String(block_hash_hex(&rec.hash));
         out["block_time"] = json!(rec.timestamp);
     }
@@ -223,13 +228,14 @@ pub fn history_items_to_tx_json(
     query: &Query,
     items: &[ScriptHashHistoryItem],
     network: Network,
+    view: &ChainView,
 ) -> Result<Vec<Value>, QueryError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         if item.tx_fk.is_null() {
             continue;
         }
-        out.push(build_tx_json(query, item.tx_fk, network, None)?);
+        out.push(build_tx_json(query, item.tx_fk, network, Some(view))?);
     }
     Ok(out)
 }
@@ -323,7 +329,7 @@ pub fn build_tx_json_pruned(
         .collect();
     let mut obj = json!({
         "txid": block_hash_hex(&txid),
-        "version": tx.version,
+        "version": tx.version as u32,
         "locktime": tx.locktime,
         "vout": vout,
         "status": status,
@@ -469,7 +475,7 @@ pub fn tx_json_from_wire(
 
     let mut obj = json!({
         "txid": block_hash_hex(&txid_bytes),
-        "version": wire.version.0,
+        "version": wire.version.0 as u32,
         "locktime": wire.lock_time.to_consensus_u32(),
         "size": wire.total_size(),
         "weight": wire.weight().to_wu(),

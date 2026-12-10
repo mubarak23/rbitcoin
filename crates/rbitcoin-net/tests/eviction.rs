@@ -150,12 +150,18 @@ fn eviction_netgroup_ipv4_slash16() {
     let a: std::net::SocketAddr = "1.2.3.4:1".parse().unwrap();
     let b: std::net::SocketAddr = "1.2.9.9:1".parse().unwrap();
     let c: std::net::SocketAddr = "1.3.0.1:1".parse().unwrap();
-    assert_eq!(eviction_netgroup(a), eviction_netgroup(b));
-    assert_ne!(eviction_netgroup(a), eviction_netgroup(c));
+    assert_eq!(
+        rbitcoin_net::netgroup::netgroup(a, None),
+        rbitcoin_net::netgroup::netgroup(b, None)
+    );
+    assert_ne!(
+        rbitcoin_net::netgroup::netgroup(a, None),
+        rbitcoin_net::netgroup::netgroup(c, None)
+    );
     let mapped: std::net::SocketAddr = "[::ffff:1.2.3.4]:1".parse().unwrap();
     assert_eq!(
-        eviction_netgroup(mapped),
-        eviction_netgroup(b),
+        rbitcoin_net::netgroup::netgroup(mapped, None),
+        rbitcoin_net::netgroup::netgroup(b, None),
         "a dual-stack accept of 1.2.3.4 is still 1.2/16"
     );
 }
@@ -171,15 +177,18 @@ fn eviction_network_and_local() {
     assert!(is_local_addr(&ip("[::ffff:127.0.0.1]:1")));
     assert!(!is_local_addr(&ip("1.2.3.4:1")));
     assert_eq!(
-        evict_net(&ip("127.0.0.1:1"), bind, Some(bind)),
+        evict_net(&ip("127.0.0.1:1"), NetAddr::from_socket(bind), Some(bind)),
         EvictNet::Onion,
         "the onion listener is onion"
     );
     assert_eq!(
-        evict_net(&ip("127.0.0.1:1"), other, Some(bind)),
+        evict_net(&ip("127.0.0.1:1"), NetAddr::from_socket(other), Some(bind)),
         EvictNet::Other
     );
-    assert_eq!(evict_net(&ip("[fc00::1]:1"), other, None), EvictNet::Cjdns);
+    assert_eq!(
+        evict_net(&ip("[fc00::1]:1"), NetAddr::from_socket(other), None),
+        EvictNet::Cjdns
+    );
 }
 
 #[test]

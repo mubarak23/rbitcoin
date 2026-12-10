@@ -1,9 +1,53 @@
 use std::fmt;
 use std::io;
 
+/// Router result codes, without untrusted reply text or destination keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamResult {
+    CantReachPeer,
+    DuplicatedDest,
+    DuplicatedId,
+    I2pError,
+    InvalidId,
+    InvalidKey,
+    KeyNotFound,
+    PeerNotFound,
+    Timeout,
+    NoVersion,
+    Unknown,
+}
+
+impl fmt::Display for SamResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CantReachPeer => "CANT_REACH_PEER",
+            Self::DuplicatedDest => "DUPLICATED_DEST",
+            Self::DuplicatedId => "DUPLICATED_ID",
+            Self::I2pError => "I2P_ERROR",
+            Self::InvalidId => "INVALID_ID",
+            Self::InvalidKey => "INVALID_KEY",
+            Self::KeyNotFound => "KEY_NOT_FOUND",
+            Self::PeerNotFound => "PEER_NOT_FOUND",
+            Self::Timeout => "TIMEOUT",
+            Self::NoVersion => "NOVERSION",
+            Self::Unknown => "unknown result",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum NetError {
     Io(io::Error),
+    /// SAM socket failure. Retry policy uses the IO kind, not its rendered text.
+    SamIo {
+        operation: &'static str,
+        source: io::Error,
+    },
+    /// Parsed SAM failure. Router MESSAGE and key material are never retained.
+    SamStatus {
+        command: &'static str,
+        result: SamResult,
+    },
     /// A P2P listen socket could not bind `addr` (Core's bind InitError).
     Bind {
         addr: std::net::SocketAddr,
@@ -33,6 +77,8 @@ pub enum NetError {
     /// Local store / engine fault during connect (IO, invariant, io_uring).
     /// Not a verdict on the block: never cached as invalid.
     Store(String),
+    /// Received-mode IBD could not account for all work before tip-follow.
+    IbdUndrained,
     /// IBD / tip-accept cooperative abort. Display matches confirm-engine logs.
     Cancelled,
     /// Compact/body does not match the header (`BLOCK_MUTATED`). Do not cache as failed.
@@ -57,6 +103,10 @@ impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NetError::Io(e) => write!(f, "io: {e}"),
+            NetError::SamIo { operation, source } => write!(f, "i2p sam {operation}: {source}"),
+            NetError::SamStatus { command, result } => {
+                write!(f, "i2p sam {command}: RESULT={result}")
+            }
             NetError::Bind { addr, source } => write!(f, "bind {addr}: {source}"),
             NetError::Encode(s) => write!(f, "encode: {s}"),
             NetError::Protocol(s) => write!(f, "protocol: {s}"),
@@ -72,6 +122,9 @@ impl fmt::Display for NetError {
             NetError::Consensus(s) => write!(f, "consensus: {s}"),
             NetError::Rules(e) => write!(f, "consensus: {e}"),
             NetError::Store(s) => write!(f, "store: {s}"),
+            NetError::IbdUndrained => {
+                f.write_str("IBD could not finish processing received blocks")
+            }
             NetError::Cancelled => f.write_str("confirm cancelled"),
             NetError::Mutated(s) => write!(f, "consensus: {s}"),
             NetError::BadPrev => f.write_str("consensus: unexpected previous header"),
@@ -85,7 +138,9 @@ impl fmt::Display for NetError {
 impl std::error::Error for NetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            NetError::Io(e) | NetError::Bind { source: e, .. } => Some(e),
+            NetError::Io(e)
+            | NetError::Bind { source: e, .. }
+            | NetError::SamIo { source: e, .. } => Some(e),
             _ => None,
         }
     }

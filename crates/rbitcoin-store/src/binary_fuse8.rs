@@ -1,8 +1,8 @@
 //! In-tree Binary Fuse8 (8-bit fingerprints).
 //!
 //! Algorithm port of FastFilter binary fuse / xorf `BinaryFuse8` (MIT).
-//! Field layout matches historical bincode of xorf 0.11 so on-disk v1 bodies
-//! remain readable.
+//! Field layout matches historical bincode of xorf 0.11; the store refuses
+//! those v1 bodies instead of decoding them.
 //!
 //! References:
 //! - <https://arxiv.org/abs/1907.04749>
@@ -255,9 +255,7 @@ impl BinaryFuse8 {
         let mut t2hash = vec![0u64; capacity];
         let mut reverse_h = vec![0u8; size];
         let mut reverse_order = vec![0u64; size + 1];
-        if size < reverse_order.len() {
-            reverse_order[size] = 1;
-        }
+        reverse_order[size] = 1;
 
         let start_pos_len: usize = 1 << block_bits;
         let mut start_pos = vec![0usize; start_pos_len];
@@ -302,10 +300,9 @@ impl BinaryFuse8 {
                 t2count[index3] ^= 2;
                 t2hash[index3] ^= hash;
 
-                if t2hash[index1] & t2hash[index2] & t2hash[index3] == 0
-                    && (((t2hash[index1] == 0) && (t2count[index1] == 8))
-                        || ((t2hash[index2] == 0) && (t2count[index2] == 8))
-                        || ((t2hash[index3] == 0) && (t2count[index3] == 8)))
+                if ((t2hash[index1] == 0) && (t2count[index1] == 8))
+                    || ((t2hash[index2] == 0) && (t2count[index2] == 8))
+                    || ((t2hash[index3] == 0) && (t2count[index3] == 8))
                 {
                     duplicates += 1;
                     t2count[index1] = t2count[index1].wrapping_sub(4);

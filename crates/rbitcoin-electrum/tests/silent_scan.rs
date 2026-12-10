@@ -329,9 +329,9 @@ fn tx_matches_bip352_simple_send() {
     assert!(!tx_matches(&sub, &miss));
 }
 
-/// A pruned scan used to ask for the witness walk, which refuses, and the
-/// server turned that error into an empty history. The sealed index still
-/// has the payment.
+/// A pruned scan must not ask for the witness walk (which refuses), and the
+/// server must not turn that error into an empty history: the sealed index
+/// still has the payment.
 #[test]
 fn pruned_scan_returns_a_sealed_payment() {
     use bitcoin::secp256k1::{PublicKey, Scalar, SecretKey};
@@ -359,7 +359,7 @@ fn pruned_scan_returns_a_sealed_payment() {
     let mut script = rbitcoin_primitives::P2TR_PREFIX.to_vec();
     script.extend_from_slice(&output.x_only_public_key().0.serialize());
 
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-scan-hit");
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("el-scan-hit");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     let mut merkle = [0u8; 32];
     merkle[31] = 0xcb;
@@ -414,7 +414,6 @@ fn pruned_scan_returns_a_sealed_payment() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["height"], 0);
     drop(q);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const SYNTH_SCAN: &str = "0f694e068028a717f8af6b9411f9a133dd3565258714cc226594b34db90c1f2c";

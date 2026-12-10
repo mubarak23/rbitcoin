@@ -186,7 +186,6 @@ pub async fn isolated_broadcast_known_tx(
 pub const ISOLATED_RESEND_SWEEP: Duration = Duration::from_secs(30);
 
 // Backlog warn and its lap counter. Sends wait on the dial, not this counter.
-#[cfg_attr(false, mutants::skip)]
 fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mut bool) {
     // Each send can spend `HANDSHAKE_TIMEOUT` per peer, so a queue this deep
     // waits minutes.

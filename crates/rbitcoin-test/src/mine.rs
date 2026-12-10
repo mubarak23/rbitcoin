@@ -23,8 +23,7 @@ pub fn coinbase_tx(height: u32, value: Amount) -> Transaction {
     )
 }
 
-/// Simple P2WPKH-like anyone-can-spend spend of a previous OP_TRUE output is not needed;
-/// for connect tests we spend OP_TRUE with empty scriptSig.
+/// Spend a previous OP_TRUE output with an empty scriptSig.
 pub fn spend_anyone_can_spend(prev_txid: bitcoin::Txid, vout: u32, value: Amount) -> Transaction {
     Transaction {
         version: TxVersion::ONE,

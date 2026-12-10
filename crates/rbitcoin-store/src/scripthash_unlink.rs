@@ -528,9 +528,9 @@ impl ScriptHashTable {
     }
 
     fn commit_deferred_empty_heads_marked(&self) -> Result<(), StoreError> {
-        // One free error used to stop the loop and sit at the end, so the
-        // next pop retried it before any key that had not been tried. Drain
-        // the jobs already queued. Failures go back after that pass.
+        // Drain the jobs already queued. A failure goes back after that pass,
+        // not at the end: the next pop would retry it before any key not yet
+        // tried.
         let mut failed = Vec::new();
         let mut first_err = None;
         loop {

@@ -1,13 +1,13 @@
 //! Line-delimited JSON-RPC Electrum server (TCP).
 //!
 //! Confirmed history from the store; unconfirmed + broadcast via optional
-//! [`MempoolHub`] (plan P6, libre-relay-class).
+//! [`MempoolHub`] (libre-relay-class).
 
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_net::RequestMeter;
-use rbitcoin_net::{BlockingRegion, MempoolHub};
+use rbitcoin_net::{BlockingRegion, MempoolAnnounce, MempoolHub, TestAcceptRow, TestAcceptVerdict};
 use rbitcoin_primitives::{Fk, Height};
 
 use rbitcoin_query::{ApiSurface, ChainView, ChainViewKind, HistoryFilter, Query, ShJoinSlot};
@@ -117,7 +117,7 @@ pub fn meter_dispatch_wall(us: u64) {
     METER.note(us);
 }
 
-/// Max simultaneous query-surface clients (Electrum / future Esplora).
+/// Max simultaneous query-surface clients (Electrum / Esplora).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Max request payload bytes (Electrum: one JSON-RPC line incl. `\n`; Esplora: body).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1_048_576;
@@ -604,6 +604,14 @@ impl ElectrumConn {
     }
 }
 
+/// Deferred subscription rescans retried on the session tick after a held
+/// pool, unavailable index, or failed blocking read.
+#[derive(Default)]
+struct PendingRescan {
+    sh: bool,
+    outpoints: bool,
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 #[allow(clippy::cognitive_complexity)] // Electrum session dispatch
 pub async fn handle_client<S>(
@@ -628,8 +636,7 @@ where
     let mut writer =
         ConnWrite::new(writer, config.write_stall).with_read_idle(config.idle_timeout());
     let mut sh_seen = query.sh_indexed_through_height();
-    // A status read overlapped a held pool, so the tick reads every sub again.
-    let mut sh_rescan = false;
+    let mut rescan = PendingRescan::default();
     let mut sh_tick = tokio::time::interval(Duration::from_millis(50));
     sh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // One idle window per completed request line, and per silent-payments
@@ -660,7 +667,7 @@ where
                             });
                             writer.line(msg).await?;
                         }
-                        on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut sh_rescan, &t).await?;
+                        on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut rescan.sh, &t).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // A lost event can be a reorg. A tip built from the
@@ -678,7 +685,7 @@ where
                             Some(t) => {
                                 // The next block restatuses every outpoint.
                                 conn.outpoint_tip = None;
-                                on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut sh_rescan, &t).await?;
+                                on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut rescan.sh, &t).await?;
                             }
                             None => {
                                 rbitcoin_log::warn!(
@@ -686,7 +693,7 @@ where
                                 );
                                 conn.outpoint_tip = None;
                                 if !conn.sh_subs.is_empty() {
-                                    sh_rescan |= !emit_sh_notes(
+                                    rescan.sh |= !emit_sh_notes(
                                         &mut writer,
                                         &query,
                                         mempool.clone(),
@@ -703,29 +710,34 @@ where
                 }
             }
             _ = async {
-                if conn.sh_subs.is_empty() {
+                if conn.sh_subs.is_empty() && !rescan.outpoints {
                     std::future::pending::<()>().await;
                 } else {
                     sh_tick.tick().await;
                 }
             } => {
-                if sh_tick_blocked(&query, &mut sh_rescan) {
+                if rescan.outpoints {
+                    rescan.outpoints = !emit_changed_outpoint_notes(
+                        &mut writer,
+                        &query,
+                        mempool.clone(),
+                        &mut conn.outpoint_subs,
+                    )
+                    .await?;
+                }
+                if conn.sh_subs.is_empty() || sh_tick_blocked(&query, &mut rescan.sh) {
                     continue;
                 }
                 let now = query.sh_indexed_through_height();
                 let scan = match tick_scan(sh_seen, now) {
-                    _ if sh_rescan => None,
+                    _ if rescan.sh => None,
                     Some(scan) => scan,
                     None => continue,
                 };
-                if conn.sh_subs.is_empty() {
-                    sh_seen = now;
-                    continue;
-                }
                 // A reorg walks the watermark back before its txs are back in
                 // the pool, and may walk it forward again before that. A read
                 // inside the hold is dropped and every sub is read again.
-                sh_rescan = !emit_sh_notes(
+                rescan.sh = !emit_sh_notes(
                     &mut writer,
                     &query,
                     mempool.clone(),
@@ -734,77 +746,49 @@ where
                     scan,
                 )
                 .await?;
-                if !sh_rescan {
+                if !rescan.sh {
                     sh_seen = now;
                 }
             }
-            ann = async {
-                if let Some(rx) = mempool_rx.as_mut() {
-                    Some(rx.recv().await)
-                } else {
-                    std::future::pending::<()>().await;
-                    None
-                }
-            } => {
-                // Only restatus outpoints and hashes this tx (or its RBF victims)
-                // actually touch. Re-walking every subscribe on every mempool
-                // accept pegs CPUs (Cake: tens of gap-limit subs × full history +
-                // full-mempool scan).
-                if let Some(Ok(ann)) = ann {
-                    if let Some(mp) = &mempool {
-                        let touched_ops: Vec<([u8; 32], u32)> = ann
-                            .outpoints
-                            .iter()
-                            .map(|op| (op.txid.to_byte_array(), op.vout))
-                            .filter(|op| conn.outpoint_subs.contains_key(op))
-                            .collect();
-                        if !touched_ops.is_empty() {
-                            emit_outpoint_notes(
+            ann = next_mempool_announce(&mut mempool_rx) => {
+                match ann {
+                    Ok(ann) => {
+                        if let Some(mp) = &mempool {
+                            on_mempool_announce(
                                 &mut writer,
                                 &query,
-                                mempool.clone(),
-                                touched_ops,
-                                &mut conn.outpoint_subs,
+                                mp,
+                                &mut conn,
+                                &mut last_sent_status,
+                                &mut rescan,
+                                ann,
                             )
                             .await?;
                         }
-                        // Walk the tx's few scripthashes and probe the sub set,
-                        // so the cost per accept does not grow with sub count.
-                        let mut touched: Vec<[u8; 32]> = ann
-                            .scripthashes
-                            .iter()
-                            .chain(ann.replaced_scripthashes.iter())
-                            .filter(|sh| conn.sh_subs.contains(*sh))
-                            .copied()
-                            .collect();
-                        touched.sort_unstable();
-                        touched.dedup();
-                        if touched.is_empty() {
-                            continue;
-                        }
-                        // History and the mempool read take std locks. The
-                        // blocking pool is named tokio-rt-worker too, so the
-                        // region has to be entered there.
-                        let q = Arc::clone(&query);
-                        let hub = Arc::clone(mp);
-                        let q_read = Arc::clone(&q);
-                        let statuses = budgeted_blocking(&q, move || {
-                            settled_restatus_notes(&q_read, Some(&hub), &touched, None)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            rbitcoin_log::warn!(
-                                "electrum: mempool scripthash status join failed: {e}"
-                            );
-                            Some(Vec::new())
-                        });
-                        let Some(statuses) = statuses else {
-                            sh_rescan = true;
-                            continue;
-                        };
-                        push_sh_notes(&mut writer, &conn.sh_subs, &mut last_sent_status, statuses)
-                            .await?;
                     }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        rbitcoin_log::debug!(
+                            Electrum,
+                            "{peer} mempool announce lagged ({skipped})"
+                        );
+                        if let Some(mp) = &mempool {
+                            // Resubscribe before reading the pool: `publish_announce`
+                            // sends after the pool updates, so earlier accepts are
+                            // already visible and dropping the stale tail prevents a
+                            // single concurrent accept from triggering `Lagged(1)`.
+                            mempool_rx = Some(mp.subscribe_announces());
+                            on_mempool_lag(
+                                &mut writer,
+                                &query,
+                                mp,
+                                &mut conn,
+                                &mut last_sent_status,
+                                &mut rescan,
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => mempool_rx = None,
                 }
             }
             line = tokio::time::timeout_at(read_by, reader.read_line()) => {
@@ -1351,8 +1335,8 @@ impl Took {
     }
 }
 
-/// Store reads that also change connection state. They stay serial in a
-/// batch, and they still take the shared disk budget.
+/// Methods that take the shared store-read budget in a batch: the read-only
+/// ones, plus these subscribes, which change connection state and stay serial.
 fn method_reads_store(method: &str) -> bool {
     method_reads_only(method)
         || matches!(
@@ -1484,6 +1468,9 @@ async fn answer_one(
             }
             "blockchain.transaction.broadcast_package" => {
                 broadcast_package_async(&asked.params, ctx.config, ctx.mempool.as_ref()).await
+            }
+            "blockchain.transaction.testmempoolaccept" => {
+                testmempoolaccept_async(&asked.params, ctx.config, ctx.mempool.as_ref()).await
             }
             _ => Err("unknown broadcast".into()),
         };
@@ -1922,10 +1909,12 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
                 .filter(|(op, _)| !t.touches(op))
                 .map(|(op, sent)| (*op, sent.clone()))
                 .collect();
-            ops.extend(pool_spender_changed(query, mempool.clone(), rest).await);
+            let changed = pool_spender_changed(query, mempool.clone(), rest).await;
+            read_all &= changed.is_some();
+            ops.extend(changed.into_iter().flatten());
         }
         if !ops.is_empty() {
-            read_all =
+            read_all &=
                 emit_outpoint_notes(writer, query, mempool.clone(), ops, &mut conn.outpoint_subs)
                     .await?;
         }
@@ -1958,6 +1947,103 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
         t.reorg_from_height.is_none() && conn.last_tip.is_some_and(|(height, _)| t.height < height);
     if !behind {
         conn.last_tip = tip_block_hash(&t.header_hex).map(|hash| (t.height, hash));
+    }
+    Ok(())
+}
+
+/// Wait for the next mempool announcement. Tokio reports `Lagged` while leaving
+/// the receiver at the oldest retained entry, so callers that reconcile live
+/// state replace the receiver before reading the pool.
+async fn next_mempool_announce(
+    rx: &mut Option<broadcast::Receiver<MempoolAnnounce>>,
+) -> Result<MempoolAnnounce, broadcast::error::RecvError> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Probe this session's outpoint and scripthash sets against only the items
+/// touched by one accepted transaction (or its RBF victims), keeping per-accept
+/// work proportional to the transaction rather than subscription count.
+async fn on_mempool_announce<W: AsyncWrite + Unpin>(
+    writer: &mut ConnWrite<W>,
+    query: &Arc<Query>,
+    mp: &Arc<MempoolHub>,
+    conn: &mut ElectrumConn,
+    last_sent_status: &mut HashMap<[u8; 32], String>,
+    rescan: &mut PendingRescan,
+    ann: MempoolAnnounce,
+) -> Result<(), std::io::Error> {
+    let touched_ops: Vec<([u8; 32], u32)> = ann
+        .outpoints
+        .iter()
+        .map(|op| (op.txid.to_byte_array(), op.vout))
+        .filter(|op| conn.outpoint_subs.contains_key(op))
+        .collect();
+    if !touched_ops.is_empty() {
+        rescan.outpoints |= !emit_outpoint_notes(
+            writer,
+            query,
+            Some(Arc::clone(mp)),
+            touched_ops,
+            &mut conn.outpoint_subs,
+        )
+        .await?;
+    }
+    let mut touched: Vec<[u8; 32]> = ann
+        .scripthashes
+        .iter()
+        .chain(ann.replaced_scripthashes.iter())
+        .filter(|sh| conn.sh_subs.contains(*sh))
+        .copied()
+        .collect();
+    touched.sort_unstable();
+    touched.dedup();
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let q = Arc::clone(query);
+    let hub = Arc::clone(mp);
+    let statuses = budgeted_blocking(query, move || {
+        settled_restatus_notes(&q, Some(&hub), &touched, None)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        rbitcoin_log::warn!("electrum: mempool scripthash status join failed: {e}");
+        None
+    });
+    let Some(statuses) = statuses else {
+        rescan.sh = true;
+        return Ok(());
+    };
+    push_sh_notes(writer, &conn.sh_subs, last_sent_status, statuses).await
+}
+
+/// Reconcile subscribed outpoints and scripthashes after the mempool announce
+/// channel lagged past its ring buffer. Only outpoints whose pool spender
+/// changed and scripthashes whose settled status changed are pushed.
+async fn on_mempool_lag<W: AsyncWrite + Unpin>(
+    writer: &mut ConnWrite<W>,
+    query: &Arc<Query>,
+    mp: &Arc<MempoolHub>,
+    conn: &mut ElectrumConn,
+    last_sent_status: &mut HashMap<[u8; 32], String>,
+    rescan: &mut PendingRescan,
+) -> Result<(), std::io::Error> {
+    rescan.outpoints |=
+        !emit_changed_outpoint_notes(writer, query, Some(Arc::clone(mp)), &mut conn.outpoint_subs)
+            .await?;
+    if !conn.sh_subs.is_empty() {
+        rescan.sh |= !emit_sh_notes(
+            writer,
+            query,
+            Some(Arc::clone(mp)),
+            &conn.sh_subs,
+            last_sent_status,
+            None,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -2147,23 +2233,48 @@ fn note_pool_spender(
 /// A subscribed outpoint and the pool spender its last status named.
 type SentSpender = (([u8; 32], u32), Option<String>);
 
+/// Push each subscribed outpoint whose pool spender differs from the last
+/// status sent. `false` when a connect or reorg held the pool, or when a
+/// read failed: the caller retries on the next tick.
+async fn emit_changed_outpoint_notes<W: AsyncWrite + Unpin>(
+    writer: &mut ConnWrite<W>,
+    query: &Arc<Query>,
+    mempool: Option<Arc<MempoolHub>>,
+    subs: &mut HashMap<([u8; 32], u32), Option<String>>,
+) -> Result<bool, std::io::Error> {
+    let sent: Vec<SentSpender> = subs.iter().map(|(op, sent)| (*op, sent.clone())).collect();
+    let Some(changed) = pool_spender_changed(query, mempool.clone(), sent).await else {
+        return Ok(false);
+    };
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    emit_outpoint_notes(writer, query, mempool, changed, subs).await
+}
+
 /// The outpoints of `sent` (each with the pool spender its last status
 /// named) that the pool now spends with another transaction or not at all.
-/// A pool lookup each, no store read.
+/// A pool lookup each, no store read. `None` when a connect or reorg holds
+/// the pool or overlaps the read, or when the blocking read fails.
 async fn pool_spender_changed(
     query: &Arc<Query>,
     mempool: Option<Arc<MempoolHub>>,
     sent: Vec<SentSpender>,
-) -> Vec<([u8; 32], u32)> {
+) -> Option<Vec<([u8; 32], u32)>> {
     let Some(mp) = mempool else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if sent.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     budgeted_blocking(query, move || {
         use bitcoin::hashes::Hash;
-        sent.iter()
+        let gen = mp.pool_settle_gen();
+        if gen % 2 == 1 {
+            return None;
+        }
+        let changed = sent
+            .iter()
             .filter(|((txid, vout), was)| {
                 let now = mp.spending_txid(&bitcoin::OutPoint {
                     txid: bitcoin::Txid::from_byte_array(*txid),
@@ -2172,10 +2283,12 @@ async fn pool_spender_changed(
                 now.map(|t| t.to_string()) != *was
             })
             .map(|(op, _)| *op)
-            .collect()
+            .collect();
+        (mp.pool_settle_gen() == gen).then_some(changed)
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
 }
 
 /// Txids a block created and outpoints it spent: the outpoint
@@ -3071,7 +3184,6 @@ pub fn settled_restatus_notes(
 pub const TICK_SCAN_MAX_GAP: u32 = 32;
 
 // `seen == now` already returned, so `>=` matches `>`.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn tick_forward(b: u32, a: u32) -> bool {
     b > a
 }
@@ -3095,7 +3207,6 @@ pub fn tick_scan(seen: Option<u32>, now: Option<u32>) -> Option<Option<Vec<u32>>
 }
 
 // A same-sized leftover is not pushed. The sweep runs only once the map is larger.
-#[cfg_attr(feature = "mutants", mutants::skip)]
 fn last_sent_outgrew(last_sent: usize, subs: usize) -> bool {
     last_sent > subs
 }
@@ -3174,7 +3285,8 @@ pub async fn emit_sh_notes<W: AsyncWrite + Unpin>(
         settled_restatus_notes(&q, mempool.as_deref(), &subs, heights.as_deref())
     })
     .await
-    .unwrap_or(Some(Vec::new()));
+    .ok()
+    .flatten();
     let Some(notes) = notes else {
         return Ok(false);
     };
@@ -3250,11 +3362,14 @@ pub async fn write_rpc_result<W: AsyncWrite + Unpin>(
     write_raw_line(writer, &s, deadline).await
 }
 
-/// Broadcast runs scripts on `rbtc-scripts-*` and must not take a blocking thread.
+/// Broadcast and test-accept run scripts on `rbtc-scripts-*` and must not
+/// take a blocking thread.
 fn method_awaits_scripts(method: &str) -> bool {
     matches!(
         method,
-        "blockchain.transaction.broadcast" | "blockchain.transaction.broadcast_package"
+        "blockchain.transaction.broadcast"
+            | "blockchain.transaction.broadcast_package"
+            | "blockchain.transaction.testmempoolaccept"
     )
 }
 
@@ -3527,36 +3642,6 @@ fn broadcast_tx_from_params(
     decode_broadcast_tx(raw_hex)
 }
 
-/// Hex array plus the verbose flag, under the broadcast hex cap.
-fn decode_broadcast_package(
-    params: &Value,
-    config: &ElectrumConfig,
-) -> Result<(Vec<bitcoin::Transaction>, bool), String> {
-    let arr = params
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "broadcast_package expected array of hex txs".to_string())?;
-    let verbose = params
-        .as_array()
-        .and_then(|a| a.get(1))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut txs = Vec::with_capacity(arr.len());
-    let mut total_hex = 0usize;
-    for h in arr {
-        let raw_hex = h
-            .as_str()
-            .ok_or_else(|| "broadcast_package tx must be hex".to_string())?;
-        total_hex = total_hex.saturating_add(raw_hex.len());
-        if total_hex > config.max_broadcast_hex {
-            return Err("package hex too large".into());
-        }
-        txs.push(decode_broadcast_tx(raw_hex)?);
-    }
-    Ok((txs, verbose))
-}
-
 fn package_broadcast_value(verbose: bool, accepted: &[rbitcoin_net::AcceptResult]) -> Value {
     if !verbose {
         return json!("success");
@@ -3601,7 +3686,12 @@ pub(crate) async fn broadcast_package_async(
     config: &ElectrumConfig,
     mempool: Option<&Arc<MempoolHub>>,
 ) -> Result<Value, ReplyError> {
-    let (txs, verbose) = decode_broadcast_package(params, config)?;
+    let txs = param_hex_txs(params, config, "broadcast_package")?;
+    let verbose = params
+        .as_array()
+        .and_then(|a| a.get(1))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // Count and weight before the fee walk. An over-size package never
     // hashes members against each other, and needs no mempool.
     if let Err(e) = MempoolHub::check_package_shape(&txs) {
@@ -3647,6 +3737,81 @@ pub(crate) async fn broadcast_package_async(
             .await
             .map_err(|e| ReplyError::daemon(rbitcoin_net::BroadcastReject::of(&e).message))?;
     Ok(package_broadcast_value(verbose, &accepted))
+}
+
+/// The first param as hex transactions, at most `max_broadcast_hex` chars in all.
+fn param_hex_txs(
+    params: &Value,
+    config: &ElectrumConfig,
+    method: &str,
+) -> Result<Vec<bitcoin::Transaction>, String> {
+    let arr = params
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{method} expected array of hex txs"))?;
+    let mut txs = Vec::with_capacity(arr.len());
+    let mut total_hex = 0usize;
+    for h in arr {
+        let raw_hex = h
+            .as_str()
+            .ok_or_else(|| format!("{method} tx must be hex"))?;
+        total_hex = total_hex.saturating_add(raw_hex.len());
+        if total_hex > config.max_broadcast_hex {
+            return Err("package hex too large".into());
+        }
+        txs.push(decode_broadcast_tx(raw_hex)?);
+    }
+    Ok(txs)
+}
+
+/// Electrum 1.7 row. `allowed` is absent when the whole package failed.
+/// `reason` is present only when the tx is not allowed.
+fn test_accept_row_json(row: &TestAcceptRow) -> Value {
+    let mut out = json!({
+        "txid": row.txid.to_string(),
+        "wtxid": row.wtxid.to_string(),
+    });
+    match &row.verdict {
+        TestAcceptVerdict::Allowed { .. } => out["allowed"] = json!(true),
+        TestAcceptVerdict::Rejected { reason, .. } => {
+            out["allowed"] = json!(false);
+            out["reason"] = json!(reason);
+        }
+        TestAcceptVerdict::PackageError(msg) => out["reason"] = json!(msg),
+    }
+    out
+}
+
+/// `blockchain.transaction.testmempoolaccept`: Core `testmempoolaccept`
+/// with its default `maxfeerate`. Nothing stays in the pool.
+async fn testmempoolaccept_async(
+    params: &Value,
+    config: &ElectrumConfig,
+    mempool: Option<&Arc<MempoolHub>>,
+) -> Result<Value, ReplyError> {
+    let txs = param_hex_txs(params, config, "testmempoolaccept")?;
+    let max = MempoolHub::max_package_count();
+    if txs.is_empty() || txs.len() > max {
+        return Err(format!("testmempoolaccept takes 1 to {max} transactions").into());
+    }
+    let mp = mempool
+        .ok_or_else(|| "mempool not available".to_string())?
+        .clone();
+    let budget = mp.query.api_read_budget();
+    let rows = rbitcoin_net::with_store_budget(
+        budget,
+        ApiSurface::Electrum,
+        mp.test_accept_rows_async(
+            txs,
+            rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+        ),
+    )
+    .await;
+    Ok(json!(rows
+        .iter()
+        .map(test_accept_row_json)
+        .collect::<Vec<_>>()))
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
@@ -4455,7 +4620,7 @@ pub fn verbose_tx_from_tx(
         "hex": rbitcoin_primitives::hex_encode(&raw),
         "txid": txid_hex(txid),
         "size": raw.len(),
-        "version": tx.version.0,
+        "version": tx.version.0 as u32,
         "locktime": tx.lock_time.to_consensus_u32(),
         "hash": hash_hex_rev(bitcoin::hashes::sha256d::Hash::hash(&raw).as_byte_array()),
         "vin": tx.input.iter().map(verbose_vin).collect::<Vec<_>>(),

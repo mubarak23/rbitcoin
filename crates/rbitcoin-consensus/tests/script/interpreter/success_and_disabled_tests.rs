@@ -252,11 +252,9 @@ fn tapscript_empty_pubkey_reports_weight_when_budget_exhausted() {
 #[test]
 fn tapscript_allows_scripts_over_10k() {
     // Legacy would reject; tapscript must accept (BIP342).
-    let mut script = vec![0x51]; // OP_TRUE
-    script.resize(10_001, 0x61); // pad with OP_NOP
-    script.push(0x51); // end with TRUE so cleanstack ok if executed
-                       // Actually NOPs leave stack; final TRUE needed as only element — start empty,
-                       // fill with NOPs, end OP_1.
+    let mut script = vec![0x51];
+    script.resize(10_001, 0x61);
+    script.push(0x51);
     let mut script = vec![0x61; 10_001];
     script.push(0x51);
     let need = eval(&script, SigVersion::TapScript).expect("tapscript large script");
@@ -849,7 +847,7 @@ fn cltv_empty_stack_is_invalid() {
 fn cltv_and_csv_negative_zero_is_not_negative() {
     // 0x80 is scriptnum negative-zero → 0, not < 0.
     assert_eq!(
-        rbitcoin_primitives::scriptnum_decode_width(&[0x80], 5, false).unwrap(),
+        rbitcoin_primitives::scriptnum_decode_locktime(&[0x80], false).unwrap(),
         0
     );
 
@@ -1036,4 +1034,16 @@ fn find_and_delete_short_pushdata4_payload_is_not_an_opcode() {
     let short = vec![0x4e, 0x01, 0x00];
     let truncated = fad(&short, &[0xff]);
     assert_eq!(truncated.first(), Some(&0x4e));
+}
+
+/// The byte after a PUSHDATA1 length starts the payload. A payload whose last
+/// byte is 0xab is data, not OP_CODESEPARATOR, so only the real separator
+/// after it is dropped from the scriptCode.
+#[test]
+fn strip_codeseparator_keeps_0xab_inside_a_pushdata1_payload() {
+    let s = [0x4c, 0x02, 0x00, 0xab, 0xab];
+    assert_eq!(
+        strip_op_codeseparator(&s).as_ref(),
+        &[0x4c, 0x02, 0x00, 0xab][..]
+    );
 }

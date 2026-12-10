@@ -165,7 +165,7 @@ pub fn install_resume(
         }
     }
     st.max_ready_height = st.max_ready_height.max(ready_prefix_to);
-    st.headers_done = false;
+    st.unlatch_headers_done();
     info!(
         "ibd: resume seed ordered={} class_a_bodies={} ready_to={} (store walk {:?})",
         st.ordered.len(),

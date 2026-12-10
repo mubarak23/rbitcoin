@@ -15,6 +15,21 @@ fn min_relay_fee_point_one_sat_vb() {
 }
 
 #[test]
+fn modified_fee_clamps_to_zero_and_u64_max() {
+    assert_eq!(modified_fee_sat(1_000, 500), 1_500);
+    assert_eq!(modified_fee_sat(1_000, -400), 600);
+    assert_eq!(modified_fee_sat(1_000, -5_000), 0);
+    assert_eq!(modified_fee_sat(0, i64::MIN), 0);
+    assert_eq!(modified_fee_sat(u64::MAX, 100), u64::MAX);
+    assert_eq!(modified_fee_sat(u64::MAX, -10), u64::MAX - 10);
+    assert_eq!(
+        fee_rate_sat_per_kvb(100_000_000_000_001_000, 400),
+        1_000_000_000_000_010_000
+    );
+    assert_eq!(fee_rate_sat_per_kvb(u64::MAX, 4), u64::MAX);
+}
+
+#[test]
 fn nonstandard_version_is_version() {
     let mut tx = bare_tx(1);
     tx.version = Version::non_standard(0xffff_ffffu32 as i32);

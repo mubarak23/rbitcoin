@@ -239,6 +239,18 @@ pub enum ConfirmWriteMsg {
         hash: [u8; 32],
         reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
     },
+    /// Publish a pin whose keep file is already durable. The write thread
+    /// applies it when it sees the message, including while a batch is
+    /// still in hand. It does not wait for that batch. Not a block restore.
+    Pin {
+        height: u32,
+        hash: [u8; 32],
+        reply: std::sync::mpsc::Sender<Result<(), rbitcoin_store::StoreError>>,
+    },
+    Unpin {
+        height: u32,
+        reply: std::sync::mpsc::Sender<Result<bool, rbitcoin_store::StoreError>>,
+    },
 }
 
 /// Outcome of load: batch ready for scripts + pure work wall.

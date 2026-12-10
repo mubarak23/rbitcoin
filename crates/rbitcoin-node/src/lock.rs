@@ -2,6 +2,8 @@
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
+#[cfg(unix)]
+use rbitcoin_primitives::DisjointBits;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -100,6 +102,15 @@ pub fn no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
     opts
 }
 
+/// `LOCK_EX` in bit 1 and `LOCK_NB` in bit 2. Those bits do not overlap.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn exclusive_nonblock_flags() -> i32 {
+    debug_assert_eq!(libc::LOCK_EX, 2);
+    debug_assert_eq!(libc::LOCK_NB, 4);
+    DisjointBits::place_above(u64::from(libc::LOCK_EX as u32), 1, 2) as i32
+}
+
 #[doc(hidden)]
 pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
     #[cfg(unix)]
@@ -110,7 +121,7 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
         // node still loses.
         for attempt in 0..8 {
             // SAFETY: `file` is open. `LOCK_NB` returns instead of blocking.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            let rc = unsafe { libc::flock(file.as_raw_fd(), exclusive_nonblock_flags()) };
             if rc == 0 {
                 return Ok(());
             }
@@ -118,9 +129,16 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            let again = err.raw_os_error() == Some(libc::EAGAIN)
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK);
-            if !again || attempt + 1 == 8 {
+            let mut again = false;
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                again = true;
+            } else if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                again = true;
+            }
+            if !again {
+                return Err(LockBusy);
+            }
+            if attempt + 1 == 8 {
                 return Err(LockBusy);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -146,7 +164,10 @@ fn unlock(file: &File) {
         for _ in 0..64 {
             // SAFETY: `file` is open. `LOCK_UN` releases this description's flock.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            if rc == 0 {
+                break;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
         }

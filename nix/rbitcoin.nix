@@ -15,7 +15,7 @@
 # Under pkgsStatic, build.rs / proc-macros must link with the *build* platform
 # (dynamic gnu) compiler. Host product objects use the musl linker + `+crt-static`
 # only via `CARGO_TARGET_<host>_RUSTFLAGS` — never global `RUSTFLAGS` alone
-# (rustc 1.95 / nixos-26.05: global static flags break build scripts).
+# (rustc 1.99 / nixos-26.11: global static flags break build scripts).
 {
   lib,
   craneLib,
@@ -157,7 +157,7 @@ let
     # pkgsStatic's stdenv injects `-static` into NIX_* link flags for *every*
     # cc invocation — including build-platform gcc used for build.rs. That
     # yields "attempted static link of dynamic object … glibc" under rustc
-    # 1.95. Strip forced static from the env; host product staticity comes
+    # 1.99. Strip forced static from the env; host product staticity comes
     # from `+crt-static` on CARGO_TARGET_<musl>_RUSTFLAGS instead.
     preConfigure = lib.optionalString stdenv.hostPlatform.isStatic ''
       strip_static() {

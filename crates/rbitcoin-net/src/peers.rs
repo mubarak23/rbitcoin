@@ -12,7 +12,7 @@ use bitcoin::p2p::ServiceFlags;
 use bitcoin::{BlockHash, Txid, Wtxid};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, watch, Notify};
@@ -437,7 +437,7 @@ impl DialReady<'_> {
 pub struct PeerEndpoint {
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
-    pub addrbind: SocketAddr,
+    pub addrbind: crate::NetAddr,
 }
 
 /// Queued `sendcmpct` to write on the next heartbeat (`AtomicU8` payload).
@@ -530,7 +530,7 @@ pub struct LivePeer {
     pub id: u64,
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
-    pub addrbind: SocketAddr,
+    pub addrbind: crate::NetAddr,
     pub subver: String,
     pub inbound: bool,
     pub services: u64,
@@ -812,6 +812,12 @@ impl LivePeer {
         self.send_queue.wake();
     }
 
+    /// A disconnect was requested (ban, stall kick, operator): the
+    /// session task winds down and unregisters itself.
+    pub fn disconnect_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
     /// Wake a session that is blocked in a read or a send pause. The session
     /// task is left running so it can apply frames already taken off the socket.
     pub fn wake_for_disconnect(&self) {
@@ -886,10 +892,11 @@ impl LivePeer {
         let hub = self.owner.upgrade()?;
         // A socket, as v1 ADDR carries it: clearnet only, since a CJDNS
         // address would re-encode as plain IPv6.
-        if self.self_announce_link(&hub) != SelfAnnounceLink::Clearnet {
+        let link = self.self_announce_link(&hub);
+        if !link.is_clearnet() {
             return None;
         }
-        let sock = SelfAnnounceLink::Clearnet.local_socket(&hub, self.reported_local_ip)?;
+        let sock = link.local_socket(&hub, self.reported_local_ip)?;
         let prev = self.next_local_addr_send.load(Ordering::Relaxed);
         if prev != 0 && now < prev {
             return None;
@@ -1010,42 +1017,32 @@ impl LivePeer {
         }
     }
 
+    fn is_inbound_onion(&self, onion_bind: impl FnOnce() -> Option<SocketAddr>) -> bool {
+        self.inbound
+            && self.net.socket_addr().is_some()
+            && self
+                .addrbind
+                .socket_addr()
+                .is_some_and(|bind| onion_bind() == Some(bind))
+    }
+
     /// Choose the network for self-announcements. An external onion that may
     /// share ordinary loopback makes the network of those peers ambiguous.
     fn self_announce_link(&self, hub: &PeerHub) -> SelfAnnounceLink {
         if self.inbound {
             if let Some(source) = self.net.socket_addr() {
                 let table = hub.net_perms.lock().unwrap_or_else(|e| e.into_inner());
-                let source_ip = source.ip().to_canonical();
-                let sam_forward =
-                    source_ip.is_loopback() && hub.overlay_loopback_forward.load(Ordering::Relaxed);
-                let bind_ip = self.addrbind.ip().to_canonical();
-                // SAM forwards to IPv4 localhost on the primary P2P port.
-                // An IPv4 source on an IPv6 wildcard also reached a dual-stack socket.
-                let sam_target = sam_forward
-                    && source_ip.is_ipv4()
-                    && self.addrbind.port() == hub.listen_port.load(Ordering::Acquire)
-                    && (bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || bind_ip.is_unspecified());
-                if table.onion_bind == Some(self.addrbind) {
-                    return if sam_target {
-                        SelfAnnounceLink::Unknown
-                    } else {
-                        SelfAnnounceLink::Tor
-                    };
+                if self.is_inbound_onion(|| table.onion_bind) {
+                    return SelfAnnounceLink::Tor;
                 }
-                if source_ip.is_loopback() && hub.external_onion_may_share_loopback(&table) {
+                if source.ip().to_canonical().is_loopback()
+                    && hub.external_onion_may_share_loopback(&table)
+                {
                     return SelfAnnounceLink::Unknown;
-                }
-                if sam_forward {
-                    return if table.onion_bind_is_implicit && !sam_target {
-                        SelfAnnounceLink::Unknown
-                    } else {
-                        SelfAnnounceLink::I2p
-                    };
                 }
             }
         }
-        match self.net {
+        let clearnet_link = match self.net {
             crate::NetAddr::Onion { .. } => return SelfAnnounceLink::Tor,
             crate::NetAddr::I2p { .. } => return SelfAnnounceLink::I2p,
             crate::NetAddr::Cjdns { .. } => return SelfAnnounceLink::Cjdns,
@@ -1061,8 +1058,14 @@ impl LivePeer {
                     SelfAnnounceLink::Unknown
                 };
             }
-            crate::NetAddr::Ip(_) => {}
-        }
+            crate::NetAddr::Ip(sock) => {
+                if sock.ip().to_canonical().is_ipv6() {
+                    SelfAnnounceLink::Ipv6
+                } else {
+                    SelfAnnounceLink::Ipv4
+                }
+            }
+        };
         if !self.inbound {
             let proxied = hub
                 .proxies()
@@ -1071,10 +1074,10 @@ impl LivePeer {
             return if proxied {
                 SelfAnnounceLink::Tor
             } else {
-                SelfAnnounceLink::Clearnet
+                clearnet_link
             };
         }
-        SelfAnnounceLink::Clearnet
+        clearnet_link
     }
 
     pub fn queue_self_announce_if_due(&self) {
@@ -1096,7 +1099,12 @@ impl LivePeer {
     }
 
     pub fn attach_tcp_shutdown(&self, stream: std::net::TcpStream) {
-        *self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+        let mut attached = self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::Acquire) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            *attached = Some(stream);
+        }
     }
 
     pub fn tcp_fin(&self) -> bool {
@@ -1227,12 +1235,21 @@ impl LivePeer {
         )
     }
 
+    pub(crate) const RECENTLY_FROM_CAP: usize = 256;
+
     pub fn note_block_from_peer(&self, hash: BlockHash) {
+        self.note_blocks_from_peer(std::slice::from_ref(&hash));
+    }
+
+    /// Record `hashes` (newest first), keeping at most the newest [`Self::RECENTLY_FROM_CAP`].
+    pub(crate) fn note_blocks_from_peer(&self, hashes: &[BlockHash]) {
+        let tail = &hashes[..hashes.len().min(Self::RECENTLY_FROM_CAP)];
         let mut g = self.recently_from.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 256 {
+        let new_count = tail.iter().filter(|&&h| !g.contains(&h)).count();
+        if g.len().saturating_add(new_count) > Self::RECENTLY_FROM_CAP {
             g.clear();
         }
-        g.insert(hash);
+        g.extend(tail.iter().copied());
     }
 
     pub fn take_block_from_peer(&self, hash: &BlockHash) -> bool {
@@ -1240,6 +1257,10 @@ impl LivePeer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(hash)
+    }
+
+    pub(crate) fn has_asked_headers_for_inv(&self) -> bool {
+        self.inv_asked_headers.load(Ordering::Relaxed)
     }
 
     pub fn try_ask_headers_for_inv(&self) -> bool {
@@ -1596,11 +1617,14 @@ impl LivePeer {
         let Some(h) = self.owner.upgrade() else {
             return crate::net_permissions::NetPermissionFlags::NONE;
         };
+        let Some(bind) = self.addrbind.socket_addr() else {
+            return crate::net_permissions::NetPermissionFlags::NONE;
+        };
         if let Some(addr) = self.net.socket_addr() {
-            return h.permission_flags(addr, self.inbound, self.addrbind);
+            return h.permission_flags(addr, self.inbound, bind);
         }
         let table = h.net_perms.lock().unwrap_or_else(|e| e.into_inner());
-        table.flags_for_net(self.net, self.inbound, self.addrbind)
+        table.flags_for_net(self.net, self.inbound, bind)
     }
 
     pub fn has_net_perm(&self, flag: crate::net_permissions::NetPermissionFlags) -> bool {
@@ -1882,10 +1906,23 @@ impl LivePeer {
             let g = self.tx_inv();
             (g.last_inv_sequence, g.inv_to_send)
         };
+        let hub = self.owner.upgrade();
+        let inbound_onion = hub
+            .as_deref()
+            .is_some_and(|hub| self.is_inbound_onion(|| hub.onion_bind()));
+        let network = if inbound_onion {
+            crate::OnlyNet::Onion.label()
+        } else {
+            let cjdns_reportable = hub
+                .as_ref()
+                .is_some_and(|h| h.cjdns_reportable.load(Ordering::Relaxed));
+            self.net.peer_network_label(cjdns_reportable)
+        };
         PeerInfo {
             id: self.id,
             addr: self.addr,
             net: self.net,
+            network,
             addrbind: self.addrbind,
             subver: self.subver.clone(),
             inbound: self.inbound,
@@ -1916,14 +1953,17 @@ impl LivePeer {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             permissions: self
-                .owner
-                .upgrade()
-                .map(|h| h.permission_strings(self.addr, self.inbound, self.addrbind))
-                .unwrap_or_default(),
-            mapped_as: self.owner.upgrade().and_then(|h| {
-                h.asmap().and_then(|m| {
-                    let asn = m.mapped_as(self.addr.ip());
-                    (asn != 0).then_some(asn)
+                .net_perm_flags()
+                .to_strings()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            mapped_as: self.net.socket_addr().and_then(|addr| {
+                self.owner.upgrade().and_then(|h| {
+                    h.asmap().and_then(|m| {
+                        let asn = m.mapped_as(addr.ip());
+                        (asn != 0).then_some(asn)
+                    })
                 })
             }),
             handshake_complete: self.handshake_complete(),
@@ -2025,11 +2065,13 @@ fn insert_rolling<K: std::hash::Hash + Eq + Copy>(
     now: u64,
     cap: usize,
 ) {
-    if !map.contains_key(&key) && map.len() >= cap {
-        map.retain(|_, t| *t > now);
+    if !map.contains_key(&key) {
         if map.len() >= cap {
-            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
-                map.remove(&oldest);
+            map.retain(|_, t| *t > now);
+            if map.len() >= cap {
+                if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                    map.remove(&oldest);
+                }
             }
         }
     }
@@ -2075,7 +2117,9 @@ pub struct PeerInfo {
     pub id: u64,
     pub addr: SocketAddr,
     pub net: crate::NetAddr,
-    pub addrbind: SocketAddr,
+    /// Connection network reported by RPC and metrics.
+    pub network: &'static str,
+    pub addrbind: crate::NetAddr,
     pub subver: String,
     pub inbound: bool,
     pub services: u64,
@@ -2169,6 +2213,69 @@ pub fn ip_skips_discourage(ip: IpAddr) -> bool {
     }
 }
 
+#[doc(hidden)]
+pub enum InvHeadersGrant {
+    Denied,
+    SyncPeer,
+    PreSyncClaim(u64),
+}
+
+/// Temporary diversity connections require at least the normal 16-peer target.
+pub const OUTBOUND_DIVERSITY_MIN_FULL_RELAY: usize = 16;
+const OUTBOUND_NETWORK_PROBE_MEAN_SECS: f64 = 300.0;
+const OUTBOUND_SURPLUS_PRUNE_SECS: u64 = 45;
+const OUTBOUND_SURPLUS_MIN_AGE_SECS: u64 = 30;
+
+#[derive(Default)]
+struct OutboundMaintenance {
+    next_probe: Option<u64>,
+    next_prune: Option<u64>,
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct OutboundMaintenanceDue {
+    pub probe: bool,
+    pub prune: bool,
+}
+
+/// Coherent peer and dial accounting for automatic full-relay maintenance.
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct OutboundSlots {
+    /// Every live session (so a full-relay dial does not stick on an address
+    /// that is already inbound, manual, or addr-fetch) and every in-flight
+    /// dial. None of these is dialed again.
+    pub busy: Vec<crate::NetAddr>,
+    /// Live full-relay, block-relay and manual netgroups, plus pending dials.
+    pub groups: Vec<crate::NetAddr>,
+    /// Full-relay/manual destinations and pending dials; inbound and block-only
+    /// sessions do not represent a network.
+    pub represented: Vec<crate::NetAddr>,
+    /// Live outbound full-relay sessions: the quota count.
+    pub live: usize,
+    /// Completed, non-disconnecting automatic full-relay sessions.
+    pub successful: usize,
+    /// In-flight dials that are not already a live session.
+    pub pending: usize,
+}
+
+fn next_network_probe(now: u64) -> u64 {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).expect("CSPRNG for outbound network probe");
+    let uniform = (u64::from_ne_bytes(random) as f64 + 1.0) / (u64::MAX as f64 + 1.0);
+    let delay = (-uniform.ln() * OUTBOUND_NETWORK_PROBE_MEAN_SECS)
+        .ceil()
+        .max(1.0) as u64;
+    now.saturating_add(delay)
+}
+
+#[derive(Default)]
+struct InvHeadersSyncState {
+    last: Option<(BlockHash, u64)>,
+    next_id: u64,
+}
+
 #[allow(clippy::type_complexity)] // session table: live peers, manual hosts, dials
 /// Thread-safe session table + addnode remembered addrs.
 pub struct PeerHub {
@@ -2194,6 +2301,7 @@ pub struct PeerHub {
     /// Outbound dials still before session registration, by target. The
     /// redial pass skips these, so a slow connect is not stacked every 2 s.
     pub dials_in_flight: Arc<Mutex<HashMap<String, InFlightCount>>>,
+    outbound_maintenance: Mutex<OutboundMaintenance>,
     /// Addr-fetch `getaddr` replies (more than one address) learned into the
     /// book. A self-announce does not count.
     addrfetch_replies: AtomicU64,
@@ -2227,7 +2335,7 @@ pub struct PeerHub {
     /// Count of sessions currently in headers-sync.
     pub headers_sync_peers: AtomicU64,
     /// Last inv hash that started headers sync with a not-yet-sync peer.
-    pub last_inv_headers_sync: Mutex<Option<BlockHash>>,
+    last_inv_headers_sync: Mutex<InvHeadersSyncState>,
     /// Trusted inbound — do not disconnect a stalling headers-sync peer.
     pub noban: AtomicBool,
     /// Accept txs even when the node is blocks-only.
@@ -2255,6 +2363,8 @@ pub struct PeerHub {
     tor_wallet_onions: Mutex<Vec<(String, u16)>>,
     tor_onions_down: AtomicBool,
     pub p2p_i2p: Mutex<Option<crate::NetAddr>>,
+    /// Currently owned transient sources. Entries leave with their SAM session.
+    active_i2p: Arc<Mutex<HashMap<[u8; 32], usize>>>,
     p2p_i2p_down: AtomicBool,
     /// P2P listen port used with advertised external IPs.
     pub listen_port: AtomicU16,
@@ -2271,6 +2381,7 @@ pub struct PeerHub {
     /// Clearnet P2P bind (not onion-only loopback). Needed to gossip `--external-ip`.
     pub clearnet_listen: AtomicBool,
     pub cjdns_reachable: AtomicBool,
+    cjdns_reportable: AtomicBool,
     proxies: Mutex<crate::socks::NetProxies>,
     /// Core `-i2psam`: I2P rows may enter addrman. Off, they are still relayed.
     i2p_reachable: AtomicBool,
@@ -2280,18 +2391,15 @@ pub struct PeerHub {
     pub mempool: Mutex<Option<Weak<crate::tx_relay::MempoolHub>>>,
     /// Core `-whitelist` / `-whitebind` grants (`getpeerinfo.permissions`).
     pub net_perms: Mutex<crate::net_permissions::NetPermTable>,
-    /// Tor `ADD_ONION` or I2P `STREAM FORWARD` delivers inbound TCP from
-    /// loopback. A `--net-permission` subnet that matches that address must
-    /// not apply to those peers. `--net-permission-bind` still matches the
-    /// listen address.
-    overlay_loopback_forward: AtomicBool,
-    /// Listeners accept only while this is `true`. A node that holds inbound
-    /// at start opens it in [`Self::publish_local_endpoints`], once the
-    /// forwarding facts above are set, so an early Tor or I2P peer on
-    /// loopback is not judged as an ordinary source.
+    /// Listeners accept only after startup publishes endpoints and permissions.
     inbound_open: tokio::sync::watch::Sender<bool>,
+    #[cfg(debug_assertions)]
+    pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
     pub discouraged_addrs: Mutex<HashMap<DiscourageKey, u64>>,
+    /// Manual bans (`setban`): targets → expiry, persisted when the node
+    /// wired a ban file with [`Self::set_ban_file`].
+    pub bans: Mutex<crate::ban::BanList>,
     /// Netgroup → unix second a slot-loss refusal ends.
     pub discouraged_groups: Mutex<HashMap<u64, u64>>,
     /// This process's secret SipHash key for keyed netgroups (Core
@@ -2304,8 +2412,8 @@ pub struct PeerHub {
     /// Per hub, not process-wide: one process runs many nodes in tests, and
     /// only the node whose filters reached the tip may advertise the bit.
     pub compact_filters: AtomicBool,
-    /// Inbound handshakes not yet VERSION/VERACK, by remote IP.
-    incomplete_inbound: Mutex<HashMap<IpAddr, usize>>,
+    /// Inbound handshakes not yet VERSION/VERACK, by logical remote identity.
+    incomplete_inbound: Mutex<HashMap<DiscourageKey, usize>>,
 }
 
 /// Why one outbound refill or stale-tip pass declined, or that it rotated
@@ -2377,22 +2485,37 @@ pub fn addr_sample_seed(bind: SocketAddr, now: u64) -> u64 {
 #[doc(hidden)]
 pub const MAX_DISCOVERED_IPS: usize = 8;
 
-/// This node's own announced addresses. A peer can gossip one back into
+/// This node's own addresses. A peer can gossip one back into
 /// addrman or relay it in `addrv2`; neither a `getaddr` reply nor the relay
 /// fan-out passes one on, so it never crosses to a link of another network.
 pub(crate) struct OwnAddrs {
     onions: Vec<[u8; 32]>,
     i2p: Option<crate::NetAddr>,
-    ips: Vec<IpAddr>,
+    active_i2p: Arc<Mutex<HashMap<[u8; 32], usize>>>,
+    ip_endpoints: Vec<SocketAddr>,
     discovered: Vec<SocketAddr>,
 }
 
 impl OwnAddrs {
+    /// Another port can serve a different node; relay still hides the configured IP.
+    fn contains_dial_endpoint(&self, addr: crate::NetAddr) -> bool {
+        if let Some(sock) = addr.socket_addr() {
+            let canon = SocketAddr::new(sock.ip().to_canonical(), sock.port());
+            return self.ip_endpoints.contains(&canon) || self.discovered.contains(&canon);
+        }
+        self.contains(addr)
+    }
+
     pub(crate) fn contains(&self, addr: crate::NetAddr) -> bool {
         match addr {
             crate::NetAddr::Onion { pk, .. } => self.onions.contains(&pk),
             crate::NetAddr::I2p { dest, .. } => {
                 matches!(self.i2p, Some(crate::NetAddr::I2p { dest: own, .. }) if own == dest)
+                    || self
+                        .active_i2p
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&dest)
             }
             crate::NetAddr::Ip(sock) => {
                 let canon = SocketAddr::new(sock.ip().to_canonical(), sock.port());
@@ -2404,15 +2527,49 @@ impl OwnAddrs {
     }
 
     fn has_ip(&self, ip: IpAddr) -> bool {
-        self.ips
+        self.ip_endpoints
             .iter()
-            .any(|own| own.to_canonical() == ip.to_canonical())
+            .any(|own| own.ip() == ip.to_canonical())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalSocketNet {
+    Ipv4,
+    Ipv6,
+    Cjdns,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocketMatch {
+    Exact,
+    Fallback,
+}
+
+impl LocalSocketNet {
+    fn match_ip(self, ip: IpAddr) -> Option<SocketMatch> {
+        let is_cjdns = matches!(ip, IpAddr::V6(v) if crate::netaddr::is_cjdns_ip(v));
+        match (self, is_cjdns) {
+            (Self::Cjdns, true) => Some(SocketMatch::Exact),
+            (Self::Ipv4, false) => Some(if ip.is_ipv4() {
+                SocketMatch::Exact
+            } else {
+                SocketMatch::Fallback
+            }),
+            (Self::Ipv6, false) => Some(if ip.is_ipv6() {
+                SocketMatch::Exact
+            } else {
+                SocketMatch::Fallback
+            }),
+            _ => None,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelfAnnounceLink {
-    Clearnet,
+    Ipv4,
+    Ipv6,
     Cjdns,
     Tor,
     I2p,
@@ -2420,16 +2577,24 @@ enum SelfAnnounceLink {
 }
 
 impl SelfAnnounceLink {
-    /// The listen address this link may announce: a public IP on clearnet,
+    fn is_clearnet(self) -> bool {
+        matches!(self, Self::Ipv4 | Self::Ipv6)
+    }
+
+    /// The listen address this link may announce: a public IP on clearnet
+    /// (preferring the link's own IP family before falling back to the other),
     /// an `fc00::/8` address on CJDNS, none on an overlay. On clearnet with
     /// no `--external-ip`, `--discover-from-peers` uses the IP the peer
     /// reported (`reported`).
     fn local_socket(self, hub: &PeerHub, reported: Option<IpAddr>) -> Option<SocketAddr> {
         match self {
-            Self::Clearnet => hub
-                .advertise_local_socket_on(false)
+            Self::Ipv4 => hub
+                .advertise_local_socket_on(LocalSocketNet::Ipv4)
                 .or_else(|| hub.peer_reported_socket(reported?)),
-            Self::Cjdns => hub.advertise_local_socket_on(true),
+            Self::Ipv6 => hub
+                .advertise_local_socket_on(LocalSocketNet::Ipv6)
+                .or_else(|| hub.peer_reported_socket(reported?)),
+            Self::Cjdns => hub.advertise_local_socket_on(LocalSocketNet::Cjdns),
             Self::Tor | Self::I2p | Self::Unknown => None,
         }
     }
@@ -2458,29 +2623,51 @@ pub const MAX_INCOMPLETE_INBOUND_PER_ADDR: usize = 8;
 
 #[doc(hidden)]
 pub struct IncompleteInbound {
-    reservation: Option<(IpAddr, Weak<PeerHub>)>,
+    reservation: Option<(DiscourageKey, Weak<PeerHub>)>,
 }
 
 impl Drop for IncompleteInbound {
     fn drop(&mut self) {
-        let Some((ip, hub)) = &self.reservation else {
+        let Some((ip, hub)) = self.reservation.take() else {
             return;
         };
-        let Some(hub) = hub.upgrade() else {
-            return;
+        let release = move || {
+            let Some(hub) = hub.upgrade() else {
+                return;
+            };
+            let mut map = hub
+                .incomplete_inbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(n) = map.get_mut(&ip) else {
+                return;
+            };
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&ip);
+            }
         };
-        let mut map = hub
-            .incomplete_inbound
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(n) = map.get_mut(ip) else {
-            return;
-        };
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            map.remove(ip);
+        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+            crate::reactor::queue_off_pool(release);
+        } else {
+            release();
         }
     }
+}
+
+/// Whether a manual ban target matches a live session. A session
+/// dialed by hostname keys on its name, which no IP ban matches; for a
+/// name the node resolved itself the session also carries the resolved
+/// socket address, and the ban matches on that. A name resolved by a
+/// proxy carries the placeholder address (an unspecified IP) and is
+/// not matched: the node never learned its endpoint.
+fn ban_matches_session(target: &crate::ban::BanTarget, p: &LivePeer) -> bool {
+    if target.matches_net(p.net) {
+        return true;
+    }
+    matches!(p.net, crate::NetAddr::Name { .. })
+        && !p.addr.ip().is_unspecified()
+        && target.matches_ip(p.addr.ip())
 }
 
 impl PeerHub {
@@ -2497,6 +2684,7 @@ impl PeerHub {
             trust_host: Mutex::new(None),
             host_sockets: Mutex::new(HashMap::new()),
             dials_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            outbound_maintenance: Mutex::new(OutboundMaintenance::default()),
             addrfetch_replies: AtomicU64::new(0),
             addrfetch_learned: Notify::new(),
             dial_parked: Notify::new(),
@@ -2515,7 +2703,7 @@ impl PeerHub {
             pass_rotated: AtomicU64::new(0),
             pass_no_spare: AtomicU64::new(0),
             headers_sync_peers: AtomicU64::new(0),
-            last_inv_headers_sync: Mutex::new(None),
+            last_inv_headers_sync: Mutex::new(InvHeadersSyncState::default()),
             noban: AtomicBool::new(false),
             relay_perm: AtomicBool::new(false),
             forcerelay_perm: AtomicBool::new(false),
@@ -2531,6 +2719,7 @@ impl PeerHub {
             tor_wallet_onions: Mutex::new(Vec::new()),
             tor_onions_down: AtomicBool::new(false),
             p2p_i2p: Mutex::new(None),
+            active_i2p: Arc::new(Mutex::new(HashMap::new())),
             p2p_i2p_down: AtomicBool::new(false),
             listen_port: AtomicU16::new(0),
             tor_only_public_port: AtomicU16::new(0),
@@ -2539,15 +2728,18 @@ impl PeerHub {
             discovered: Mutex::new(VecDeque::new()),
             clearnet_listen: AtomicBool::new(true),
             cjdns_reachable: AtomicBool::new(false),
+            cjdns_reportable: AtomicBool::new(false),
             proxies: Mutex::new(crate::socks::NetProxies::default()),
             i2p_reachable: AtomicBool::new(false),
             pruned: AtomicBool::new(false),
             asmap: Mutex::new(None),
             mempool: Mutex::new(None),
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
-            overlay_loopback_forward: AtomicBool::new(false),
             inbound_open: tokio::sync::watch::channel(true).0,
+            #[cfg(debug_assertions)]
+            inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
+            bans: Mutex::new(crate::ban::BanList::default()),
             discouraged_groups: Mutex::new(HashMap::new()),
             netgroup_key: std::hash::RandomState::new(),
             rate_strikes: Mutex::new(HashMap::new()),
@@ -2564,15 +2756,13 @@ impl PeerHub {
             && self.external_onion().is_some()
     }
 
-    /// Ordinary loopback may carry forwarded I2P or external Tor peers.
+    /// Ordinary loopback may carry externally forwarded Tor peers.
     fn loopback_forwarded(&self, table: &crate::net_permissions::NetPermTable, ip: IpAddr) -> bool {
-        ip.is_loopback()
-            && (self.overlay_loopback_forward.load(Ordering::Relaxed)
-                || self.external_onion_may_share_loopback(table))
+        ip.is_loopback() && self.external_onion_may_share_loopback(table)
     }
 
     /// An inbound `--net-permission` grant covers loopback while loopback
-    /// inbound is forwarded Tor or I2P traffic, so the shared P2P listener
+    /// inbound is forwarded Tor traffic, so the shared P2P listener
     /// drops it for every loopback peer. Startup warns on this.
     pub fn forwarded_loopback_drops_grants(&self) -> bool {
         let table = self.net_perms.lock().unwrap_or_else(|e| e.into_inner());
@@ -2583,7 +2773,7 @@ impl PeerHub {
                 .any(|g| g.inbound && g.subnet.overlaps_loopback())
     }
 
-    /// Inbound that a Tor or I2P forwarder delivers: the marked onion bind,
+    /// Inbound that a Tor forwarder delivers: the marked onion bind,
     /// or [`Self::loopback_forwarded`] on any bind but a `v1` wallet bind,
     /// which forwarders never reach. Every such peer shares the forwarder's
     /// address and netgroup.
@@ -2609,20 +2799,46 @@ impl PeerHub {
         ip: IpAddr,
         bind: SocketAddr,
     ) -> Option<IncompleteInbound> {
-        if self.forwarded_ingress(ip, bind) {
-            return Some(IncompleteInbound { reservation: None });
+        self.try_reserve_incomplete_net(
+            crate::NetAddr::from_socket(SocketAddr::new(ip, 0)),
+            crate::NetAddr::from_socket(bind),
+        )
+    }
+
+    /// Reserve an unfinished handshake using its authenticated logical source.
+    #[doc(hidden)]
+    pub fn try_reserve_incomplete_net(
+        self: &Arc<Self>,
+        net: crate::NetAddr,
+        bind: crate::NetAddr,
+    ) -> Option<IncompleteInbound> {
+        if let Some(addr) = net.socket_addr() {
+            if bind
+                .socket_addr()
+                .is_some_and(|bind| self.forwarded_ingress(addr.ip(), bind))
+            {
+                return Some(IncompleteInbound { reservation: None });
+            }
         }
+        // Local IPs skip discouragement, but still have a handshake budget.
+        let key = net
+            .socket_addr()
+            .map(|addr| DiscourageKey::Ip(addr.ip().to_canonical()))
+            .or_else(|| DiscourageKey::from_net(net));
+        let Some(key) = key else {
+            return Some(IncompleteInbound { reservation: None });
+        };
         let mut map = self
             .incomplete_inbound
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let n = map.entry(ip).or_insert(0);
+        let n = map.entry(key).or_insert(0);
         if *n >= MAX_INCOMPLETE_INBOUND_PER_ADDR {
             return None;
         }
         *n += 1;
         Some(IncompleteInbound {
-            reservation: Some((ip, Arc::downgrade(self))),
+            reservation: Some((key, Arc::downgrade(self))),
         })
     }
 
@@ -2645,9 +2861,11 @@ impl PeerHub {
         let _ = open.wait_for(|o| *o).await;
     }
 
-    /// Treat ordinary inbound loopback as possible SAM ingress, even before the destination is ready.
-    pub fn set_overlay_loopback_forward(&self, on: bool) {
-        self.overlay_loopback_forward.store(on, Ordering::Relaxed);
+    /// Admission attempts that entered the synchronous inbound policy check.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn inbound_policy_entries(&self) -> usize {
+        self.inbound_policy_entries.load(Ordering::Acquire)
     }
 
     pub(crate) fn onion_bind(&self) -> Option<SocketAddr> {
@@ -2667,19 +2885,6 @@ impl PeerHub {
         let apply_whitelist = !(inbound
             && (table.onion_bind == Some(bind) || self.loopback_forwarded(&table, addr.ip())));
         table.flags_for_matched(addr.ip(), inbound, bind, apply_whitelist)
-    }
-
-    pub fn permission_strings(
-        &self,
-        addr: SocketAddr,
-        inbound: bool,
-        bind: SocketAddr,
-    ) -> Vec<String> {
-        self.permission_flags(addr, inbound, bind)
-            .to_strings()
-            .into_iter()
-            .map(str::to_string)
-            .collect()
     }
 
     pub fn set_asmap(&self, m: Option<Arc<crate::asmap::AsMap>>) {
@@ -2811,6 +3016,10 @@ impl PeerHub {
 
     pub fn set_cjdns_reachable(&self, on: bool) {
         self.cjdns_reachable.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_cjdns_reporting(&self, on: bool) {
+        self.cjdns_reportable.store(on, Ordering::Relaxed);
     }
 
     pub fn set_proxies(&self, proxies: crate::socks::NetProxies) {
@@ -2951,22 +3160,21 @@ impl PeerHub {
     }
 
     pub fn advertise_local_socket(&self) -> Option<SocketAddr> {
-        self.local_socket_where(|_| true)
+        self.select_local_socket(|_| Some(SocketMatch::Exact))
     }
 
-    /// [`Self::advertise_local_socket`] limited to CJDNS (`fc00::/8`) or to
-    /// clearnet addresses, so each link announces only its own network.
-    pub(crate) fn advertise_local_socket_on(&self, cjdns: bool) -> Option<SocketAddr> {
-        self.local_socket_where(|ip| {
-            matches!(ip, IpAddr::V6(v) if crate::netaddr::is_cjdns_ip(*v)) == cjdns
-        })
+    /// [`Self::advertise_local_socket`] for one link network: `fc00::/8` on
+    /// CJDNS, or clearnet preferring the peer's IP family before falling back
+    /// to the other.
+    fn advertise_local_socket_on(&self, net: LocalSocketNet) -> Option<SocketAddr> {
+        self.select_local_socket(|ip| net.match_ip(ip))
     }
 
-    fn local_socket_where(&self, keep: impl Fn(&IpAddr) -> bool) -> Option<SocketAddr> {
-        if !self.discover.load(Ordering::Relaxed) {
-            return None;
-        }
-        if !self.clearnet_listen.load(Ordering::Relaxed) {
+    fn select_local_socket(
+        &self,
+        classify: impl Fn(IpAddr) -> Option<SocketMatch>,
+    ) -> Option<SocketAddr> {
+        if !self.discover.load(Ordering::Relaxed) || !self.clearnet_listen.load(Ordering::Relaxed) {
             return None;
         }
         let port = self.listen_port.load(Ordering::Acquire);
@@ -2978,10 +3186,25 @@ impl PeerHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let cjdns = self.cjdns_reachable.load(Ordering::Relaxed);
-        external
-            .iter()
-            .filter_map(|endpoint| endpoint.with_listen_port(port).socket_addr())
-            .find(|sock| keep(&sock.ip()) && ip_is_advertisable(&sock.ip(), cjdns))
+        let mut fallback = None;
+        for endpoint in external.iter() {
+            let Some(sock) = endpoint.with_listen_port(port).socket_addr() else {
+                continue;
+            };
+            let ip = sock.ip().to_canonical();
+            if !ip_is_advertisable(&ip, cjdns) {
+                continue;
+            }
+            let sock = SocketAddr::new(ip, sock.port());
+            match classify(ip) {
+                Some(SocketMatch::Exact) => return Some(sock),
+                Some(SocketMatch::Fallback) => {
+                    fallback.get_or_insert(sock);
+                }
+                None => {}
+            }
+        }
+        fallback
     }
 
     /// `ip`, as a clearnet peer reported it, at our listen port. Needs
@@ -3068,6 +3291,7 @@ impl PeerHub {
         list: &[bitcoin::p2p::address::AddrV2Message],
         now: u64,
     ) {
+        let own = self.own_addrs();
         let g = self.addrman.lock().unwrap_or_else(|e| e.into_inner());
         let Some(am) = g.as_ref() else {
             return;
@@ -3075,10 +3299,35 @@ impl PeerHub {
         let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
         for a in list {
             if let Some(addr) = crate::NetAddr::from_addrv2(a) {
-                if crate::netaddr::netaddr_unroutable_gossip(addr) {
+                if own.contains_dial_endpoint(addr)
+                    || crate::netaddr::netaddr_unroutable_gossip(addr)
+                {
                     continue;
                 }
                 book.add_gossiped_addr(addr, source, a.time, now, crate::seeds::MAX_ADDR_MAN);
+            }
+        }
+    }
+
+    pub(crate) fn retain_i2p_source(&self, addr: crate::NetAddr) {
+        if let crate::NetAddr::I2p { dest, .. } = addr {
+            *self
+                .active_i2p
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(dest)
+                .or_default() += 1;
+        }
+    }
+
+    pub(crate) fn release_i2p_source(&self, addr: crate::NetAddr) {
+        if let crate::NetAddr::I2p { dest, .. } = addr {
+            let mut active = self.active_i2p.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = active.get_mut(&dest) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&dest);
+                }
             }
         }
     }
@@ -3111,10 +3360,16 @@ impl PeerHub {
             })
             .chain(external.iter().filter_map(ExternalEndpoint::onion_key))
             .collect();
+        let listen_port = self.listen_port.load(Ordering::Acquire);
         OwnAddrs {
             onions,
             i2p: self.p2p_i2p(),
-            ips: external.iter().filter_map(ExternalEndpoint::ip).collect(),
+            active_i2p: self.active_i2p.clone(),
+            ip_endpoints: external
+                .iter()
+                .filter_map(|endpoint| endpoint.with_listen_port(listen_port).socket_addr())
+                .map(|sock| SocketAddr::new(sock.ip().to_canonical(), sock.port()))
+                .collect(),
             discovered: self
                 .discovered
                 .lock()
@@ -3312,8 +3567,10 @@ impl PeerHub {
         } else {
             *has_out = false;
         }
-        if *n_in == 0 && !*has_out {
-            g.remove(&hash);
+        if *n_in == 0 {
+            if !*has_out {
+                g.remove(&hash);
+            }
         }
     }
 
@@ -3356,11 +3613,13 @@ impl PeerHub {
     }
 
     /// Core: only one initial headers-sync peer unless the tip is within 24h.
-    /// A peer already leaving must not take the slot. `disconnect_id` used
-    /// to release it, the drain then took it again, and the session's
-    /// unregister no longer saw the row.
+    /// A peer already leaving must not take the slot: releasing it lets the
+    /// drain take it again, and the session's unregister then finds no row.
     pub fn try_start_headers_sync(&self, peer: &LivePeer, now: u64, best_header_time: u64) -> bool {
-        if peer.stop.load(Ordering::Relaxed) || peer.sync_started.load(Ordering::Relaxed) {
+        if peer.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        if peer.sync_started.load(Ordering::Relaxed) {
             return false;
         }
         if !peer.can_serve_blocks() {
@@ -3388,22 +3647,44 @@ impl PeerHub {
 
     /// Core inv-triggered extra headers-sync peer (at most one new peer per block).
     pub fn should_getheaders_for_inv(&self, peer: &LivePeer, hash: BlockHash) -> bool {
+        !matches!(
+            self.grant_inv_headers_sync(peer, hash),
+            InvHeadersGrant::Denied
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn grant_inv_headers_sync(&self, peer: &LivePeer, hash: BlockHash) -> InvHeadersGrant {
         if peer.sync_started.load(Ordering::Relaxed) {
-            return true;
+            return InvHeadersGrant::SyncPeer;
         }
         if peer.inv_asked_headers.load(Ordering::Relaxed) {
-            return false;
+            return InvHeadersGrant::Denied;
         }
-        let mut last = self
+        let mut state = self
             .last_inv_headers_sync
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if *last == Some(hash) {
-            return false;
+        if state.last.is_some_and(|(h, _)| h == hash) {
+            return InvHeadersGrant::Denied;
         }
-        *last = Some(hash);
+        state.next_id = state.next_id.wrapping_add(1);
+        let claim_id = state.next_id;
+        state.last = Some((hash, claim_id));
         peer.inv_asked_headers.store(true, Ordering::Relaxed);
-        true
+        InvHeadersGrant::PreSyncClaim(claim_id)
+    }
+
+    #[doc(hidden)]
+    pub fn release_inv_headers_sync(&self, peer: &LivePeer, hash: BlockHash, claim_id: u64) {
+        let mut state = self
+            .last_inv_headers_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.last == Some((hash, claim_id)) {
+            state.last = None;
+        }
+        peer.inv_asked_headers.store(false, Ordering::Relaxed);
     }
 
     /// End `peer`'s headers sync and release its slot. Only the caller that
@@ -3567,6 +3848,198 @@ impl PeerHub {
             .is_some()
     }
 
+    /// Apply inbound admission policy to the logical remote and local endpoints.
+    #[doc(hidden)]
+    pub fn inbound_endpoint_discouraged(&self, endpoint: &PeerEndpoint) -> bool {
+        use std::hash::BuildHasher;
+        if let Some(addr) = endpoint.net.socket_addr() {
+            if let Some(bind) = endpoint.addrbind.socket_addr() {
+                return self.inbound_discouraged(addr, bind);
+            }
+        }
+        if self.net_discouraged(endpoint.net) {
+            return true;
+        }
+        let group = self
+            .netgroup_key
+            .hash_one(DiscourageKey::from_net(endpoint.net));
+        self.discouraged_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&group)
+    }
+
+    /// Wire the manual ban list to `path` (the datadir's `banlist.json`)
+    /// and load the entries stored there. Without this the list is
+    /// in-memory only, as in tests.
+    pub fn set_ban_file(&self, path: std::path::PathBuf) {
+        let now = self.now_secs();
+        self.bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_file(path, now);
+    }
+
+    /// Add a manual ban ending at `banned_until` (unix seconds) and
+    /// disconnect every live session it matches. A ban file write failure
+    /// leaves the list unchanged and is reported to the caller.
+    /// `bare_host` is the caller's target as written without a `/`: a
+    /// bare host already covered by a banned subnet is already banned
+    /// (Core's `IsBanned(CNetAddr)`), while a slashed target is an
+    /// exact-key add even under a covering subnet. The coverage check
+    /// runs here, under the same lock as the insert, so a subnet added
+    /// concurrently cannot slip between the check and the add.
+    pub fn ban_add(
+        &self,
+        target: crate::ban::BanTarget,
+        banned_until: u64,
+        bare_host: bool,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        self.ban_add_with(target, bare_host, |_| banned_until)
+    }
+
+    /// Ban for `secs` from the moment the add takes the ban lock, so a
+    /// relative ban is never born expired while it waits on a slow
+    /// update ahead of it.
+    pub fn ban_add_relative(
+        &self,
+        target: crate::ban::BanTarget,
+        secs: u64,
+        bare_host: bool,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        self.ban_add_with(target, bare_host, |now| now.saturating_add(secs))
+    }
+
+    fn ban_add_with(
+        &self,
+        target: crate::ban::BanTarget,
+        bare_host: bool,
+        until: impl FnOnce(u64) -> u64,
+    ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
+        // The add and the live scan are one step under the ban lock:
+        // publication takes the same lock (register_handshaken_net), so
+        // a session being published while this runs is either refused
+        // there or already in the table here and disconnected below.
+        // The clock is read inside the lock, like the checks.
+        let (result, ids) = {
+            let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.now_secs();
+            if bare_host {
+                let covered = match &target {
+                    crate::ban::BanTarget::V4 { addr, .. } => {
+                        bans.is_banned_ip(std::net::IpAddr::V4(*addr), now)
+                    }
+                    crate::ban::BanTarget::V6 { addr, .. } => {
+                        bans.is_banned_ip(std::net::IpAddr::V6(*addr), now)
+                    }
+                    _ => false,
+                };
+                // A repeat of the very change whose directory sync
+                // failed is not a duplicate: it falls through to the
+                // add, which retries the write. Any other covering
+                // ban refuses here.
+                if covered && !bans.pending_retry(&target) {
+                    return Err(crate::ban::BanUpdateError::AlreadyBanned(
+                        crate::ban::AlreadyBanned,
+                    ));
+                }
+            }
+            let banned_until = until(now);
+            let result = bans.add(target, now, banned_until);
+            // The scan runs whenever the change applied: a plain
+            // success, or a directory-sync failure, which leaves the
+            // ban in force. A rolled-back write disconnects nobody.
+            // Read the clock again for the scan: the add can wait on
+            // the file write, and a ban that expired in between
+            // disconnects nobody.
+            let now = self.now_secs();
+            // A ban that is already inactive (it expires now) is listed
+            // but enforces nothing, so it disconnects nobody: admission
+            // would let the same endpoint straight back in.
+            let applied = matches!(result, Ok(_) | Err(crate::ban::BanUpdateError::Unsynced(_)));
+            let ids: Vec<u64> = if applied && banned_until > now {
+                self.live_peers()
+                    .into_iter()
+                    .filter(|p| ban_matches_session(&target, p))
+                    .map(|p| p.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (result, ids)
+        };
+        for id in ids {
+            self.disconnect_id(id);
+        }
+        result
+    }
+
+    /// Lift one manual ban. `None` when the target is not banned.
+    pub fn ban_remove(
+        &self,
+        target: crate::ban::BanTarget,
+    ) -> Result<crate::ban::RemovedBan, crate::ban::BanUpdateError> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.remove(target, now)
+    }
+
+    /// Whether `target` is the change whose directory sync failed, so
+    /// repeating it retries the write instead of failing as a
+    /// duplicate.
+    pub fn ban_pending_retry(&self, target: crate::ban::BanTarget) -> bool {
+        self.bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_retry(&target)
+    }
+
+    /// Drop every manual ban. Returns how many entries were stored.
+    pub fn ban_clear(&self) -> Result<usize, crate::ban::BanUpdateError> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.clear(now)
+    }
+
+    /// Current manual bans, oldest first, with expired entries swept,
+    /// alongside the clock sample the sweep used, so callers compute
+    /// remaining times against the same second.
+    pub fn ban_list(&self) -> (u64, Vec<crate::ban::BanEntry>) {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        (now, bans.list(now))
+    }
+
+    /// A manual ban names this peer identity (subnet or overlay).
+    pub fn net_banned(&self, net: crate::NetAddr) -> bool {
+        // The clock is read under the lock: a sample taken before
+        // waiting on a ban update could judge expiry against a second
+        // the update has already moved past.
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_net(net, now)
+    }
+
+    /// A manual ban names this inbound source address.
+    pub fn ip_banned(&self, ip: IpAddr) -> bool {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_ip(ip, now)
+    }
+
+    /// A manual ban names this inbound endpoint. The identity is
+    /// `endpoint.net`: a native I2P peer carries the placeholder
+    /// `0.0.0.0:0` in `endpoint.addr`, so the address is checked only
+    /// when it is a real one — an unspecified placeholder must not
+    /// let a ban on `0.0.0.0` refuse every I2P peer, nor let a banned
+    /// I2P destination pass as an unbanned placeholder.
+    pub fn inbound_endpoint_banned(&self, endpoint: &PeerEndpoint) -> bool {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_secs();
+        bans.is_banned_net(endpoint.net, now)
+            || (!endpoint.addr.ip().is_unspecified() && bans.is_banned_ip(endpoint.addr.ip(), now))
+    }
+
     pub fn now_secs(&self) -> u64 {
         let mock = self.mock_now.load(Ordering::Acquire);
         if mock != 0 {
@@ -3670,23 +4143,41 @@ impl PeerHub {
         inbound: bool,
         conn_type: PeerConnType,
     ) -> Arc<LivePeer> {
+        self.register_connecting_endpoint(
+            PeerEndpoint {
+                addr,
+                net,
+                addrbind: crate::NetAddr::from_socket(addrbind),
+            },
+            inbound,
+            conn_type,
+        )
+    }
+
+    /// Publish the logical endpoints before a peer starts its handshake.
+    #[doc(hidden)]
+    pub fn register_connecting_endpoint(
+        self: &Arc<Self>,
+        endpoint: PeerEndpoint,
+        inbound: bool,
+        conn_type: PeerConnType,
+    ) -> Arc<LivePeer> {
         use bitcoin::p2p::address::Address;
         use bitcoin::p2p::ServiceFlags;
+        let bind = endpoint
+            .addrbind
+            .socket_addr()
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let ver = VersionMessage {
             version: 0,
             services: ServiceFlags::NONE,
             timestamp: 0,
-            receiver: Address::new(&addr, ServiceFlags::NONE),
-            sender: Address::new(&addrbind, ServiceFlags::NONE),
+            receiver: Address::new(&endpoint.addr, ServiceFlags::NONE),
+            sender: Address::new(&bind, ServiceFlags::NONE),
             nonce: 0,
             user_agent: String::new(),
             start_height: -1,
             relay: false,
-        };
-        let endpoint = PeerEndpoint {
-            addr,
-            net,
-            addrbind,
         };
         self.register_with_id_net(
             self.next_id.fetch_add(1, Ordering::Relaxed),
@@ -3730,7 +4221,7 @@ impl PeerHub {
             PeerEndpoint {
                 addr,
                 net,
-                addrbind,
+                addrbind: crate::NetAddr::from_socket(addrbind),
             },
             ver,
             inbound,
@@ -3756,7 +4247,7 @@ impl PeerHub {
             PeerEndpoint {
                 addr,
                 net: crate::NetAddr::from_socket(addr),
-                addrbind,
+                addrbind: crate::NetAddr::from_socket(addrbind),
             },
             ver,
             inbound,
@@ -3779,6 +4270,12 @@ impl PeerHub {
     /// same id. It keeps `from`'s `conntime`, negotiated flags and socket
     /// counters, and is complete before it is in the table, so no reader
     /// sees it half set.
+    ///
+    /// `None` when a manual ban names the endpoint: the ban check and
+    /// the row swap are one step under the ban lock, and `ban_add`
+    /// scans the live table under the same lock, so a ban added at any
+    /// moment either refuses this publication or sees the published
+    /// row and disconnects it. The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
         from: &LivePeer,
@@ -3786,7 +4283,25 @@ impl PeerHub {
         ver: &VersionMessage,
         conn_type: PeerConnType,
         wire: crate::v2::WireBytes,
-    ) -> Arc<LivePeer> {
+    ) -> Option<Arc<LivePeer>> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        // The clock is read under the lock, as in the ban checks: a
+        // sample taken before waiting on a ban update could refuse a
+        // ban that has since expired.
+        let now = self.now_secs();
+        if bans.is_banned_net(endpoint.net, now) {
+            return None;
+        }
+        // A session dialed by a hostname the node resolved itself
+        // carries the resolved address in `endpoint.addr`: an IP ban
+        // on that address refuses publication too. A proxy-resolved
+        // name carries the unspecified placeholder and is not matched.
+        if matches!(endpoint.net, crate::NetAddr::Name { .. })
+            && !endpoint.addr.ip().is_unspecified()
+            && bans.is_banned_ip(endpoint.addr.ip(), now)
+        {
+            return None;
+        }
         let peer = self.new_live(from.id, endpoint, ver, from.inbound, conn_type);
         peer.conntime
             .store(from.conntime.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -3811,7 +4326,7 @@ impl PeerHub {
         peer.attach_wire(wire);
         peer.mark_handshake_complete();
         self.unregister(from.id);
-        self.insert_live(peer)
+        Some(self.insert_live(peer))
     }
 
     fn new_live(
@@ -3883,7 +4398,7 @@ impl PeerHub {
             addr_rate_limited: AtomicU64::new(0),
             connected_at: AtomicU64::new(connected_at),
             conntime: AtomicU64::new(connected_at),
-            netgroup: crate::eviction::eviction_netgroup(endpoint.addr),
+            netgroup: crate::netgroup::netgroup_net(endpoint.net, None),
             inv_gen_floor: AtomicU64::new(0),
             writer_abort: Mutex::new(None),
             tcp_shutdown: Mutex::new(None),
@@ -3989,7 +4504,10 @@ impl PeerHub {
     /// Re-advertise BIP133 feefilter after IBD/minrelay change (skip block-relay / forcerelay).
     pub fn queue_feefilter_all(&self, sat_kvb: i64) {
         for s in self.live_peers() {
-            if s.conn_type == PeerConnType::BlockRelay || s.session_forcerelay() {
+            if s.conn_type == PeerConnType::BlockRelay {
+                continue;
+            }
+            if s.session_forcerelay() {
                 continue;
             }
             if let Some(tx) = s.writer() {
@@ -4292,7 +4810,12 @@ impl PeerHub {
             return Ok(());
         }
         let pinned = *self.trust_addr.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned.is_some_and(|addr| spec.parse::<crate::NetAddr>().ok() == Some(addr)) {
+        if pinned.is_some_and(|addr| {
+            ensure_host_port(spec, None)
+                .ok()
+                .and_then(|spec| spec.parse::<crate::NetAddr>().ok())
+                == Some(addr)
+        }) {
             return Ok(());
         }
         Err(format!("trust-peer allows only {label}"))
@@ -4517,7 +5040,7 @@ impl PeerHub {
     pub fn is_target_live(&self, target: &DialTarget) -> bool {
         let peers = self.snapshot();
         match target {
-            DialTarget::Socket(addr) => peers.iter().any(|p| p.addr == *addr),
+            DialTarget::Socket(addr) => peers.iter().any(|p| p.net.socket_addr() == Some(*addr)),
             DialTarget::Domain { .. } => target
                 .known_net_addr()
                 .is_some_and(|net| peers.iter().any(|p| p.net == net)),
@@ -4770,6 +5293,144 @@ impl PeerHub {
         nets
     }
 
+    /// Persistent deadlines, sampled by tip-follow's ordinary refill wake.
+    /// A due probe is paced even when no eligible network can be attempted.
+    #[doc(hidden)]
+    pub fn outbound_maintenance_due(&self) -> OutboundMaintenanceDue {
+        let now = self.now_secs();
+        let mut state = self
+            .outbound_maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let probe = state.next_probe.is_some_and(|due| now >= due);
+        let prune = state.next_prune.is_some_and(|due| now >= due);
+        if probe || state.next_probe.is_none() {
+            state.next_probe = Some(next_network_probe(now));
+        }
+        if prune || state.next_prune.is_none() {
+            state.next_prune = Some(now.saturating_add(OUTBOUND_SURPLUS_PRUNE_SECS));
+        }
+        OutboundMaintenanceDue { probe, prune }
+    }
+
+    /// Prune only a successful automatic surplus. Sole full/manual network
+    /// representatives and active headers requests are protected. The least
+    /// useful candidate must be older than 30s and have no blocks in flight;
+    /// otherwise this pass defers rather than selecting another victim.
+    pub fn evict_extra_full_relay(&self, target: usize) -> Option<u64> {
+        if self.is_noban() {
+            return None;
+        }
+        let rows: Vec<_> = self
+            .live_peers()
+            .into_iter()
+            .filter(|p| !p.inbound && !p.stop.load(Ordering::Relaxed))
+            .collect();
+        let full: Vec<_> = rows
+            .iter()
+            .filter(|p| p.conn_type == PeerConnType::OutboundFullRelay && p.handshake_complete())
+            .collect();
+        if full.len() <= target {
+            return None;
+        }
+        let mut represented = HashMap::new();
+        for p in &rows {
+            if matches!(
+                p.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::Manual
+            ) {
+                *represented
+                    .entry(crate::OnlyNet::of(p.net))
+                    .or_insert(0usize) += 1;
+            }
+        }
+        let victim = full
+            .into_iter()
+            .filter(|p| {
+                !p.is_awaiting_headers()
+                    && represented
+                        .get(&crate::OnlyNet::of(p.net))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+            })
+            .min_by_key(|p| {
+                (
+                    p.last_block_announcement.load(Ordering::Relaxed),
+                    std::cmp::Reverse(p.id),
+                )
+            })?;
+        let now = self.now_secs();
+        if now.saturating_sub(victim.conntime.load(Ordering::Relaxed))
+            <= OUTBOUND_SURPLUS_MIN_AGE_SECS
+            || !victim
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !victim
+                .block_download
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .is_empty()
+        {
+            return None;
+        }
+        self.disconnect_id(victim.id).then_some(victim.id)
+    }
+
+    /// One capacity view across the dial-to-session handoff. The live table
+    /// stays read-locked while pending dials are captured, so a connection
+    /// cannot register and release its dial guard between the two reads.
+    pub fn outbound_slots(&self) -> OutboundSlots {
+        let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let dials = self
+            .dials_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut slots = OutboundSlots::default();
+        for peer in live.values() {
+            if !slots.busy.contains(&peer.net) {
+                slots.busy.push(peer.net);
+            }
+            if matches!(
+                peer.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::BlockRelay | PeerConnType::Manual
+            ) {
+                slots.groups.push(peer.net);
+            }
+            if peer.inbound {
+                continue;
+            }
+            if peer.conn_type == PeerConnType::OutboundFullRelay {
+                slots.live += 1;
+                if peer.handshake_complete() && !peer.stop.load(Ordering::Relaxed) {
+                    slots.successful += 1;
+                }
+            }
+            if matches!(
+                peer.conn_type,
+                PeerConnType::OutboundFullRelay | PeerConnType::Manual
+            ) && !peer.stop.load(Ordering::Relaxed)
+            {
+                slots.represented.push(peer.net);
+            }
+        }
+        slots.pending = dials
+            .values()
+            .filter(|dial| !slots.busy.contains(&dial.net))
+            .count();
+        for dial in dials.values() {
+            if !slots.busy.contains(&dial.net) {
+                slots.busy.push(dial.net);
+            }
+            slots.groups.push(dial.net);
+            slots.represented.push(dial.net);
+        }
+        slots
+    }
+
     /// Overlay identity of live outbound full-relay peers (exclude for redial).
     pub fn live_outbound_full_relay_nets(&self) -> Vec<crate::NetAddr> {
         let mut rows: Vec<(u64, crate::NetAddr)> = self
@@ -4853,11 +5514,14 @@ impl PeerHub {
         let Some(id) = crate::eviction::select_inbound_eviction(cands) else {
             return false;
         };
-        if let Some(p) = self
-            .get(id)
-            .filter(|p| p.net.socket_addr().is_none() || self.onion_bind() != Some(p.addrbind))
-        {
-            self.note_slot_evict(crate::netgroup::slot_pause_group(p.addr));
+        if let Some(p) = self.get(id).filter(|p| {
+            p.net.socket_addr().is_none() || self.onion_bind() != p.addrbind.socket_addr()
+        }) {
+            let group = p.net.socket_addr().map_or_else(
+                || self.netgroup_key.hash_one(DiscourageKey::from_net(p.net)),
+                crate::netgroup::slot_pause_group,
+            );
+            self.note_slot_evict(group);
         }
         rbitcoin_log::info!("p2p: evict inbound peer={id} ({why})");
         self.disconnect_id(id)
@@ -4948,6 +5612,14 @@ pub fn ensure_host_port(node: &str, default_port: Option<u16>) -> Result<String,
         if !host.is_empty() && !host.starts_with('[') && port_s.parse::<u16>().is_ok() {
             return Ok(node.to_string());
         }
+    }
+    // Core chooses I2P's port before applying the Bitcoin network default.
+    let with_i2p_port = format!("{node}:0");
+    if matches!(
+        parse_peer_net(&with_i2p_port),
+        Ok(crate::NetAddr::I2p { .. })
+    ) {
+        return Ok(with_i2p_port);
     }
     let port = default_port.ok_or_else(|| format!("bad peer address {node}"))?;
     if node.is_empty() || node.contains(char::is_whitespace) {

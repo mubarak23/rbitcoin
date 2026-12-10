@@ -369,8 +369,9 @@ impl NetPermTable {
         self.flags_for_matched(ip, inbound, bind, true)
     }
 
-    /// `apply_whitelist` is false for an inbound whose TCP address is the
-    /// Tor or I2P forwarder. Bind grants can match configured listeners.
+    /// `apply_whitelist` is false for an inbound whose TCP address is a
+    /// Tor forwarder. Bind grants can match configured listeners. Native
+    /// I2P permissions use the logical destination instead of a TCP source.
     pub fn flags_for_matched(
         &self,
         ip: IpAddr,

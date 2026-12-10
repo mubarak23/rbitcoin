@@ -13,6 +13,7 @@ use bitcoin::{Amount, Block, OutPoint, Sequence, Transaction, TxIn, TxOut, Witne
 
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
+use crate::tx_precompute::txid;
 use rbitcoin_primitives::bytes;
 
 /// BIP325 magic prefix inside the witness commitment push.
@@ -306,47 +307,17 @@ pub fn read_witness_stack(rdr: &mut &[u8]) -> Result<Witness, ConsensusError> {
     Ok(Witness::from_slice(&refs))
 }
 
-/// An odd leaf count is at least one. An even count is not duplicated.
-struct OddLeafCount<'a>(&'a [[u8; 32]]);
-
-impl<'a> OddLeafCount<'a> {
-    fn new(leaves: &'a [[u8; 32]]) -> Option<Self> {
-        if leaves.len() % 2 == 1 {
-            Some(Self(leaves))
-        } else {
-            None
-        }
-    }
-
-    fn last(self) -> [u8; 32] {
-        self.0[self.0.len() - 1]
-    }
-}
-
 #[doc(hidden)]
 pub fn modified_merkle_root(
     modified_cb: &Transaction,
     block: &Block,
 ) -> Result<bitcoin::TxMerkleNode, ConsensusError> {
     let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(block.txdata.len());
-    leaves.push(modified_cb.compute_txid().to_byte_array());
-    for tx in block.txdata.iter().skip(1) {
-        leaves.push(tx.compute_txid().to_byte_array());
-    }
-    while leaves.len() > 1 {
-        if let Some(odd) = OddLeafCount::new(&leaves) {
-            leaves.push(odd.last());
-        }
-        let mut next = Vec::with_capacity(leaves.len() / 2);
-        for pair in leaves.chunks(2) {
-            let mut buf = [0u8; 64];
-            buf[..32].copy_from_slice(&pair[0]);
-            buf[32..].copy_from_slice(&pair[1]);
-            next.push(*sha256d::Hash::hash(&buf).as_byte_array());
-        }
-        leaves = next;
-    }
-    Ok(bitcoin::TxMerkleNode::from_byte_array(leaves[0]))
+    leaves.push(txid(modified_cb));
+    leaves.extend(block.txdata.iter().skip(1).map(txid));
+    Ok(bitcoin::TxMerkleNode::from_byte_array(
+        rbitcoin_primitives::merkle_root_from_txids(&leaves),
+    ))
 }
 
 #[doc(hidden)]

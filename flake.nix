@@ -5,7 +5,7 @@
   # Advance deliberately with `nix flake update` every ~6 months or near channel EOL —
   # not daily. Exact rev is frozen in flake.lock (never floating import <nixpkgs> {}).
   # See docs/reproducible-builds.md § pin policy.
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   # Layered cargo builds: deps derivation + app derivation (faster rebuilds).
   # Crane ≥0.23 targets modern nixpkgs; keep in lockstep with the channel bump.
   inputs.crane.url = "github:ipetkov/crane/v0.24.0";
@@ -108,9 +108,9 @@
               cargo
               rustfmt
               clippy
-              # Match rustc's LLVM major (nixos-26.05 → rustc 1.95 → LLVM 21).
+              # Match rustc's LLVM major (nixos-26.11 → rustc 1.99 → LLVM 23).
               llvmPackages.bintools
-              llvmPackages.llvm
+              llvmPackages_23.llvm
               cargo-llvm-cov
               ast-grep
               pkg-config
@@ -120,8 +120,8 @@
             # Dev shell still denies warnings; release package uses its own RUSTFLAGS.
             RUSTFLAGS = "-Dwarnings";
             shellHook = ''
-              export LLVM_COV="${pkgs.llvmPackages.llvm}/bin/llvm-cov"
-              export LLVM_PROFDATA="${pkgs.llvmPackages.llvm}/bin/llvm-profdata"
+              export LLVM_COV="${pkgs.llvmPackages_23.llvm}/bin/llvm-cov"
+              export LLVM_PROFDATA="${pkgs.llvmPackages_23.llvm}/bin/llvm-profdata"
               # Host gnu debug (fmt/clippy/test). Coverage → target/cov; musl → nix/crane.
               # Default is $PWD/target/dev, one directory per worktree. Set
               # CARGO_TARGET_DIR only to a private directory this shell alone owns.
@@ -142,7 +142,7 @@
               rustfmt
               clippy
               llvmPackages.bintools
-              llvmPackages.llvm
+              llvmPackages_23.llvm
               pkg-config
               cmake
               python3

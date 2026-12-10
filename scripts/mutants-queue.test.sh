@@ -780,9 +780,8 @@ assert_ok "query mutants feature is the optional dep" \
 assert_ok "csv mask adds the type bit" \
   grep -q '0x0000_ffff_u32.wrapping_add(type_bit)' \
   "$ROOT/crates/rbitcoin-consensus/src/script/interpreter.rs"
-assert_ok "parent stamp skip is behind the mutants feature" \
-  grep -q 'cfg_attr(feature = "mutants", mutants::skip)' \
-  "$ROOT/crates/rbitcoin-query/src/stamp.rs"
+assert_ok "crates do not mark mutants::skip" \
+  bash -c '! grep -R -n --include="*.rs" "mutants::skip" "$1"/crates' _ "$ROOT"
 assert_ok "nightly list builds the mutants feature" \
   grep -q -- '--features mutants --workspace' "$NIGHTLY"
 assert_ok "mutants.toml enables the mutants feature" \

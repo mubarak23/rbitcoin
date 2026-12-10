@@ -1,3 +1,3 @@
-// 0x51 is a comment.
-const S: &str = "0x51";
-const C: char = '\x51';
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+// 0x9E37_79B9_7F4A_7C15 is a comment.
+const T: &str = "0x9E37_79B9_7F4A_7C15";

@@ -114,15 +114,21 @@ counts as one. The count skips `#[cfg(test)]` items, `tests/`,
 and a call broken onto the previous line. A later method on that value
 still counts. `.expect(reason)` is not counted.
 
-Production `0x` integer literals are frozen the same way in
-[`lint/hex-baseline.txt`](../lint/hex-baseline.txt).
-`./scripts/hex-ratchet.sh` fails when a file grows, when a new file
-gains one, and when a cleanup leaves the old count in place. Each
-literal counts as one, including `0x207f_ffff`. Comments, strings, and
-char literals do not count. The skip list matches the unwrap ratchet.
-A new opcode byte belongs in `script_opcode.rs`; that file's line moves
-with the constant. Any other new literal is a baseline edit in the
-same commit.
+A production `0x` literal is frozen only when a name already holds its
+value: an integer `const NAME: <int> = 0x...;` somewhere in production
+code. [`lint/hex-baseline.txt`](../lint/hex-baseline.txt) is the per-file
+count of those uses, and `./scripts/hex-ratchet.sh` fails, naming the
+constant, when a file grows, when a new file gains one, and when a cleanup
+leaves the old count in place. Write the name instead. Widen its visibility
+when another crate needs it, or move it to a crate both reach (often
+`rbitcoin-primitives`) when the using crate cannot depend on the defining one. A hex literal no constant names is
+fine: hex is how Bitcoin writes bits, masks, and wire bytes, so do not
+respell one as `u8::MAX` or decimal to dodge a count. Byte-wide values do
+not count, because an opcode, a DER sign bit, a pubkey prefix, and a hash
+byte share them. A new opcode byte still belongs in `script_opcode.rs`,
+and a reviewer asks for `OP_*` where a walk compares an opcode. Whole-byte
+all-ones masks do not count (`u32::MAX` names them), and neither does a
+named `const` or `static` definition (a `const _` assertion counts as a use). The skip list matches the unwrap ratchet.
 
 Raw store and mempool page writes are frozen per file and per token in
 [`lint/page-write-baseline.txt`](../lint/page-write-baseline.txt).
@@ -140,22 +146,37 @@ the baseline.
 `write_all` counts in both crates: the store's frozen sites write a
 whole new file or a temp, or replay a synced ahead image at open. `write_at`,
 `write_at_pwrite`, `write_uncommitted`, `pwrite_all`, `persist_hwm`,
-`persist_logical_len`, `write_trailer`, and `zero_range` are the
-`TableFile` write door: they go through the armed-page check and are not
+`persist_logical_len`, and `write_trailer` are the `TableFile` write
+door: they go through the armed-page check and are not
 counted. `handle_pwrite_all` does not match inside `pwrite_all`.
 The scan is `crates/rbitcoin-store/src` and `crates/rbitcoin-mempool/src`,
 with the same `#[cfg(test)]` skip as the unwrap ratchet. A new write of
 a live page that already holds committed bytes goes through `page_guard`.
 The calls that still bypass the door are the baseline. `page_guard`
-(`append_past_end` and image restore) is the protocol bypass on that list. A baseline edit belongs in the commit
+(image restore) is the protocol bypass on that list. A baseline edit belongs in the commit
 that adds or removes the call.
 
-**Goal:** no `[workspace.lints.clippy]` `= "allow"`. A lint that is wrong
-for one item is `#[allow(clippy::lint)]` on **that item**, with a one-line
-reason (Core-faithful opcode loop, wire layout, dispatch bag,
-`result_large_err` on a public error enum, …). Do not add a new workspace
-or crate-wide allow. Do not peel **R-10**, flatten an io_uring machine, or
-split `interpreter.rs` to silence a lint.
+**Goal:** no `[workspace.lints.clippy]` `= "allow"`, except the two below.
+A lint that is wrong for one item is `#[allow(clippy::lint)]` on **that
+item**, with a one-line reason (Core-faithful opcode loop, wire layout,
+dispatch bag, `result_large_err` on a public error enum, …). Do not add a
+new workspace or crate-wide allow. Do not peel **R-10**, flatten an
+io_uring machine, or split `interpreter.rs` to silence a lint.
+
+`collapsible_if` and `if_same_then_else` are workspace `allow`. Those
+lints only ask to join two `if`s into `&&` or `||`. cargo-mutants swaps
+those operators, and [`TESTING.md`](../TESTING.md) kills that miss by
+keeping the `if`s apart. Do not add a site allow for either lint.
+A production `&&` or `||` stays when the two operands can differ in a
+state production reaches. Swapping the operator then changes the
+outcome. The operator to split is the one where only both-true and
+both-false are reachable, so `&&` and `||` have the same outcome and
+cargo-mutants cannot show the swap. Split that one into separate `if`s.
+Deleting either `if` has to change a result the suite sees
+([`TESTING.md`](../TESTING.md)). Identical source text (`a && a`) is
+not that test. A source count cannot see which pairs production can
+reach, so `qc` does not fail on a new `&&` or `||`. Do not turn the
+split into an ast-grep style ban ([`quality.md`](./quality.md)).
 
 Complexity still drops because the types got better, not because clippy
 denied a Core-faithful loop. That is a **site** allow on that function, not
@@ -165,11 +186,10 @@ Suite roots (`tests/suite.rs`) carry no `#![allow(...)]` either: the test
 tree is linted like `src/`. Suite visibility and test-hook gating:
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) principle 11.
 
-The workspace allow list is empty. `cognitive_complexity` is workspace
-`warn` (nursery opt-in). A leftover Core-faithful loop or dense surface
-test is a **site** allow — do not peel **R-10**, flatten io_uring, or
-split `interpreter.rs` to silence it. Do not turn ast-grep into a second
-clippy ([`quality.md`](./quality.md) Won't-fix).
+`cognitive_complexity` is workspace `warn` (nursery opt-in). A leftover
+Core-faithful loop or dense surface test is a **site** allow — do not peel
+**R-10**, flatten io_uring, or split `interpreter.rs` to silence it. Do
+not turn ast-grep into a second clippy ([`quality.md`](./quality.md) Won't-fix).
 
 ---
 

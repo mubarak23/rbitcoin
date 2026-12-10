@@ -629,7 +629,7 @@ pub fn connect_script_block(
 /// same create cap as open history. With the cap off it returns the window.
 #[tokio::test]
 async fn from_height_window_obeys_the_create_cap() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -717,7 +717,6 @@ async fn from_height_window_obeys_the_create_cap() {
     assert!(hashes.contains(&spend_hex.as_str()), "{hashes:?}");
     assert!(!hashes.contains(&old_hex.as_str()), "{hashes:?}");
     assert_eq!(hashes.len(), 2, "{hashes:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `blockchain.scripthash.subscribe` keeps a hash only after its status is
@@ -726,7 +725,7 @@ async fn from_height_window_obeys_the_create_cap() {
 /// client sees that through `unsubscribe`.
 #[tokio::test]
 async fn refused_scripthash_subscribe_is_not_kept() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -804,14 +803,13 @@ async fn refused_scripthash_subscribe_is_not_kept() {
         );
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A later spend of a different output of a payment is not this script's
 /// history. The output that does pay the script still is.
 #[tokio::test]
 async fn from_height_ignores_a_spend_of_another_output() {
-    let (dir, q) = tmp_store();
+    let (_dir, q) = tmp_store();
     let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
@@ -880,7 +878,6 @@ async fn from_height_ignores_a_spend_of_another_output() {
     assert!(mine.iter().any(|h| h == &tip_hex), "{mine:?}");
     assert!(!mine.iter().any(|h| h == &foreign_hex), "{mine:?}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Regtest store whose OP_TRUE script has several creates (the heavy one in
@@ -936,7 +933,6 @@ pub async fn electrum_sh_join() {
     listunspent_skips_unused(&q, &hub, &coinbase_txids[0]).await;
     fee_histogram_is_sat_per_vbyte_by_bin(&q, &hub).await;
     tip_push_two_clients_and_late(Arc::clone(&q), Some(hub)).await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A spend stays unconfirmed for wallets until the visible scripthash height
@@ -1239,7 +1235,6 @@ async fn unconfirmed_until_sh_visible() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pooled `OP_RETURN` output is never a coin. listunspent, the
@@ -1300,7 +1295,6 @@ async fn pooled_unspendable_output_is_not_unspent() {
     assert_eq!(stats.tx_count, 1);
     assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A heavy join waiting for the node's one heavy turn holds neither a
@@ -1315,7 +1309,7 @@ fn heavy_turn_wait_holds_no_thread_or_permit() {
         .enable_all()
         .build()
         .expect("runtime");
-    let (dir, q, _) = sh_join_store();
+    let (_dir, q, _) = sh_join_store();
     q.set_api_read_budget(1);
     q.set_heavy_sh_creates(1);
     q.set_max_sh_creates(0);
@@ -1381,5 +1375,4 @@ fn heavy_turn_wait_holds_no_thread_or_permit() {
         );
         handle.shutdown().await;
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }

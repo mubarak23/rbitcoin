@@ -52,9 +52,9 @@ fn overlay_and_socks_connects_outlast_a_direct_one() {
     assert_eq!(proxied.connect_timeout(ip, base), socks);
     assert_eq!(onion_only.connect_timeout(onion, base), socks);
     assert_eq!(proxied.connect_timeout(onion, base), socks);
-    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(90));
-    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(90));
-    let long = Duration::from_secs(120);
+    assert_eq!(direct.connect_timeout(i2p, base), Duration::from_secs(420));
+    assert_eq!(proxied.connect_timeout(i2p, base), Duration::from_secs(420));
+    let long = Duration::from_secs(600);
     assert_eq!(proxied.connect_timeout(ip, long), long);
     assert_eq!(proxied.connect_timeout(i2p, long), long);
     let lowered = proxied.with_connect_floor(Duration::from_secs(2));
@@ -78,6 +78,7 @@ fn dummy_slot(id: usize, a: SocketAddr, alive: bool) -> PeerSlot {
         .unwrap()
         .spawn(async {});
     PeerSlot {
+        rpc_id: None,
         id,
         addr: a,
         net: rbitcoin_net::NetAddr::from_socket(a),
@@ -492,6 +493,62 @@ fn classify_dial_err_network_vs_incompatible() {
     assert_eq!(
         classify_dial_err(&NetError::Protocol("misbehavior")),
         DialFailKind::Network
+    );
+    assert_eq!(
+        classify_dial_err(&NetError::Protocol("banned")),
+        DialFailKind::Banned
+    );
+}
+
+#[test]
+fn banned_dial_refusal_leaves_no_cooldown_strike_or_failure_flag() {
+    let mut book = AddrMan::new();
+    let mut cooldown = HashMap::new();
+    let mut strikes = HashMap::new();
+    let now = Instant::now();
+    let target = rbitcoin_net::NetAddr::from_socket(addr(21));
+    apply_dial_result(
+        &mut book,
+        &DialBatchResult {
+            slots: vec![],
+            failed: vec![(target, DialFailKind::Banned)],
+            attempted: vec![target],
+        },
+        &mut cooldown,
+        &mut strikes,
+        now,
+    );
+    assert!(cooldown.is_empty(), "a policy refusal sets no cooldown");
+    assert!(strikes.is_empty(), "a policy refusal adds no strike");
+    assert!(
+        !book.connect_failed(target),
+        "a policy refusal is not a connect failure"
+    );
+    assert!(
+        book.last_attempt_of(target).is_none(),
+        "a policy refusal leaves no attempt timestamp"
+    );
+}
+
+#[test]
+fn a_banned_address_is_not_a_replacement() {
+    let now = Instant::now();
+    let mut book = AddrMan::new();
+    let spare = rbitcoin_net::NetAddr::from_socket(addr(33));
+    book.add_addr(spare);
+    let cooldown = HashMap::new();
+    assert!(replacement_available(&book, &[], None, &cooldown, now));
+    let hub = rbitcoin_net::peers::PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.ban_add(
+        rbitcoin_net::ban::parse_ban_target(&addr(33).ip().to_string()).unwrap(),
+        1_700_100_000,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !replacement_available(&book, &[], Some(&hub), &cooldown, now),
+        "the only candidate is banned, so no peer may be dropped for it"
     );
 }
 
@@ -1004,6 +1061,7 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1016,7 +1074,7 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
         8,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         Some(0),
@@ -1030,6 +1088,57 @@ fn dial_batch_exempts_connect_targets_from_the_group_rule() {
     ));
     assert!(r.slots.is_empty() && r.failed.is_empty());
     assert_eq!(r.attempted, vec![pinned[0], pinned[1], routable(45, 2, 1)]);
+}
+
+/// A banned book row is excluded before selection: refused at dial
+/// time it would still spend its netgroup in every batch while its
+/// rank is unchanged. Cancelled before any connect, like above;
+/// `attempted` is the pick.
+#[test]
+fn dial_batch_skips_banned_book_rows_at_selection() {
+    let banned = routable(45, 3, 1);
+    let eligible = routable(45, 4, 1);
+    let mut book = AddrMan::new();
+    book.add_addr(banned);
+    book.add_addr(eligible);
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    hub.ban_add(
+        rbitcoin_net::ban::parse_ban_target("45.3.0.1").unwrap(),
+        1_700_003_600,
+        true,
+    )
+    .unwrap();
+    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sinks = PeerEventSinks {
+        rpc_id: None,
+        body: body_tx,
+        ctrl: ctrl_tx,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = rt.block_on(dial_batch(
+        &book,
+        2,
+        HashSet::new(),
+        &[],
+        &[],
+        Magic::REGTEST,
+        addr(1),
+        Some(0),
+        sinks,
+        Duration::from_millis(50),
+        Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        rbitcoin_net::socks::Dialer::Direct,
+        &rbitcoin_consensus::NodeClock::new(),
+        Some(hub),
+        &[],
+    ));
+    assert!(r.slots.is_empty() && r.failed.is_empty());
+    assert_eq!(r.attempted, vec![eligible]);
 }
 
 /// A relative-slow kick needs a replacement the redial will dial: a free
@@ -1094,6 +1203,7 @@ fn dial_batch_empty_count_or_book() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1106,7 +1216,7 @@ fn dial_batch_empty_count_or_book() {
         0,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         Some(0),
@@ -1124,7 +1234,7 @@ fn dial_batch_empty_count_or_book() {
         4,
         HashSet::new(),
         &[],
-        false,
+        &[],
         Magic::REGTEST,
         addr(1),
         None,
@@ -1156,6 +1266,7 @@ async fn ibd_dial_refuses_a_discouraged_net() {
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1181,6 +1292,58 @@ async fn ibd_dial_refuses_a_discouraged_net() {
     assert!(
         matches!(err, NetError::Protocol("discouraged")),
         "IBD dialed a discouraged onion on another port, got {err}"
+    );
+}
+
+/// Manual bans apply to IBD dials too, not just the generic connect path.
+#[tokio::test]
+async fn ibd_dial_refuses_a_banned_net() {
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_700_000_000);
+    let name = format!(
+        "{}.onion",
+        rbitcoin_net::netaddr::encode_onion_name(&[5; 32])
+    );
+    peers
+        .ban_add(
+            rbitcoin_net::parse_ban_target(&name).unwrap(),
+            1_700_100_000,
+            false,
+        )
+        .unwrap();
+    let other_port = rbitcoin_net::NetAddr::Onion {
+        pk: [5; 32],
+        port: 9735,
+    };
+    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sinks = PeerEventSinks {
+        rpc_id: None,
+        body: body_tx,
+        ctrl: ctrl_tx,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_millis(200),
+        rbitcoin_ibd::ibd::peer_io::spawn_peer(
+            1,
+            other_port,
+            Magic::REGTEST,
+            addr(1),
+            Some(0),
+            sinks,
+            rbitcoin_net::socks::Dialer::Direct,
+            Some(peers),
+            rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        ),
+    )
+    .await;
+    let err = match result.expect("a refused IBD dial returns before the connect") {
+        Err(e) => e,
+        Ok(_) => panic!("IBD dial connected to a banned onion"),
+    };
+    assert!(
+        matches!(err, NetError::Protocol("banned")),
+        "IBD dialed a banned onion on another port, got {err}"
     );
 }
 
@@ -1211,7 +1374,7 @@ fn alive_dial_addrs_counts_hub_outbound_sessions() {
     book.add_addr(routable(45, 1, 2));
     book.add_addr(routable(46, 1, 2));
     assert_eq!(
-        book.take_dial_candidates_net(2, &HashSet::new(), &occupied, false),
+        book.take_dial_candidates_net(2, &HashSet::new(), &occupied, &[]),
         vec![routable(46, 1, 2)]
     );
 }
@@ -1836,7 +1999,7 @@ fn disconnect_stalled_releases_and_cools_addr() {
 
 #[test]
 fn request_headers_no_alive_returns_false() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
     let mut seq = 0u32;
     let mut dead = dummy_slot(1, addr(1), false);
     dead.alive = false;
@@ -1844,7 +2007,6 @@ fn request_headers_no_alive_returns_false() {
     // Locator alone (empty work tips + no tip) still returns genesis zero.
     let loc = ibd_header_locator(&hub, &[], &[], &[]);
     assert!(!loc.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A sent `getheaders` opens one exemption for the reply that answers it.
@@ -1885,7 +2047,7 @@ fn a_closed_command_channel_does_not_open_a_reply_exemption() {
 /// The protocol maximum drops the lowest heights. A hash named twice counts once.
 #[test]
 fn the_locator_cap_keeps_the_refill_and_the_highest_hashes() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-loc-cap");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-loc-cap");
     let max = rbitcoin_net::codec::MAX_LOCATOR_SZ as u32;
     let at = |height: u32| {
         let mut bytes = [0u8; 32];
@@ -1901,7 +2063,6 @@ fn the_locator_cap_keeps_the_refill_and_the_highest_hashes() {
     assert_eq!(loc[1], at(max + 5));
     assert_eq!(loc[2], at(max + 4));
     assert_eq!(loc.last().copied(), Some(at(7)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// median / pick edge matrix + mature-sample early exits + relative-slow early exits.
@@ -2293,4 +2454,245 @@ fn kick_cooldown_escalates_on_repeat_strikes() {
         t0 + STALL_ADDR_COOLDOWN_3 + Duration::from_secs(1),
     );
     assert!(!cooldown.contains_key(&a));
+}
+
+#[test]
+fn full_outbound_slots_excludes_reported_sessions() {
+    let unreported = dummy_slot(1, addr(1), true);
+    let mut reported = dummy_slot(2, addr(2), true);
+    reported.rpc_id = Some(42);
+    let mut manual = dummy_slot(3, addr(3), true);
+    manual.conn_type = PeerConnType::Manual;
+    let dead = dummy_slot(4, addr(4), false);
+    assert_eq!(
+        rbitcoin_ibd::ibd::full_outbound_slots(&[unreported, reported, manual, dead]),
+        1,
+        "IBD publishes only full-relay sessions that the live peer table does not already count"
+    );
+}
+
+/// A manual ban must disconnect a live IBD session, not only refuse
+/// new dials: the sweep drops exactly the slots the ban names and
+/// releases their block requests, like a disconnect, so the hashes
+/// reopen for densify instead of staying in `inflight`.
+#[test]
+fn drop_banned_slots_removes_only_banned() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    let target = rbitcoin_net::ban::parse_ban_target(&addr(1).ip().to_string()).unwrap();
+    hub.ban_add(target, 1_700_100_000, false).unwrap();
+    let mut banned = dummy_slot(1, addr(1), true);
+    let sole = BlockHash::from_byte_array([7u8; 32]);
+    banned.in_flight.insert(sole);
+    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(
+        vec![banned, dummy_slot(2, addr(2), true)],
+        None,
+        None,
+    );
+    st.inflight
+        .insert(sole, rbitcoin_ibd::ibd::state::InflightReq::new(1));
+    st.body.mark_pending(sole);
+    st.record_height(sole, 5);
+    st.densify_scan_lo = 9;
+    st.densify_ready_through = 9;
+    st.header_walk.walk.peer = Some(1);
+    st.header_walk.walk.at = Some(std::time::Instant::now());
+    st.perms = Some(hub);
+    drop_banned_slots(&mut st);
+    assert_eq!(
+        st.header_walk.walk.peer, None,
+        "the header lane no longer names the banned peer"
+    );
+    assert_eq!(st.slots.len(), 1);
+    assert_eq!(st.slots[0].net, rbitcoin_net::NetAddr::from_socket(addr(2)));
+    assert!(
+        st.inflight.is_empty(),
+        "the banned peer's request is released"
+    );
+    assert!(st.body.is_missing(&sole));
+    assert_eq!(
+        st.densify_scan_lo, 5,
+        "the freed height reopens for densify"
+    );
+    assert_eq!(st.densify_ready_through, 5);
+    // No hub wired: the sweep is a no-op.
+    st.perms = None;
+    drop_banned_slots(&mut st);
+    assert_eq!(st.slots.len(), 1);
+}
+
+/// The check the sync loop runs before installing a dial result: a
+/// ban that landed while the dial was in flight keeps the slot out.
+/// It matches the ban list the same way the sweep does, and an expired
+/// ban or no hub wired lets the result in.
+#[test]
+fn dial_result_banned_follows_the_ban_list() {
+    let hub = PeerHub::new();
+    hub.set_mock_now(1_700_000_000);
+    let net = rbitcoin_net::NetAddr::from_socket(addr(1));
+    assert!(!dial_result_banned(None, net));
+    assert!(!dial_result_banned(Some(&hub), net));
+    let target = rbitcoin_net::ban::parse_ban_target(&addr(1).ip().to_string()).unwrap();
+    hub.ban_add(target, 1_700_100_000, false).unwrap();
+    assert!(dial_result_banned(Some(&hub), net));
+    assert!(!dial_result_banned(
+        Some(&hub),
+        rbitcoin_net::NetAddr::from_socket(addr(2))
+    ));
+    hub.set_mock_now(1_700_100_001);
+    assert!(
+        !dial_result_banned(Some(&hub), net),
+        "an expired ban lets the result in"
+    );
+}
+
+/// A peer at a quarter of the median is the outlier. Between two outliers
+/// the slower one is kicked, including when a faster outlier has a lower id.
+#[test]
+fn relative_slow_pick_keeps_the_quarter_median_boundary() {
+    let boundary = [
+        samp(0, 200, true),
+        samp(1, 700, true),
+        samp(2, 800, true),
+        samp(3, 800, true),
+        samp(4, 800, true),
+        samp(5, 800, true),
+        samp(6, 900, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&boundary, 8), Some(0));
+
+    let slower = [
+        samp(3, 200, true),
+        samp(4, 100, true),
+        samp(0, 1_000, true),
+        samp(1, 1_000, true),
+        samp(2, 1_000, true),
+        samp(5, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&slower, 8), Some(4));
+
+    let faster_lower_id = [
+        samp(5, 100, true),
+        samp(1, 200, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
+}
+
+fn mature_with_cmd(
+    id: usize,
+    octet: u8,
+    bytes: u64,
+    block: BlockHash,
+) -> (PeerSlot, tokio::sync::mpsc::UnboundedReceiver<PeerCmd>) {
+    let (cmd_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .spawn(async {});
+    let mut slot = PeerSlot {
+        rpc_id: None,
+        id,
+        addr: addr(octet),
+        net: rbitcoin_net::NetAddr::from_socket(addr(octet)),
+        cmd_tx,
+        in_flight: Default::default(),
+        requested: solicit_track().0,
+        headers_asks: Default::default(),
+        solicited_bytes: solicit_track().1,
+        solicited_ms: solicit_track().2,
+        open_block_bytes: Arc::new(AtomicU64::new(0)),
+        any_rx_ms: Arc::new(AtomicU64::new(0)),
+        getdata_wire: rbitcoin_ibd::ibd::peer_io::GetdataWire::new(),
+        peer_height: 0,
+        connected_ms: 0,
+        first_data_ms: 1_000,
+        bytes_rx_total: Arc::new(AtomicU64::new(0)),
+        rate: Default::default(),
+        chain: Default::default(),
+        conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        block_download_paused_until: None,
+        late_answers: Default::default(),
+        alive: true,
+        task,
+    };
+    slot.rate.sample(0, 0, true);
+    slot.rate.sample(RELSLOW_ACTIVE_MS, bytes, true);
+    slot.in_flight.insert(block);
+    (slot, rx)
+}
+
+/// Six mature peers is the sample floor. The kick cools and shuts down
+/// the slow peer, and the third strike on an address waits two hours.
+#[test]
+fn relative_slow_disconnect_uses_the_sample_floor_and_the_slow_peer() {
+    assert_eq!(kick_cooldown_for(3), Duration::from_secs(7_200));
+
+    let block = BlockHash::from_byte_array([0x51; 32]);
+    let mut fast = Vec::new();
+    let mut fast_rx = Vec::new();
+    for id in 1..=5 {
+        let (slot, rx) = mature_with_cmd(id, 60 + id as u8, 45_000_000, block);
+        fast.push(slot);
+        fast_rx.push(rx);
+    }
+    let (slow, mut slow_rx) = mature_with_cmd(0, 60, 4_500_000, block);
+    let mut slots: Vec<PeerSlot> = fast;
+    slots.push(slow);
+
+    let mut book = AddrMan::new();
+    book.add(addr(80));
+    book.note_connect_failed_addr(rbitcoin_net::NetAddr::from_socket(addr(80)), false);
+    book.add(addr(81));
+    let now = Instant::now();
+    let t0 = 1_000 + RELATIVE_SLOW_GLOBAL_WARMUP_MS;
+    let mut inflight = HashMap::new();
+    let mut cooldown = HashMap::new();
+    let mut strikes = HashMap::new();
+    let mut suspect = None;
+    let mut last_kick_ms = 0u64;
+    let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
+    disconnect_relative_slow_block_peers_at(
+        &mut slots,
+        &mut inflight,
+        &mut body,
+        &mut cooldown,
+        &mut strikes,
+        now,
+        &book,
+        None,
+        &mut suspect,
+        &mut last_kick_ms,
+        t0,
+    );
+    assert_eq!(suspect.map(|s| s.0), Some(0));
+    assert!(cooldown.is_empty());
+
+    disconnect_relative_slow_block_peers_at(
+        &mut slots,
+        &mut inflight,
+        &mut body,
+        &mut cooldown,
+        &mut strikes,
+        now,
+        &book,
+        None,
+        &mut suspect,
+        &mut last_kick_ms,
+        t0 + RELATIVE_SLOW_HYSTERESIS_MS,
+    );
+    let slow_net = rbitcoin_net::NetAddr::from_socket(addr(60));
+    assert!(cooldown.contains_key(&slow_net));
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(61))));
+    assert!(matches!(slow_rx.try_recv(), Ok(PeerCmd::Shutdown)));
+    assert!(fast_rx[0].try_recv().is_err());
 }

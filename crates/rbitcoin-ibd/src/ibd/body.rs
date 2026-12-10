@@ -4,7 +4,7 @@ use bitcoin::BlockHash;
 use rbitcoin_net::chain::ChainHub;
 use std::time::{Duration, Instant};
 
-/// O(1) occupancy of each [`BodyPresence`] set (for `ibd: sizes` logs).
+/// O(1) occupancy of each [`BodyPresence`] set (for the perf sample).
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct BodyPresenceSizes {
     pub known: usize,
@@ -41,9 +41,9 @@ impl Slot {
 
 /// Process-local Class A body presence cache.
 ///
-/// Assign/status used to call `is_archived` (store) for every ordered hash every
-/// loop — that contended with the archive writer and delayed getdata top-up
-/// (spiky receive). Probe each hash at most once until archive marks it ready.
+/// Probing `is_archived` (store) for every ordered hash every loop contends
+/// with the archive writer and delays getdata top-up (spiky receive), so probe
+/// each hash at most once until archive marks it ready.
 ///
 /// `pending` covers the wire→confirm gap: we clear getdata inflight on body
 /// receipt, but must not re-request until confirm advances tip (or re-get after
@@ -118,6 +118,10 @@ impl BodyPresence {
             self.note(slot);
             self.slots.insert(hash, slot);
         }
+    }
+
+    pub(crate) fn pending_hashes(&self) -> impl Iterator<Item = &BlockHash> {
+        self.pending_keys.iter()
     }
 
     #[inline]
@@ -306,14 +310,12 @@ impl BodyPresence {
     }
 }
 
-// Pending and missing counts feed `ibd: sizes` only. Header headroom reads `known_len`.
-#[cfg_attr(false, mutants::skip)]
+// Pending and missing counts feed the perf sample only. Header headroom reads `known_len`.
 fn tally_dropped_pending(n: &mut usize) {
     *n += 1;
 }
 
-// Pending and missing counts feed `ibd: sizes` only. Header headroom reads `known_len`.
-#[cfg_attr(false, mutants::skip)]
+// Pending and missing counts feed the perf sample only. Header headroom reads `known_len`.
 fn tally_dropped_missing(n: &mut usize) {
     *n += 1;
 }

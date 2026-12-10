@@ -472,3 +472,80 @@ fn should_unlatch_headers_done() {
         &st, 100
     ));
 }
+
+fn dummy_peer(id: usize, peer_height: u32) -> rbitcoin_ibd::ibd::peer_io::PeerSlot {
+    use rbitcoin_ibd::ibd::peer_io::{solicit_track, GetdataWire, PeerSlot};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    let (cmd_tx, _rx) = mpsc::unbounded_channel();
+    let task = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .spawn(async {});
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, id as u8 + 1)), 8333);
+    let (requested, solicited_bytes, solicited_ms) = solicit_track();
+    PeerSlot {
+        rpc_id: None,
+        id,
+        addr,
+        net: rbitcoin_net::NetAddr::from_socket(addr),
+        cmd_tx,
+        in_flight: Default::default(),
+        requested,
+        headers_asks: Default::default(),
+        solicited_bytes,
+        solicited_ms,
+        open_block_bytes: Arc::new(AtomicU64::new(0)),
+        any_rx_ms: Arc::new(AtomicU64::new(0)),
+        getdata_wire: GetdataWire::new(),
+        peer_height,
+        connected_ms: 1,
+        first_data_ms: 0,
+        bytes_rx_total: Arc::new(AtomicU64::new(0)),
+        rate: Default::default(),
+        chain: Default::default(),
+        conn_type: rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+        block_download_paused_until: None,
+        late_answers: Default::default(),
+        alive: true,
+        task,
+    }
+}
+
+#[test]
+fn ibd_caught_up_waits_for_unqueried_taller_peer() {
+    use rbitcoin_ibd::ibd::exit::note_peer_connected;
+
+    let mut st = IbdWorkState::new(vec![dummy_peer(0, 500)], None, Some(100));
+    st.max_ready_height = 100;
+    st.headers_done = true;
+    assert!(
+        !ibd_caught_up(&st, 100),
+        "headers_done must not exit IBD while an unqueried alive peer advertises a taller chain"
+    );
+
+    st.header_walk.walk_quiet.insert(0);
+    assert!(
+        ibd_caught_up(&st, 100),
+        "retiring the taller peer lets headers_done complete"
+    );
+
+    note_peer_connected(&mut st, 100, 100);
+    assert!(
+        st.headers_done,
+        "connecting a peer at or below the tip keeps headers_done latched"
+    );
+
+    note_peer_connected(&mut st, 101, 100);
+    assert!(
+        !st.headers_done,
+        "connecting a peer taller than the tip unlatches headers_done so header polling asks it"
+    );
+    assert_eq!(st.max_peer_height, 500);
+    note_peer_connected(&mut st, 600, 100);
+    assert_eq!(st.max_peer_height, 600);
+}

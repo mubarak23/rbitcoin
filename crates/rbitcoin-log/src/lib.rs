@@ -195,7 +195,7 @@ pub fn enabled(level: Level) -> bool {
     (level as u8) <= MAX_LEVEL.load(Ordering::Relaxed)
 }
 
-/// Read `RBITCOIN_LOG` (or optional `RUST_LOG` fallback for the first token).
+/// Read `RBITCOIN_LOG`, falling back to `RUST_LOG` when it is unset.
 ///
 /// Accepts a bare level (`info`) or `rbitcoin=debug` / `*=warn` style; the last
 /// recognizable level token wins. Missing/invalid → leave current max unchanged

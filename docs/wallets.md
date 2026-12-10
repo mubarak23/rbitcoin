@@ -113,11 +113,11 @@ balances and history.
 
 `--sp-tweaks` can run with `--prune-seqsigwit` when the index is enabled
 before taproot, or later once every height from that origin through the
-dropped range is sealed or still in the last 288 blocks. From then on,
+dropped range is sealed or still inside the keep window (`--prune-seqsigwit-keep-heights`, default 288). From then on,
 confirm seals tweaks from the wire block. Once a taproot height has been
 dropped and was never sealed, the index cannot be built. Cake, Dana, and
 Sparrow still need the index, so a pruned wallet node has to cover those
-heights before they are dropped.
+heights before they are dropped. A seqsigwit pin is not that index: every height from the tweak watermark through the drop has to be sealed or pinned, and one pinned block does not rebuild the missing rows.
 
 ## Wasabi
 

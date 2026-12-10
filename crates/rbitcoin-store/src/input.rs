@@ -8,7 +8,7 @@
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
-use rbitcoin_primitives::{le_u64, Fk, TableKind};
+use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -63,7 +63,11 @@ impl InputEdge {
         let mut fk_b = [0u8; 8];
         fk_b[..5].copy_from_slice(&b[..5]);
         let parent = Fk(u64::from_le_bytes(fk_b));
-        let vout = u32::from(b[5]) | (u32::from(b[6]) << 8) | (u32::from(b[7]) << 16);
+        let vout = DisjointBits::place_above(
+            DisjointBits::place_above(u64::from(b[5]), u64::from(b[6]), 8),
+            u64::from(b[7]),
+            16,
+        ) as u32;
         let edge = Self { parent, vout };
         if parent.is_null() && vout != 0 {
             return Err(StoreError::Corrupt("input coinbase vout"));
@@ -92,7 +96,13 @@ impl Input {
 
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
-        self.loc.pending_sync() || self.off.pending_sync() || self.body.pending_sync()
+        if self.loc.pending_sync() {
+            return true;
+        }
+        if self.off.pending_sync() {
+            return true;
+        }
+        self.body.pending_sync()
     }
 
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
@@ -110,6 +120,15 @@ impl Input {
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_through(dir, None)
+    }
+
+    /// [`Self::open`] that reads nothing past `keep_through`, the highest
+    /// create a durable record names. Rows and checkpoints past it belong to
+    /// an append no sync covered: a checkpoint there can still read zero, and
+    /// would size the body below the named creates (#2251). They are cut
+    /// unread. `None` (a table opened alone) keeps every row the files cover.
+    pub fn open_through(dir: &Path, keep_through: Option<u64>) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
         let off = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)?;
         let body = TableFile::open(dir.join("input.body"), TableKind::Input)?;
@@ -118,14 +137,14 @@ impl Input {
             return Err(StoreError::Corrupt("invariant: input.loc size"));
         }
         let full = loc_data / LOC_SLOT;
-        let Some(count) = checkpoint_prefix(full, off.data_len(), OFF_SLOT) else {
+        let kept = keep_through.map_or(full, |k| full.min(k));
+        let Some(count) = checkpoint_prefix(kept, off.data_len(), OFF_SLOT) else {
             return Err(StoreError::Corrupt("invariant: input.off size"));
         };
         let n_win = count / LOC_WINDOW;
         let body_len = body.logical_len();
-        if body_len < FILE_HEADER_LEN as u64
-            || !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN)
-        {
+        // `TableFile::open` already lifts a logical length below the header.
+        if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
             return Err(StoreError::Corrupt("invariant: input.body size"));
         }
         let mut checkpoints = vec![0u64; n_win as usize];
@@ -219,9 +238,13 @@ impl Input {
     /// Body read `(abs, len)` for a plan whose locator bytes are filled.
     pub fn edges_body_read(&self, plan: &EdgesPlan) -> Result<(u64, u64), StoreError> {
         let n_in = |c: &[u8]| u64::from(u16::from_le_bytes([c[0], c[1]]));
-        let mut slots = plan.loc.chunks_exact(LOC_SLOT as usize);
-        let before: u64 = slots.by_ref().take(plan.skip).map(n_in).sum();
-        let span: u64 = slots.map(n_in).sum();
+        let mut slots = plan.loc.as_chunks::<{ LOC_SLOT as usize }>().0.iter();
+        let before: u64 = slots
+            .by_ref()
+            .take(plan.skip)
+            .map(|slot| n_in(slot.as_slice()))
+            .sum();
+        let span: u64 = slots.map(|slot| n_in(slot.as_slice())).sum();
         Ok((plan.base + before * REC_LEN, span * REC_LEN))
     }
 
@@ -248,7 +271,7 @@ impl Input {
         let mut raw = vec![0u8; n as usize * REC_LEN as usize];
         self.body.read_at(abs, &mut raw)?;
         let mut out = Vec::with_capacity(n as usize);
-        for chunk in raw.chunks_exact(REC_LEN as usize) {
+        for chunk in raw.as_chunks::<{ REC_LEN as usize }>().0 {
             let mut b = [0u8; 8];
             b.copy_from_slice(chunk);
             out.push(InputEdge::unpack(b)?);
@@ -449,7 +472,7 @@ impl Input {
         self.loc
             .read_at(FILE_HEADER_LEN as u64 + (first - 1) * LOC_SLOT, &mut raw)?;
         let mut n_in = 0u64;
-        for chunk in raw.chunks_exact(LOC_SLOT as usize) {
+        for chunk in raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
             n_in += u64::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(base + n_in * REC_LEN)
@@ -493,7 +516,7 @@ impl Input {
         self.loc
             .read_at(FILE_HEADER_LEN as u64 + win_first * LOC_SLOT, &mut raw)?;
         let mut n = 0u64;
-        for chunk in raw.chunks_exact(LOC_SLOT as usize) {
+        for chunk in raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
             n += u64::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         Ok(base + n * REC_LEN)
@@ -515,7 +538,13 @@ pub fn decode_edges_span(
 ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    for chunk in plan.loc.chunks_exact(LOC_SLOT as usize).skip(plan.skip) {
+    for chunk in plan
+        .loc
+        .as_chunks::<{ LOC_SLOT as usize }>()
+        .0
+        .iter()
+        .skip(plan.skip)
+    {
         let n_in = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
         if n_in == 0 {
             out.push(None);
@@ -526,7 +555,7 @@ pub fn decode_edges_span(
             .get(off..off + len)
             .ok_or(StoreError::Corrupt("invariant: input.body span short"))?;
         let mut edges = Vec::with_capacity(n_in);
-        for rec in slice.chunks_exact(REC_LEN as usize) {
+        for rec in slice.as_chunks::<{ REC_LEN as usize }>().0 {
             let mut b = [0u8; REC_LEN as usize];
             b.copy_from_slice(rec);
             edges.push(InputEdge::unpack(b)?);

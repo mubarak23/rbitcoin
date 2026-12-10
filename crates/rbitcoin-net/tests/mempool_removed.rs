@@ -24,9 +24,9 @@ fn package_and_one_parent_rollbacks_write_no_row() {
     hub.set_relay_enabled(true);
 
     let lone = spend(cbs[0], 1_000);
-    hub.admit(&lone).expect("lone");
+    let lone_res = hub.admit(&lone).expect("lone");
     let at = sequence(&hub);
-    hub.rollback_1p1c_parent(&lone.compute_txid(), &[]);
+    hub.rollback_1p1c_parent(&lone_res);
     assert!(!hub.contains(&lone.compute_txid()));
     assert_eq!(sequence(&hub), at + 1);
 

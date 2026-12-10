@@ -7,10 +7,10 @@
 //! Schema 3 keeps its sigop cost; schema ≤ 2 writes [`SIGOP_COST_UNKNOWN`]
 //! until the hub recomputes.
 //!
-//! Vin codec mirrors Class A packed flags/witness but writes `prev_txid` when
-//! there is no Class A `create_fk`. Outputs reuse [`OutputRecord`] unspent
-//! encode. Packed decode → `Transaction` → consensus serialize must equal the
-//! admitted wire.
+//! Vin codec mirrors Class A packed flags/witness but always writes
+//! `prev_txid`, then `create_fk` when an aux has one. Outputs reuse
+//! [`OutputRecord`] unspent encode. Packed decode → `Transaction` → consensus
+//! serialize must equal the admitted wire.
 
 use crate::error::MempoolError;
 use bitcoin::hashes::Hash;

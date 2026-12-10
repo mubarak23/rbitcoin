@@ -557,6 +557,33 @@ fn create_loc_opens_legacy_12b_ovf() {
     assert_eq!(ovf_data_len(dir.path()), 64);
 }
 
+/// Neighborhood of v22 ovf order (fk 0 / non-increasing).
+#[test]
+fn create_loc_v22_ovf_order_cells() {
+    let zero = TempDir::labeled("create-ovf-fk0").unwrap();
+    let loc = CreateLoc::create(zero.path()).unwrap();
+    drop(loc);
+    write_legacy_create_ovf_v22(zero.path(), &[(0, 1, 1)]);
+    let zero_before = std::fs::read(zero.path().join("create.loc.ovf")).unwrap();
+    assert!(CreateLoc::open(zero.path()).is_err());
+    assert_eq!(
+        std::fs::read(zero.path().join("create.loc.ovf")).unwrap(),
+        zero_before,
+        "fk 0 must refuse before the v22 file is rewritten"
+    );
+    let unordered = TempDir::labeled("create-ovf-order").unwrap();
+    let loc = CreateLoc::create(unordered.path()).unwrap();
+    drop(loc);
+    write_legacy_create_ovf_v22(unordered.path(), &[(2, 1, 1), (1, 1, 1)]);
+    let order_before = std::fs::read(unordered.path().join("create.loc.ovf")).unwrap();
+    assert!(CreateLoc::open(unordered.path()).is_err());
+    assert_eq!(
+        std::fs::read(unordered.path().join("create.loc.ovf")).unwrap(),
+        order_before,
+        "a decreasing fk must refuse before the v22 file is rewritten"
+    );
+}
+
 #[test]
 fn create_loc_mixed_window_overflow() {
     let dir = TempDir::labeled("create-loc-mix").unwrap();
@@ -702,4 +729,16 @@ fn ovf_window_resumes_where_the_fast_decode_stopped() {
     assert_eq!(next.i, 24, "the overflow decode covers one chunk");
     assert!(extract_pairs_no_ovf(&win, &jobs, &mut got, next).is_ok());
     assert_eq!(got, want);
+}
+
+/// Neighborhood of `CreateLoc::stage` consecutive txout starts.
+#[test]
+fn create_loc_stage_rejects_a_txout_gap() {
+    let dir = TempDir::labeled("create-gap").unwrap();
+    let loc = CreateLoc::create(dir.path()).unwrap();
+    let hdr = FILE_HEADER_LEN as u64;
+    let err = loc
+        .append(&[rec(hdr, 8, hdr, 1), rec(hdr + 16, 8, hdr + 8, 1)])
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
 }

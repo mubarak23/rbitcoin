@@ -357,7 +357,14 @@ async fn pin_metrics_equal_rpc(
         m["rbitcoin_tip_age_seconds"]
     );
     let peer_rows = peers.as_array().expect("getpeerinfo array");
-    for network in ["ipv4", "ipv6", "onion", "i2p", "cjdns"] {
+    for network in [
+        "ipv4",
+        "ipv6",
+        "onion",
+        "i2p",
+        "cjdns",
+        "not_publicly_routable",
+    ] {
         let want = peer_rows.iter().filter(|p| p["network"] == network).count() as f64;
         let series = format!("rbitcoin_peers{{network=\"{network}\"}}");
         assert_eq!(m.get(&series), Some(&want), "{series}: {m:?}");
@@ -1085,6 +1092,21 @@ fn encode_tx(tx: &Transaction) -> String {
     let mut raw = Vec::new();
     tx.consensus_encode(&mut raw).unwrap();
     rbitcoin_primitives::hex_encode(&raw)
+}
+
+/// A `submitpackage` result with `package_msg` and one row per member, keyed
+/// by wtxid and naming its txid.
+fn assert_package_rows(v: &Value, package_msg: &str, txs: &[&Transaction]) {
+    assert_eq!(v["package_msg"], package_msg, "{v}");
+    assert_eq!(
+        v["tx-results"].as_object().map(|m| m.len()),
+        Some(txs.len()),
+        "{v}"
+    );
+    for tx in txs {
+        let row = &v["tx-results"][tx.compute_wtxid().to_string()];
+        assert_eq!(row["txid"], tx.compute_txid().to_string(), "{v}");
+    }
 }
 
 fn acs_spend(prev: Txid, input_sat: u64, fee: u64, spk: ScriptBuf) -> Transaction {
@@ -1946,7 +1968,18 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let td = TestDatadir::new().unwrap();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let (coinbase_txid, rpc_cb, pkg_cb, exact_cb, chain_cb, cpfp_cb, relay_cb, rpc_cpfp_cb) = {
+    let (
+        coinbase_txid,
+        rpc_cb,
+        pkg_cb,
+        exact_cb,
+        chain_cb,
+        cpfp_cb,
+        relay_cb,
+        rpc_cpfp_cb,
+        fail_cb,
+        cap_cb,
+    ) = {
         let q = Query::open_or_create_tiny(td.store_path()).unwrap();
         accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
         let (_tip, _time, cbs) = pad_empty_from(
@@ -1956,11 +1989,11 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
             genesis.header.time,
             1,
             106,
-            8,
+            10,
         );
         q.flush().unwrap();
         (
-            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7],
+            cbs[0], cbs[1], cbs[2], cbs[3], cbs[4], cbs[5], cbs[6], cbs[7], cbs[8], cbs[9],
         )
     };
 
@@ -2479,11 +2512,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let pkg_v: Value = serde_json::from_str(&body).unwrap_or_else(|e| {
         panic!("POST /txs/package json: {e} body={body}");
     });
-    assert_eq!(
-        pkg_v["txids"],
-        json!([pkg_parent_txid.clone(), pkg_child_txid.clone()]),
-        "{pkg_v}"
-    );
+    assert_package_rows(&pkg_v, "success", &[&pkg_parent, &pkg_child]);
 
     let submitted = jsonrpc(
         rpc_addr,
@@ -2501,7 +2530,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let (st, body) = http_post(esplora_addr, "/txs/package", &too_many).await;
     assert_eq!(st, 400, "{body}");
     assert!(
-        body.contains("package too large"),
+        body.contains("Exceeded maximum of 25 transactions"),
         "26-tx HTTP package: {body}"
     );
 
@@ -2519,11 +2548,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let (st, body) = http_post(esplora_addr, "/txs/package", &chain_body).await;
     assert_eq!(st, 200, "25-tx HTTP package: {body}");
     let chain_v: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        chain_v["txids"].as_array().map(|a| a.len()),
-        Some(25),
-        "{chain_v}"
-    );
+    assert_package_rows(&chain_v, "success", &chain_txs.iter().collect::<Vec<_>>());
     let chain_last = chain_txs[24].compute_txid().to_string();
 
     const MAX_PKG_WU: u64 = 404_000;
@@ -2583,11 +2608,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let cpfp_v: Value = serde_json::from_str(&body).unwrap();
     let cpfp_parent_txid = cheap_parent.compute_txid().to_string();
     let cpfp_child_txid = cpfp_child.compute_txid().to_string();
-    assert_eq!(
-        cpfp_v["txids"],
-        json!([cpfp_parent_txid.clone(), cpfp_child_txid.clone()]),
-        "{cpfp_v}"
-    );
+    assert_package_rows(&cpfp_v, "success", &[&cheap_parent, &cpfp_child]);
 
     let entry = jsonrpc(rpc_addr, "getmempoolentry", json!([pkg_child_txid.clone()])).await;
     assert_eq!(entry["result"]["ancestorcount"], 2, "{entry}");
@@ -2867,6 +2888,51 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // `fail_cb` matures with the block above. mempool/electrs relays bitcoind
+    // `submitpackage`: a child that fails scripts is a 200 whose rows say the
+    // parent went in and the child did not.
+    let script_parent = acs_spend(
+        fail_cb,
+        50_0000_0000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x00]),
+    );
+    let script_child = acs_spend(
+        script_parent.compute_txid(),
+        50_0000_0000 - 1_000,
+        1_000,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    let fail_body = json!([encode_tx(&script_parent), encode_tx(&script_child)]).to_string();
+    let (st, body) = http_post(esplora_addr, "/txs/package", &fail_body).await;
+    assert_eq!(st, 200, "package with a script-failing child: {body}");
+    let fail_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(fail_v["package_msg"], "transaction failed", "{fail_v}");
+    let parent_row = &fail_v["tx-results"][script_parent.compute_wtxid().to_string()];
+    assert_eq!(
+        parent_row["txid"],
+        script_parent.compute_txid().to_string(),
+        "{fail_v}"
+    );
+    assert!(parent_row["error"].is_null(), "{fail_v}");
+    let child_row = &fail_v["tx-results"][script_child.compute_wtxid().to_string()];
+    assert_eq!(
+        child_row["txid"],
+        script_child.compute_txid().to_string(),
+        "{fail_v}"
+    );
+    assert!(child_row["error"].is_string(), "{fail_v}");
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(
+        mempool_has(&mem, &script_parent.compute_txid().to_string()),
+        "{mem}"
+    );
+    assert!(
+        !mempool_has(&mem, &script_child.compute_txid().to_string()),
+        "{mem}"
+    );
+
     pin_broadcast_reject_matches_sendraw(
         rpc_addr,
         electrum_addr,
@@ -3151,6 +3217,70 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
 
     let stale_hash = pin_esplora_stale_block(rpc_addr, esplora_addr).await;
 
+    // `cap_cb` is the height-10 coinbase: a mempool spend needs tip 109.
+    // The refill pays a P2WSH(OP_TRUE) address, not `generate`'s bare
+    // OP_TRUE, so its first block cannot hash to the invalidated one.
+    let count = jsonrpc(rpc_addr, "getblockcount", json!([])).await;
+    let need = 109u64.saturating_sub(count["result"].as_u64().expect("block count"));
+    if need > 0 {
+        let mined = jsonrpc(
+            rpc_addr,
+            "generatetoaddress",
+            json!([
+                need,
+                "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85"
+            ]),
+        )
+        .await;
+        assert_eq!(
+            mined["result"].as_array().map(|a| a.len() as u64),
+            Some(need),
+            "{mined}"
+        );
+    }
+    // `maxfeerate` is BTC/kvB at satoshi precision, as bitcoind reads it:
+    // 0.000015 caps at 1500 sat/kvB, so a transaction paying 1800 sat/kvB is
+    // refused, and the same transaction passes under 0.00002 (2000 sat/kvB).
+    let vsize =
+        acs_spend(cap_cb, 50_0000_0000, 0, ScriptBuf::from_bytes(vec![0x51])).vsize() as u64;
+    let cap_fee = vsize * 18 / 10;
+    assert!(cap_fee * 1000 > 1500 * vsize && cap_fee * 1000 <= 2000 * vsize);
+    let capped = acs_spend(
+        cap_cb,
+        50_0000_0000,
+        cap_fee,
+        ScriptBuf::from_bytes(vec![0x51]),
+    );
+    let capped_txid = capped.compute_txid().to_string();
+    let capped_body = json!([encode_tx(&capped)]).to_string();
+    let (st, body) = http_post(
+        esplora_addr,
+        "/txs/package?maxfeerate=0.000015",
+        &capped_body,
+    )
+    .await;
+    assert_eq!(st, 200, "package over maxfeerate: {body}");
+    let capped_v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(capped_v["package_msg"], "transaction failed", "{capped_v}");
+    assert_eq!(
+        capped_v["tx-results"][capped.compute_wtxid().to_string()]["error"],
+        "max feerate exceeded",
+        "{capped_v}"
+    );
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(!mempool_has(&mem, &capped_txid), "{mem}");
+    let (st, body) = http_post(
+        esplora_addr,
+        "/txs/package?maxfeerate=0.00002",
+        &capped_body,
+    )
+    .await;
+    assert_eq!(st, 200, "package under maxfeerate: {body}");
+    let under_v: Value = serde_json::from_str(&body).unwrap();
+    assert_package_rows(&under_v, "success", &[&capped]);
+    let mem = jsonrpc(rpc_addr, "getrawmempool", json!([])).await;
+    assert!(mempool_has(&mem, &capped_txid), "{mem}");
+
     let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
     let stopped = tokio::time::timeout(Duration::from_secs(15), node).await;
     match stopped {
@@ -3412,15 +3542,14 @@ async fn node_listen_and_exit() {
         assert!(err.contains(want), "{err}");
     }
 
-    // RPC binds after Electrum. Its failure still tears the run down, so the
-    // Electrum port is closed once run_p2p returns, and the run never counts
-    // as started for `--startup-notify`.
+    // A failed RPC bind leaves wallet ports closed and never reports startup.
     let electrum_published = dir.join("run").join("electrum.addr");
     let _ = std::fs::remove_file(&electrum_published);
     let notified = dir.join("startup-notified");
+    let electrum_addr = ephemeral_addr();
     let mut cfg = listen_and_exit_cfg(&dir);
     cfg.shindex = true;
-    cfg.listen.electrum = Some("127.0.0.1:0".parse().unwrap());
+    cfg.listen.electrum = Some(electrum_addr);
     cfg.rpc.listen = Some(taken);
     cfg.startup_notify = Some(format!("touch '{}'", notified.display()));
     let err = start_and_exit(cfg)
@@ -3428,7 +3557,7 @@ async fn node_listen_and_exit() {
         .expect_err("held rpc port")
         .to_string();
     assert!(err.contains("rpc start: rpc bind"), "{err}");
-    let electrum_addr = published_listener(&dir, "electrum").await;
+    assert!(!electrum_published.exists());
     assert!(
         TcpStream::connect(electrum_addr).await.is_err(),
         "electrum still accepts after the failed start"
@@ -3658,12 +3787,13 @@ async fn fake_tor_session(
 }
 
 /// I2P SAM stand-in: SESSION CREATE TRANSIENT hands out destination `n`, a
-/// stored destination comes back as itself, and STREAM FORWARD is accepted.
+/// stored destination comes back as itself, and forwarding or acceptance is registered.
 struct FakeSam {
     addr: SocketAddr,
     log: Arc<Mutex<Vec<String>>>,
     /// Lines written back to the client, including `DESTINATION=`.
     replies: Arc<Mutex<Vec<String>>>,
+    destinations: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// A 516-character I2P destination, distinct per `n`.
@@ -3679,15 +3809,18 @@ impl FakeSam {
             addr: listener.local_addr().unwrap(),
             log: Arc::default(),
             replies: Arc::default(),
+            destinations: Arc::default(),
         };
         let log = Arc::clone(&sam.log);
         let replies = Arc::clone(&sam.replies);
+        let destinations = Arc::clone(&sam.destinations);
         let transient = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Ok((s, _)) = listener.accept().await {
-                let (log, replies, transient) = (
+                let (log, replies, destinations, transient) = (
                     Arc::clone(&log),
                     Arc::clone(&replies),
+                    Arc::clone(&destinations),
                     Arc::clone(&transient),
                 );
                 tokio::spawn(async move {
@@ -3708,8 +3841,15 @@ impl FakeSam {
                             } else {
                                 asked.to_string()
                             };
+                            let id = rbitcoin_net::i2p_sam::sam_kv(&line, "ID").unwrap();
+                            destinations
+                                .lock()
+                                .unwrap()
+                                .insert(id.to_owned(), dest.clone());
                             format!("SESSION STATUS RESULT=OK DESTINATION={dest}")
-                        } else if line.starts_with("STREAM FORWARD") {
+                        } else if line.starts_with("STREAM FORWARD")
+                            || line.starts_with("STREAM ACCEPT")
+                        {
                             "STREAM STATUS RESULT=OK".to_string()
                         } else {
                             "SESSION STATUS RESULT=I2P_ERROR".to_string()
@@ -3732,6 +3872,47 @@ impl FakeSam {
     fn take_replies(&self) -> Vec<String> {
         std::mem::take(&mut *self.replies.lock().unwrap())
     }
+
+    fn take_destinations(&self) -> HashMap<String, String> {
+        std::mem::take(&mut *self.destinations.lock().unwrap())
+    }
+}
+
+fn assert_sam_service_destinations(
+    commands: &[String],
+    destinations: &HashMap<String, String>,
+    dir: &std::path::Path,
+    electrum: SocketAddr,
+    esplora: SocketAddr,
+) -> HashMap<&'static str, String> {
+    use rbitcoin_net::i2p_sam::sam_kv;
+
+    let mut saved_destinations = HashMap::new();
+    for (name, port) in [
+        ("p2p", None),
+        ("electrum", Some(electrum.port())),
+        ("esplora", Some(esplora.port())),
+    ] {
+        let command = commands
+            .iter()
+            .find(|line| match port {
+                None => line.starts_with("STREAM ACCEPT "),
+                Some(port) => {
+                    line.starts_with("STREAM FORWARD ")
+                        && sam_kv(line, "PORT") == Some(port.to_string().as_str())
+                }
+            })
+            .unwrap_or_else(|| panic!("{name} SAM stream is registered: {commands:?}"));
+        let id = sam_kv(command, "ID").unwrap();
+        let saved = std::fs::read_to_string(dir.join("i2p").join(format!("{name}.priv"))).unwrap();
+        assert_eq!(
+            destinations.get(id).map(String::as_str),
+            Some(saved.trim()),
+            "{name} uses the destination saved for that service"
+        );
+        saved_destinations.insert(name, saved.trim().to_owned());
+    }
+    saved_destinations
 }
 
 fn tor_reply_fields(replies: &[String], field: &str) -> Vec<String> {
@@ -3760,6 +3941,1264 @@ fn starts_with_any(lines: &[String], prefix: &str) -> Vec<String> {
         .filter(|l| l.starts_with(prefix))
         .cloned()
         .collect()
+}
+
+static P2P_SAM_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct IncomingSam {
+    addr: SocketAddr,
+    commands: Arc<Mutex<Vec<String>>>,
+    accepts: tokio::sync::mpsc::UnboundedReceiver<TcpStream>,
+    connects: tokio::sync::mpsc::UnboundedReceiver<(TcpStream, String)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl IncomingSam {
+    async fn start() -> Self {
+        use rbitcoin_net::i2p_sam::{write_line, SamControl};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&commands);
+        let (send, accepts) = tokio::sync::mpsc::unbounded_channel();
+        let (dial, connects) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                let send = send.clone();
+                let dial = dial.clone();
+                sockets.spawn(async move {
+                    let mut control = SamControl::default();
+                    while let Ok(line) = control.read_line(&mut stream).await {
+                        log.lock().unwrap().push(line.clone());
+                        let reply = if line.starts_with("HELLO VERSION ") {
+                            "HELLO REPLY RESULT=OK VERSION=3.1".to_string()
+                        } else if line.starts_with("SESSION CREATE ") {
+                            let destination = line
+                                .split_whitespace()
+                                .find_map(|field| field.strip_prefix("DESTINATION="))
+                                .unwrap();
+                            let destination = if destination == "TRANSIENT" {
+                                fake_i2p_destination(1)
+                            } else {
+                                destination.to_string()
+                            };
+                            format!("SESSION STATUS RESULT=OK DESTINATION={destination}")
+                        } else if line.starts_with("STREAM ACCEPT ") {
+                            assert!(line
+                                .split_whitespace()
+                                .any(|field| field.starts_with("ID=")));
+                            assert!(
+                                line.split_whitespace().any(|field| field == "SILENT=false"),
+                                "{line}"
+                            );
+                            let _ = send.send(stream);
+                            return;
+                        } else if line.starts_with("STREAM CONNECT ") {
+                            let _ = dial.send((stream, line));
+                            return;
+                        } else if let Some(payload) = line.strip_prefix("PING ") {
+                            format!("PONG {payload}")
+                        } else {
+                            "STREAM STATUS RESULT=I2P_ERROR".to_string()
+                        };
+                        if write_line(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            commands,
+            accepts,
+            connects,
+            task,
+        }
+    }
+
+    async fn next_accept(&mut self) -> TcpStream {
+        tokio::time::timeout(Duration::from_secs(10), self.accepts.recv())
+            .await
+            .expect("node registers the next native SAM accept")
+            .expect("scripted SAM remains available")
+    }
+
+    async fn next_connect(&mut self) -> (TcpStream, String) {
+        tokio::time::timeout(Duration::from_secs(10), self.connects.recv())
+            .await
+            .expect("node dials through the scripted SAM router")
+            .expect("scripted SAM remains available")
+    }
+}
+
+impl Drop for IncomingSam {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn native_i2p_readiness(rpc: SocketAddr, ready: bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let info = jsonrpc(rpc, "getnetworkinfo", json!([])).await;
+            let advertised = info["result"]["localaddresses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["address"]
+                        .as_str()
+                        .is_some_and(|host| host.ends_with(".b32.i2p"))
+                });
+            if advertised == ready {
+                return info;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("RPC reflects native SAM accept readiness")
+}
+
+async fn start_i2p_ready_and_exit(mut cfg: NodeConfig) {
+    rbitcoin_test::jsonrpc::write_rpc_token(cfg.datadir.path());
+    let rpc = ephemeral_addr();
+    let health = ephemeral_addr();
+    cfg.rpc.listen = Some(rpc);
+    cfg.listen.health = Some(health);
+    cfg.max_run_secs = Some(60);
+    let node = spawn_run_p2p(cfg);
+    wait_listeners(&[rpc, health]).await;
+    native_i2p_readiness(rpc, true).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, body) = http_get(health, "/progress").await;
+            let progress: Value = serde_json::from_str(&body).unwrap();
+            if progress["phase"] == "following" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wallet overlay startup completes before stopping the node");
+    stop_run_p2p(rpc, node).await;
+}
+
+async fn native_i2p_peer(
+    rpc: SocketAddr,
+    remote: rbitcoin_net::NetAddr,
+    handshaken: bool,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+            if let Some(row) = info["result"].as_array().unwrap().iter().find(|row| {
+                row["addr"] == remote.to_string()
+                    && (row["version"].as_u64().unwrap() > 0) == handshaken
+            }) {
+                return row.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("RPC reports the native I2P peer at the expected handshake stage")
+}
+
+async fn ibd_i2p_message(
+    reader: &mut rbitcoin_net::v2::V2Reader,
+    writer: &mut rbitcoin_net::v2::V2Writer,
+) -> bitcoin::p2p::message::NetworkMessage {
+    use bitcoin::p2p::message::NetworkMessage;
+    use rbitcoin_net::v2::{read_v2_frame, write_v2_msg};
+
+    let message = read_v2_frame(reader, bitcoin::p2p::Magic::REGTEST)
+        .await
+        .unwrap()
+        .decode()
+        .into_payload();
+    if let NetworkMessage::Ping(nonce) = &message {
+        write_v2_msg(writer, NetworkMessage::Pong(*nonce))
+            .await
+            .unwrap();
+    }
+    message
+}
+
+async fn ibd_i2p_barrier(
+    reader: &mut rbitcoin_net::v2::V2Reader,
+    writer: &mut rbitcoin_net::v2::V2Writer,
+    nonce: u64,
+) -> Vec<rbitcoin_net::NetAddr> {
+    use bitcoin::p2p::message::NetworkMessage;
+
+    rbitcoin_net::v2::write_v2_msg(writer, NetworkMessage::Ping(nonce))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut advertised = Vec::new();
+        loop {
+            match ibd_i2p_message(reader, writer).await {
+                NetworkMessage::Pong(reply) if reply == nonce => return advertised,
+                NetworkMessage::AddrV2(rows) => advertised.extend(
+                    rows.iter()
+                        .map(|row| rbitcoin_net::NetAddr::from_addrv2(row).unwrap()),
+                ),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the same IBD socket answers the PING barrier")
+}
+
+async fn ibd_i2p_announcement(
+    reader: &mut rbitcoin_net::v2::V2Reader,
+    writer: &mut rbitcoin_net::v2::V2Writer,
+) -> Vec<rbitcoin_net::NetAddr> {
+    use bitcoin::p2p::message::NetworkMessage;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let NetworkMessage::AddrV2(rows) = ibd_i2p_message(reader, writer).await {
+                return rows
+                    .iter()
+                    .map(|row| rbitcoin_net::NetAddr::from_addrv2(row).unwrap())
+                    .collect();
+            }
+        }
+    })
+    .await
+    .expect("the existing IBD writer sends the ready persistent I2P address")
+}
+
+fn assert_ibd_i2p_endpoint(row: &Value, remote: rbitcoin_net::NetAddr, own: rbitcoin_net::NetAddr) {
+    assert_eq!(row["addr"], remote.to_string(), "{row}");
+    assert_eq!(row["addrbind"], own.to_string(), "{row}");
+    assert_eq!(row["network"], "i2p", "{row}");
+    assert_eq!(row["inbound"], false, "{row}");
+    assert_eq!(row["connection_type"], "outbound-full-relay", "{row}");
+    assert_eq!(row["permissions"], json!([]), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ibd_native_i2p_reports_controls_and_recovers_on_the_same_connection() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::{Magic, ServiceFlags};
+    use rbitcoin_net::i2p_sam::{i2p_addr_from_sam_b64, write_dest_file, write_line};
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::v2::{read_v2_frame, write_v2_msg};
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let destination = fake_i2p_destination(1);
+    write_dest_file(&td.path().join("i2p/p2p.priv"), &destination).unwrap();
+    let own = i2p_addr_from_sam_b64(&destination).unwrap();
+    let remote = i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+    let learned = i2p_addr_from_sam_b64(&fake_i2p_destination(3)).unwrap();
+    let mut book = rbitcoin_net::AddrMan::new();
+    book.set_i2p_reachable(true);
+    book.add_addr(remote);
+    book.save(&td.path().join("peers")).unwrap();
+    let mut sam = IncomingSam::start().await;
+    let rpc = ephemeral_addr();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.apply_kv("net_permission", "addr@0.0.0.0/8").unwrap();
+    cfg.apply_kv("net_permission", "relay@127.0.0.0/8").unwrap();
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = true;
+    cfg.listen.max_inbound = 8;
+    cfg.listen.max_outbound = 1;
+    cfg.listen.only_net = vec![rbitcoin_net::OnlyNet::I2p];
+    cfg.listen.connect.clear();
+    cfg.mock_time = Some(i64::try_from(now).unwrap());
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = None;
+    let node = spawn_run_p2p(cfg);
+
+    // Keep ownership outside the asserting task so a failed witness can stop the node.
+    let journey = tokio::spawn(async move {
+        let mut pending = sam.next_accept().await;
+        let (mut data, command) = sam.next_connect().await;
+        assert!(
+            command.contains(&format!("DESTINATION={}", remote.host_str())),
+            "{command}"
+        );
+        write_line(&mut data, "STREAM STATUS RESULT=OK")
+            .await
+            .unwrap();
+        wait_listeners(&[rpc]).await;
+        native_i2p_readiness(rpc, false).await;
+        let before = native_i2p_peer(rpc, remote, false).await;
+        assert_ibd_i2p_endpoint(&before, remote, own);
+        let local = data.local_addr().unwrap();
+        let peer = data.peer_addr().unwrap();
+        let (_, mut reader, mut writer, _, tcp) = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            data,
+            Magic::REGTEST,
+            local,
+            peer,
+            5,
+            true,
+            "/native-i2p-ibd-test/",
+            HandshakePolicy::plain(),
+        )
+        .await
+        .expect("the IBD SAM socket completes BIP324 and VERSION/VERACK");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ibd_i2p_message(&mut reader, &mut writer).await {
+                    NetworkMessage::GetHeaders(_) => break,
+                    NetworkMessage::AddrV2(rows) => {
+                        panic!("advertised before ACCEPT registration: {rows:?}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the node asks this peer for headers during catch-up");
+        let after = native_i2p_peer(rpc, remote, true).await;
+        assert_ibd_i2p_endpoint(&after, remote, own);
+        assert_eq!(after["id"], before["id"], "{before} -> {after}");
+        let chain = jsonrpc(rpc, "getblockchaininfo", json!([])).await;
+        assert_eq!(chain["result"]["initialblockdownload"], true, "{chain}");
+        let count = jsonrpc(rpc, "getconnectioncount", json!([])).await;
+        assert_eq!(count["result"], 1, "{count}");
+        let network = jsonrpc(rpc, "getnetworkinfo", json!([])).await;
+        assert_eq!(network["result"]["connections"], 1, "{network}");
+        assert_eq!(network["result"]["connections_out"], 1, "{network}");
+        assert_eq!(network["result"]["connections_in"], 0, "{network}");
+        assert!(ibd_i2p_barrier(&mut reader, &mut writer, 921)
+            .await
+            .is_empty());
+
+        write_line(&mut pending, "STREAM STATUS RESULT=OK")
+            .await
+            .unwrap();
+        native_i2p_readiness(rpc, true).await;
+        assert_eq!(
+            ibd_i2p_announcement(&mut reader, &mut writer).await,
+            vec![own]
+        );
+        ibd_i2p_barrier(&mut reader, &mut writer, 922).await;
+        let ping_before = native_i2p_peer(rpc, remote, true).await;
+        let ping = jsonrpc(rpc, "ping", json!([])).await;
+        assert!(ping["error"].is_null(), "{ping}");
+        let nonce = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let NetworkMessage::Ping(nonce) = ibd_i2p_message(&mut reader, &mut writer).await
+                {
+                    return nonce;
+                }
+            }
+        })
+        .await
+        .expect("RPC ping reaches the IBD socket");
+        assert_ne!(nonce, 0);
+        ibd_i2p_barrier(&mut reader, &mut writer, 923).await;
+        let ping_after = native_i2p_peer(rpc, remote, true).await;
+        assert!(ping_after["pingwait"].is_null(), "{ping_after}");
+        assert!(ping_after["pingtime"].is_number(), "{ping_after}");
+        for field in ["bytesrecv", "bytessent"] {
+            assert!(
+                ping_after[field].as_u64().unwrap() > ping_before[field].as_u64().unwrap(),
+                "{field}: {ping_before} -> {ping_after}"
+            );
+        }
+        for (field, command) in [("bytessent_per_msg", "ping"), ("bytesrecv_per_msg", "pong")] {
+            assert!(
+                ping_after[field][command].as_u64().unwrap_or(0)
+                    > ping_before[field][command].as_u64().unwrap_or(0),
+                "{field}.{command}: {ping_before} -> {ping_after}"
+            );
+        }
+        assert!(
+            ping_after["bytessent_per_msg"]["getheaders"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0,
+            "{ping_after}"
+        );
+
+        drop(pending);
+        let mut replacement = sam.next_accept().await;
+        native_i2p_readiness(rpc, false).await;
+        let mocked = jsonrpc(rpc, "setmocktime", json!([now + 86_401])).await;
+        assert!(mocked["error"].is_null(), "{mocked}");
+        assert!(ibd_i2p_barrier(&mut reader, &mut writer, 924)
+            .await
+            .is_empty());
+        write_line(&mut replacement, "STREAM STATUS RESULT=OK")
+            .await
+            .unwrap();
+        native_i2p_readiness(rpc, true).await;
+        assert_eq!(
+            ibd_i2p_announcement(&mut reader, &mut writer).await,
+            vec![own]
+        );
+        let recovered = native_i2p_peer(rpc, remote, true).await;
+        assert_eq!(recovered["id"], before["id"], "{recovered}");
+        assert_ibd_i2p_endpoint(&recovered, remote, own);
+
+        let addresses = [learned, own]
+            .into_iter()
+            .map(|addr| AddrV2Message {
+                time: u32::try_from(now + 86_401).unwrap(),
+                services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+                addr: addr.to_addrv2(),
+                port: addr.port(),
+            })
+            .collect();
+        write_v2_msg(&mut writer, NetworkMessage::AddrV2(addresses))
+            .await
+            .unwrap();
+        ibd_i2p_barrier(&mut reader, &mut writer, 925).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = native_i2p_peer(rpc, remote, true).await;
+                if row["addr_processed"].as_u64().unwrap()
+                    > recovered["addr_processed"].as_u64().unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("IBD address learning processes the actual ADDRV2");
+        let disconnected = jsonrpc(rpc, "disconnectnode", json!(["", before["id"]])).await;
+        assert!(disconnected["error"].is_null(), "{disconnected}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(frame) = read_v2_frame(&mut reader, Magic::REGTEST).await {
+                if let NetworkMessage::Ping(nonce) = frame.decode().into_payload() {
+                    let _ = write_v2_msg(&mut writer, NetworkMessage::Pong(nonce)).await;
+                }
+            }
+        })
+        .await
+        .expect("RPC disconnect closes the IBD data socket");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+                if !rows["result"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == before["id"])
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("RPC removes the disconnected IBD row");
+        drop(tcp);
+        sam
+    })
+    .await;
+    let failed = match journey {
+        Ok(sam) => {
+            drop(sam);
+            None
+        }
+        Err(error) => Some(error),
+    };
+    stop_run_p2p(rpc, node).await;
+    assert!(
+        failed.is_none(),
+        "native I2P IBD journey failed: {failed:?}"
+    );
+    assert!(!td.path().join("run/p2p.addr").exists());
+    assert_eq!(
+        std::fs::read_to_string(td.path().join("i2p/p2p.priv"))
+            .unwrap()
+            .trim(),
+        destination
+    );
+    let saved = rbitcoin_net::AddrMan::load(&td.path().join("peers")).unwrap();
+    assert!(
+        saved.dial_order().contains(&learned),
+        "the I2P port-zero address was not persisted: {:?}",
+        saved.dial_order()
+    );
+    assert!(
+        !saved.dial_order().contains(&own),
+        "recycled own destination entered the saved book"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_disconnect_closes_native_i2p_while_ibd_bip324_is_pending() {
+    use rbitcoin_net::i2p_sam::{i2p_addr_from_sam_b64, write_line};
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let remote = i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+    let own = i2p_addr_from_sam_b64(&fake_i2p_destination(1)).unwrap();
+    let mut sam = IncomingSam::start().await;
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = false;
+    cfg.listen.only_net = vec![rbitcoin_net::OnlyNet::I2p];
+    cfg.listen.connect = vec![remote];
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = None;
+    let node = spawn_run_p2p(cfg);
+
+    let journey = tokio::spawn(async move {
+        let (mut data, _) = sam.next_connect().await;
+        write_line(&mut data, "STREAM STATUS RESULT=OK")
+            .await
+            .unwrap();
+        wait_listeners(&[rpc]).await;
+        let pending = native_i2p_peer(rpc, remote, false).await;
+        assert_eq!(pending["addrbind"], own.to_string(), "{pending}");
+        assert_eq!(pending["network"], "i2p", "{pending}");
+        assert_eq!(pending["connection_type"], "manual", "{pending}");
+        let disconnected = jsonrpc(rpc, "disconnectnode", json!(["", pending["id"]])).await;
+        assert!(disconnected["error"].is_null(), "{disconnected}");
+        let mut transport_bytes = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            data.read_to_end(&mut transport_bytes),
+        )
+        .await
+        .expect("RPC disconnect closes the SAM socket before BIP324 completes")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+                if !info["result"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == pending["id"])
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("RPC removes the interrupted native I2P handshake row");
+        sam
+    })
+    .await;
+    let failed = match journey {
+        Ok(sam) => {
+            drop(sam);
+            None
+        }
+        Err(error) => Some(error),
+    };
+    tokio::time::timeout(Duration::from_secs(5), stop_run_p2p(rpc, node))
+        .await
+        .expect("RPC stop exits after the interrupted I2P handshake");
+    assert!(
+        failed.is_none(),
+        "pending I2P disconnect failed: {failed:?}"
+    );
+    assert!(!td.path().join("i2p/p2p.priv").exists());
+    assert!(!td.path().join("run/p2p.addr").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_i2p_rpc_stop_cancels_pending_ibd_setup_and_handshake() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+    use rbitcoin_test::journey_node::JourneyNode;
+    use std::process::Command;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    for stage in ["hello", "session", "bip324", "disconnect"] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = ephemeral_addr();
+        let conf = td.path().join("node.conf");
+        std::fs::write(&conf, "head_scale=tiny\n").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_journey-node"));
+        command
+            .arg("--datadir")
+            .arg(td.path())
+            .arg("--conf")
+            .arg(conf)
+            .args(["--network", "regtest", "--listen=0", "--no-seeds"])
+            .arg("--i2p-sam")
+            .arg(router.local_addr().unwrap().to_string())
+            .arg("--rpc-listen")
+            .arg(rpc.to_string());
+        if stage != "disconnect" {
+            command.arg("--connect").arg(
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2))
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let node = JourneyNode::spawn(command);
+        wait_listeners(&[rpc]).await;
+        if stage == "disconnect" {
+            let remote =
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+            let dialed = jsonrpc(rpc, "addnode", json!([remote.host_str(), "onetry"])).await;
+            assert!(dialed["error"].is_null(), "{dialed}");
+        }
+        let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut lines = SamControl::default();
+        assert!(lines
+            .read_line(&mut control)
+            .await
+            .unwrap()
+            .starts_with("HELLO "));
+        let mut data = None;
+        if stage != "hello" {
+            write_line(&mut control, "HELLO REPLY RESULT=OK VERSION=3.1")
+                .await
+                .unwrap();
+            assert!(lines
+                .read_line(&mut control)
+                .await
+                .unwrap()
+                .starts_with("SESSION CREATE "));
+        }
+        if matches!(stage, "bip324" | "disconnect") {
+            write_line(
+                &mut control,
+                &format!(
+                    "SESSION STATUS RESULT=OK DESTINATION={}",
+                    fake_i2p_destination(1)
+                ),
+            )
+            .await
+            .unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut lines = SamControl::default();
+            assert!(lines
+                .read_line(&mut stream)
+                .await
+                .unwrap()
+                .starts_with("HELLO "));
+            write_line(&mut stream, "HELLO REPLY RESULT=OK VERSION=3.1")
+                .await
+                .unwrap();
+            assert!(lines
+                .read_line(&mut stream)
+                .await
+                .unwrap()
+                .starts_with("STREAM CONNECT "));
+            write_line(&mut stream, "STREAM STATUS RESULT=OK")
+                .await
+                .unwrap();
+            native_i2p_peer(
+                rpc,
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap(),
+                false,
+            )
+            .await;
+            data = Some(stream);
+        }
+        if stage == "disconnect" {
+            let remote =
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2)).unwrap();
+            let row = native_i2p_peer(rpc, remote, false).await;
+            let disconnected = jsonrpc(rpc, "disconnectnode", json!(["", row["id"]])).await;
+            assert!(disconnected["error"].is_null(), "{disconnected}");
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                data.as_mut().unwrap().read_to_end(&mut Vec::new()),
+            )
+            .await
+            .expect("disconnectnode closes pending BIP324 data")
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), control.read_to_end(&mut Vec::new()))
+                .await
+                .expect("disconnectnode releases transient control")
+                .unwrap();
+            node.stop(rpc, Duration::from_secs(3)).await;
+            continue;
+        }
+        let stopped = jsonrpc(rpc, "stop", json!([])).await;
+        assert!(stopped["error"].is_null(), "{stopped}");
+        node.wait_exit(Duration::from_secs(3)).await;
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), control.read_to_end(&mut received))
+            .await
+            .expect("stop closes the SAM control socket")
+            .unwrap();
+        if let Some(mut stream) = data {
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut Vec::new()))
+                .await
+                .expect("stop closes the BIP324 data socket")
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_i2p_rpc_precedes_capped_dials_and_durable_tip_restart() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+    use rbitcoin_test::journey_node::JourneyNode;
+    use std::process::Command;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    for durable in [false, true] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let rpc = ephemeral_addr();
+        let conf = td.path().join("node.conf");
+        std::fs::write(&conf, "head_scale=tiny\n").unwrap();
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_journey-node"));
+            command
+                .arg("--datadir")
+                .arg(td.path())
+                .arg("--conf")
+                .arg(&conf)
+                .args(["--network", "regtest", "--listen=0", "--no-seeds"])
+                .arg("--rpc-listen")
+                .arg(rpc.to_string());
+            if durable {
+                command.arg("--sh-index");
+            }
+            command
+        };
+        if durable {
+            let electrum = ephemeral_addr();
+            let mut first_start = command();
+            first_start
+                .args(["--connect", DEAD_CONNECT, "--max-run-secs", "60"])
+                .arg("--electrum-listen")
+                .arg(electrum.to_string());
+            let node = JourneyNode::spawn(first_start);
+            wait_listeners(&[rpc]).await;
+            let generated = jsonrpc(rpc, "generatetodescriptor", json!([1, "raw(51)"])).await;
+            assert!(generated["error"].is_null(), "{generated}");
+            // Wallet publication waits for the durable SH gate, while RPC
+            // is intentionally available before materialization finishes.
+            let indexed = tokio::time::timeout(Duration::from_secs(15), async {
+                wait_listeners(&[electrum]).await;
+                loop {
+                    let indexes = jsonrpc(rpc, "getindexinfo", json!(["scripthashindex"])).await;
+                    let index = &indexes["result"]["scripthashindex"];
+                    if index["synced"] == true && index["best_block_height"] == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            node.stop(rpc, Duration::from_secs(15)).await;
+            indexed.expect("the durable scripthash index serves the mined tip before restart");
+        }
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut restart = command();
+        restart
+            .arg("--i2p-sam")
+            .arg(router.local_addr().unwrap().to_string())
+            .arg("--connect")
+            .arg(
+                rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64(&fake_i2p_destination(2))
+                    .unwrap()
+                    .to_string(),
+            );
+        if !durable {
+            restart.args(["--max-run-secs", "60"]);
+        }
+        let node = JourneyNode::spawn(restart);
+        let (mut control, _) = tokio::time::timeout(Duration::from_secs(5), router.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = tokio::time::timeout(
+            Duration::from_secs(5),
+            SamControl::default().read_line(&mut control),
+        )
+        .await
+        .expect("the startup SAM socket sends HELLO")
+        .unwrap();
+        assert!(hello.starts_with("HELLO "), "{hello}");
+        let available = tokio::time::timeout(Duration::from_secs(3), async {
+            wait_listeners(&[rpc]).await;
+            rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getnetworkinfo", json!([])).await
+        })
+        .await;
+        // Also let the pre-fix node reach cleanup after its missing early-RPC witness.
+        write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
+            .await
+            .unwrap();
+        wait_listeners(&[rpc]).await;
+        let logs = node.stop(rpc, Duration::from_secs(15)).await;
+        let network = available
+            .unwrap_or_else(|_| panic!("SAM must not block RPC (durable tip={durable})"))
+            .expect("getnetworkinfo completes while SAM HELLO is held");
+        assert!(network["error"].is_null(), "{network}");
+        assert!(network["result"]["version"].is_number(), "{network}");
+        if durable {
+            assert!(
+                logs.contains("durable scripthash head — resume IndexMode::Tip"),
+                "restart must use the durable-head startup path: {logs:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_filters_saved_identity_from_gossip_and_getaddr() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_net::i2p_sam::i2p_addr_from_sam_b64;
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::v2::write_v2_msg;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let destination = fake_i2p_destination(1);
+    let key = td.path().join("i2p/p2p.priv");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, &destination).unwrap();
+    let own = i2p_addr_from_sam_b64(&destination).unwrap();
+    let foreign = i2p_addr_from_sam_b64(&fake_i2p_destination(7)).unwrap();
+    let sam = FakeSam::start().await;
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = false;
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    cfg.apply_kv("net_permission", "addr@127.0.0.1").unwrap();
+    let node = spawn_run_p2p(cfg);
+    wait_listeners(&[rpc]).await;
+    native_i2p_readiness(rpc, false).await;
+    let p2p = published_listener(&td.path(), "p2p").await;
+    let mut sender = V2PlainSession::outbound_regtest(
+        TcpStream::connect(p2p).await.unwrap(),
+        "/saved-i2p-sender/",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let mut receiver = V2PlainSession::outbound_regtest(
+        TcpStream::connect(p2p).await.unwrap(),
+        "/saved-i2p-receiver/",
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 972).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rows = [own, foreign]
+        .into_iter()
+        .map(|addr| AddrV2Message {
+            time: now as u32,
+            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+            addr: addr.to_addrv2(),
+            port: 0,
+        })
+        .collect();
+    write_v2_msg(&mut sender.writer, NetworkMessage::AddrV2(rows))
+        .await
+        .unwrap();
+    ibd_i2p_barrier(&mut sender.reader, &mut sender.writer, 973).await;
+    let relayed = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 974).await;
+    write_v2_msg(&mut receiver.writer, NetworkMessage::GetAddr)
+        .await
+        .unwrap();
+    let fetched = ibd_i2p_barrier(&mut receiver.reader, &mut receiver.writer, 975).await;
+    drop(sender);
+    drop(receiver);
+    native_i2p_readiness(rpc, false).await;
+    stop_run_p2p(rpc, node).await;
+    for (phase, seen) in [("gossip relay", relayed), ("GETADDR reply", fetched)] {
+        assert!(
+            seen.contains(&foreign),
+            "foreign I2P address remains eligible for {phase}: {seen:?}"
+        );
+        assert!(
+            !seen.contains(&own),
+            "saved own identity escaped through {phase}: {seen:?}"
+        );
+    }
+    let saved = rbitcoin_net::AddrMan::load(&td.path().join("peers")).unwrap();
+    assert!(saved.dial_order().contains(&foreign));
+    assert!(!saved.dial_order().contains(&own));
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), destination);
+    let commands = sam.take_log();
+    assert!(
+        starts_with_any(&commands, "STREAM ACCEPT").is_empty(),
+        "{commands:?}"
+    );
+    for command in starts_with_any(&commands, "SESSION CREATE") {
+        assert_eq!(
+            rbitcoin_net::i2p_sam::sam_kv(&command, "DESTINATION"),
+            Some("TRANSIENT"),
+            "outgoing-only must not register the saved key: {command}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
+    use rbitcoin_net::i2p_sam::{write_line, SamControl};
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
+    cfg.listen.i2p_accept_incoming = false;
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    let node = spawn_run_p2p(cfg);
+    let available = tokio::time::timeout(Duration::from_secs(3), async {
+        wait_listeners(&[rpc]).await;
+        rbitcoin_test::jsonrpc::try_jsonrpc(rpc, "getnetworkinfo", json!([])).await
+    })
+    .await;
+    let available_ok = matches!(&available, Ok(Ok(reply))
+        if reply["error"].is_null() && reply["result"]["version"].is_number());
+    if !available_ok {
+        // Release the old synchronous setup before reporting the behavioral failure.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let (mut control, _) = router.accept().await.unwrap();
+            let hello = SamControl::default().read_line(&mut control).await.unwrap();
+            assert!(hello.starts_with("HELLO VERSION "));
+            write_line(&mut control, "HELLO REPLY RESULT=I2P_ERROR")
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+    wait_listeners(&[rpc]).await;
+    native_i2p_readiness(rpc, false).await;
+    assert!(!td.path().join("i2p/p2p.priv").exists());
+    tokio::time::timeout(Duration::from_secs(5), stop_run_p2p(rpc, node))
+        .await
+        .expect("outgoing-only SAM does not delay RPC shutdown");
+    assert!(
+        available_ok,
+        "outgoing-only SAM setup blocked ordinary RPC: {available:?}"
+    );
+}
+
+fn unusable_p2p_key(path: &std::path::Path, case: &str) -> &'static str {
+    let contents = if case == "empty" {
+        ""
+    } else {
+        "private-fixture-key-DO-NOT-LOG"
+    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+    if case == "unreadable" {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::read(path).is_ok() {
+            // Privileged and non-Unix runners still need a genuine read error.
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("preserve"), contents).unwrap();
+        }
+    }
+    contents
+}
+
+async fn saved_p2p_key_error_policy(case: &str) {
+    use rbitcoin_test::journey_node::JourneyNode;
+    use std::process::Command;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    for incoming in [true, false] {
+        let td = TestDatadir::new().unwrap();
+        rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+        let key = td.path().join("i2p/p2p.priv");
+        let contents = unusable_p2p_key(&key, case);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&key).unwrap().permissions().mode()
+        };
+        let sam = FakeSam::start().await;
+        let rpc = ephemeral_addr();
+        let conf = td.path().join("node.conf");
+        std::fs::write(&conf, "head_scale=tiny\n").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_journey-node"));
+        command
+            .arg("--datadir")
+            .arg(td.path())
+            .arg("--conf")
+            .arg(conf)
+            .args([
+                "--network",
+                "regtest",
+                "--listen=0",
+                "--no-seeds",
+                "--max-inbound",
+                "4",
+            ])
+            .arg("--i2p-sam")
+            .arg(sam.addr.to_string())
+            .arg("--rpc-listen")
+            .arg(rpc.to_string());
+        if incoming {
+            command.arg("--i2p-accept-incoming");
+        }
+        let node = JourneyNode::spawn(command);
+        let logs = if incoming {
+            let logs = node.wait_failure(Duration::from_secs(5)).await;
+            assert!(logs.contains(key.to_str().unwrap()), "{logs}");
+            assert!(TcpStream::connect(rpc).await.is_err());
+            logs
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), wait_listeners(&[rpc]))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("outgoing-only {case} RPC did not bind\n{}", node.log())
+                });
+            native_i2p_readiness(rpc, false).await;
+            let logs = node.stop(rpc, Duration::from_secs(15)).await;
+            assert!(
+                logs.lines().any(|line| {
+                    line.contains(" WARN ")
+                        && line.contains(key.to_str().unwrap())
+                        && line.contains("incoming disabled")
+                }),
+                "unusable saved key needs a path-bearing warning: {logs:?}"
+            );
+            logs
+        };
+        if !contents.is_empty() {
+            assert!(
+                logs.lines().all(|line| !line.contains(contents)),
+                "{logs:?}"
+            );
+        }
+        assert!(sam.take_log().is_empty(), "key policy must not contact SAM");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode(), mode);
+            if key.is_file() {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let saved = if key.is_dir() {
+            key.join("preserve")
+        } else {
+            key
+        };
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), contents);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_empty_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("empty").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_damaged_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("damaged").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outgoing_only_i2p_unreadable_saved_key_warns_while_incoming_refuses() {
+    saved_p2p_key_error_policy("unreadable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_i2p_ingress_without_tcp_reports_advertises_and_recovers() {
+    use bitcoin::p2p::message::NetworkMessage;
+    use bitcoin::p2p::Magic;
+    use rbitcoin_net::i2p_sam::{i2p_addr_from_sam_b64, write_line, SamControl};
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::v2::read_v2_frame;
+
+    let _installed = P2P_SAM_GATE.lock().await;
+    let td = TestDatadir::new().unwrap();
+    rbitcoin_test::jsonrpc::write_rpc_token(&td.path());
+    let mut sam = IncomingSam::start().await;
+    let rpc = ephemeral_addr();
+    let mut cfg = listen_and_exit_cfg(&td.path());
+    cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = true;
+    cfg.listen.max_inbound = 8;
+    cfg.apply_kv("net_permission", "relay@127.0.0.1").unwrap();
+    cfg.rpc.listen = Some(rpc);
+    cfg.max_run_secs = Some(60);
+    cfg.validate()
+        .expect("explicit native I2P ingress works with listen=0");
+
+    let mut node = spawn_run_p2p(cfg.clone());
+    let mut accepted = tokio::select! {
+        stream = sam.next_accept() => stream,
+        result = &mut node => panic!("node exited before native SAM registration: {result:?}"),
+    };
+    wait_listeners(&[rpc]).await;
+    let pending = native_i2p_readiness(rpc, false).await;
+    assert!(
+        pending["error"].is_null(),
+        "RPC works while ACCEPT ACK is held: {pending}"
+    );
+    assert!(!td.path().join("run/p2p.addr").exists());
+    let saved = std::fs::read(td.path().join("i2p/p2p.priv")).unwrap();
+    let own = i2p_addr_from_sam_b64(std::str::from_utf8(&saved).unwrap().trim()).unwrap();
+
+    write_line(&mut accepted, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let ready = native_i2p_readiness(rpc, true).await;
+    assert!(ready["result"]["localaddresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["address"] == own.host_str()));
+    let destination = fake_i2p_destination(2);
+    let remote = i2p_addr_from_sam_b64(&destination).unwrap();
+    write_line(&mut accepted, &destination).await.unwrap();
+    let before = native_i2p_peer(rpc, remote, false).await;
+    assert_eq!(before["network"], "i2p", "{before}");
+    assert_eq!(before["addrbind"], own.to_string(), "{before}");
+    assert_eq!(before["inbound"], true, "{before}");
+    assert_eq!(before["connection_type"], "inbound", "{before}");
+    assert_eq!(before["permissions"], json!([]), "{before}");
+
+    let mut peer = V2PlainSession::outbound_regtest(
+        accepted,
+        "/native-i2p-ingress-test/",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the accepted SAM socket completes ordinary BIP324 and VERSION/VERACK");
+    let after = native_i2p_peer(rpc, remote, true).await;
+    assert_eq!(after["id"], before["id"], "{before} -> {after}");
+    assert_eq!(after["network"], "i2p", "{after}");
+    assert_eq!(after["addrbind"], own.to_string(), "{after}");
+    assert_eq!(after["inbound"], true, "{after}");
+    assert_eq!(after["permissions"], json!([]), "{after}");
+    let advertised = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = read_v2_frame(&mut peer.reader, Magic::REGTEST)
+                .await
+                .unwrap();
+            if let NetworkMessage::AddrV2(rows) = frame.decode().into_payload() {
+                return rows
+                    .iter()
+                    .map(|row| rbitcoin_net::NetAddr::from_addrv2(row).unwrap())
+                    .collect::<Vec<_>>();
+            }
+        }
+    })
+    .await
+    .expect("the regular inbound peer receives an actual ADDRV2 self-announcement");
+    assert_eq!(advertised, vec![own]);
+
+    let mut waiting = sam.next_accept().await;
+    write_line(&mut waiting, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    native_i2p_readiness(rpc, true).await;
+    drop(waiting);
+    let mut replacement = sam.next_accept().await;
+    native_i2p_readiness(rpc, false).await;
+    assert_eq!(
+        std::fs::read(td.path().join("i2p/p2p.priv")).unwrap(),
+        saved
+    );
+    write_line(&mut replacement, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let recovered = native_i2p_readiness(rpc, true).await;
+    assert_eq!(
+        recovered["result"]["localaddresses"],
+        ready["result"]["localaddresses"]
+    );
+    assert!(!td.path().join("run/p2p.addr").exists());
+    let commands = sam.commands.lock().unwrap().clone();
+    assert!(
+        starts_with_any(&commands, "STREAM FORWARD").is_empty(),
+        "{commands:?}"
+    );
+    let creates = starts_with_any(&commands, "SESSION CREATE");
+    assert_eq!(creates.len(), 1, "{commands:?}");
+    let session_id = creates[0]
+        .split_whitespace()
+        .find(|field| field.starts_with("ID="))
+        .unwrap();
+    for accept in starts_with_any(&commands, "STREAM ACCEPT") {
+        assert!(
+            accept.split_whitespace().any(|field| field == session_id),
+            "{accept}: {session_id}"
+        );
+    }
+    stop_run_p2p(rpc, node).await;
+    peer.close();
+    drop(replacement);
+
+    let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.listen.i2p_sam = Some(router.local_addr().unwrap());
+    let pending_hello = tokio::spawn(async move {
+        let (mut stream, _) = router.accept().await.unwrap();
+        let hello = SamControl::default().read_line(&mut stream).await.unwrap();
+        assert!(hello.starts_with("HELLO VERSION "), "{hello}");
+        stream
+    });
+    let mut restarted = spawn_run_p2p(cfg);
+    let mut held = tokio::select! {
+        stream = tokio::time::timeout(Duration::from_secs(10), pending_hello) => {
+            stream.expect("native setup reaches the held HELLO").unwrap()
+        },
+        result = &mut restarted => panic!("node exited while native SAM HELLO was held: {result:?}"),
+    };
+    wait_listeners(&[rpc]).await;
+    native_i2p_readiness(rpc, false).await;
+    assert_eq!(
+        std::fs::read(td.path().join("i2p/p2p.priv")).unwrap(),
+        saved
+    );
+    tokio::time::timeout(Duration::from_secs(5), stop_run_p2p(rpc, restarted))
+        .await
+        .expect("RPC stop cancels pending native SAM HELLO before its IO timeout");
+    let mut byte = [0];
+    let read = tokio::time::timeout(Duration::from_secs(5), held.read(&mut byte))
+        .await
+        .expect("shutdown closes the pending native SAM control socket")
+        .unwrap();
+    assert_eq!(read, 0);
+    assert!(!td.path().join("run/p2p.addr").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3828,14 +5267,47 @@ async fn onion_listener_separates_source_ip_grants() {
     cfg.tor.control = Some(tor.addr);
     cfg.tor.password = Some(TOR_PASSWORD.into());
     cfg.rpc.listen = Some(rpc);
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    cfg.metrics = true;
     cfg.max_run_secs = Some(60);
 
     let node = spawn_run_p2p(cfg);
     wait_listeners(&[rpc]).await;
+    let health = published_listener(&td.path(), "health").await;
+    let streams = [
+        TcpStream::connect(direct).await.unwrap(),
+        TcpStream::connect(onion).await.unwrap(),
+    ];
+    let sockets = streams
+        .each_ref()
+        .map(|stream| stream.local_addr().unwrap());
+    let wait_for_peers = |established| async move {
+        let sources = sockets.map(|socket| socket.to_string());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+                if info["result"].as_array().is_some_and(|rows| {
+                    sources.iter().all(|source| {
+                        rows.iter().any(|row| {
+                            row["addr"] == source.as_str()
+                                && row["version"]
+                                    .as_u64()
+                                    .is_some_and(|version| (version > 0) == established)
+                        })
+                    })
+                }) {
+                    break info;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("both fixture peers with established={established}"))
+    };
+    let connecting = wait_for_peers(false).await;
+    let connecting_metrics = scrape_metrics(health).await;
     let mut connections = Vec::new();
-    for addr in [direct, onion] {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        let local = stream.local_addr().unwrap();
+    for ((stream, addr), local) in streams.into_iter().zip([direct, onion]).zip(sockets) {
         let handshake = connect_and_handshake(
             stream,
             bitcoin::p2p::Magic::REGTEST,
@@ -3853,8 +5325,37 @@ async fn onion_listener_separates_source_ip_grants() {
                 .unwrap(),
         );
     }
-    let info = jsonrpc(rpc, "getpeerinfo", json!([])).await;
+    let info = wait_for_peers(true).await;
+    let metrics = scrape_metrics(health).await;
     stop_run_p2p(rpc, node).await;
+    for (established, snapshot, samples) in [
+        (false, &connecting, connecting_metrics),
+        (true, &info, metrics),
+    ] {
+        let rows = snapshot["result"].as_array().unwrap();
+        for ((bind, socket), network) in [direct, onion]
+            .into_iter()
+            .zip(sockets)
+            .zip(["not_publicly_routable", "onion"])
+        {
+            let row = rows
+                .iter()
+                .find(|row| row["addrbind"] == bind.to_string())
+                .unwrap();
+            assert_eq!(row["addr"], socket.to_string(), "{snapshot}");
+            assert_eq!(
+                row["version"].as_u64().unwrap() > 0,
+                established,
+                "{snapshot}"
+            );
+            assert_eq!(row["network"], network, "{snapshot}");
+            assert_eq!(
+                samples[&format!("rbitcoin_peers{{network=\"{network}\"}}")],
+                1.0
+            );
+        }
+        assert_eq!(samples["rbitcoin_peers{network=\"ipv4\"}"], 0.0);
+    }
     let rows = info["result"].as_array().unwrap();
     for (bind, expected) in [(direct, json!(["relay"])), (onion, json!(["addr"]))] {
         let row = rows
@@ -3962,34 +5463,71 @@ async fn check_native_tor_listener_permissions(
 
     let info = registered.expect("both inbound peers registered");
     let rows = info["result"].as_array().unwrap();
-    for (bind, permissions) in binds.iter().zip([ordinary_permissions, &[]]) {
+    for ((bind, permissions), network) in binds
+        .iter()
+        .zip([ordinary_permissions, &[]])
+        .zip(["not_publicly_routable", "onion"])
+    {
         let row = rows.iter().find(|row| row["addrbind"] == *bind).unwrap();
         assert_eq!(row["permissions"], json!(permissions), "{info}");
+        assert_eq!(row["network"], network, "{info}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn native_tor_and_sam_keep_separate_targets_without_an_ordinary_bind() {
+async fn native_i2p_needs_no_tcp_target_beside_native_tor() {
+    let _installed = P2P_SAM_GATE.lock().await;
     let td = TestDatadir::new().unwrap();
     let tor = FakeTor::start().await;
     *tor.methods.lock().unwrap() = "HASHEDPASSWORD";
     let sam = FakeSam::start().await;
     let mut cfg = listen_and_exit_cfg(&td.path());
     cfg.apply_kv("listen", "0").unwrap();
+    cfg.listen.i2p_sam = Some(sam.addr);
+    cfg.listen.i2p_accept_incoming = true;
+    start_i2p_ready_and_exit(cfg.clone()).await;
+    assert!(!td.path().join("run/p2p.addr").exists());
+    let saved = std::fs::read(td.path().join("i2p/p2p.priv")).unwrap();
+    let first = sam.take_log();
+    assert!(
+        starts_with_any(&first, "STREAM FORWARD").is_empty(),
+        "{first:?}"
+    );
+    assert_eq!(
+        starts_with_any(&first, "STREAM ACCEPT").len(),
+        1,
+        "{first:?}"
+    );
+
     cfg.listen.listen_onion = true;
     cfg.tor.control = Some(tor.addr);
     cfg.tor.password = Some(TOR_PASSWORD.into());
-    cfg.listen.i2p_sam = Some(sam.addr);
-    cfg.listen.i2p_accept_incoming = true;
-    start_and_exit(cfg).await.unwrap();
+    start_i2p_ready_and_exit(cfg).await;
+    assert_eq!(
+        std::fs::read(td.path().join("i2p/p2p.priv")).unwrap(),
+        saved
+    );
 
     let primary = published_listener(&td.path(), "p2p").await;
-    let forwards = starts_with_any(&sam.take_log(), "STREAM FORWARD");
-    assert_eq!(forwards.len(), 1, "{forwards:?}");
-    assert!(forwards[0].contains(&format!("PORT={} ", primary.port())));
+    let commands = sam.take_log();
+    assert!(
+        starts_with_any(&commands, "STREAM FORWARD").is_empty(),
+        "{commands:?}"
+    );
+    assert_eq!(
+        starts_with_any(&commands, "STREAM ACCEPT").len(),
+        1,
+        "{commands:?}"
+    );
     let onions = starts_with_any(&tor.take_log(), "ADD_ONION ");
     assert_eq!(onions.len(), 1, "{onions:?}");
-    native_tor_port_mapping(&onions[0], primary);
+    assert!(
+        onions[0].ends_with(&format!(
+            "Port={},{primary}",
+            Network::Regtest.default_p2p_port()
+        )),
+        "Tor uses the sole TCP listener: {onions:?}"
+    );
 }
 
 /// An operator publishes P2P, Electrum, and Esplora as onion and I2P
@@ -4000,6 +5538,7 @@ async fn native_tor_and_sam_keep_separate_targets_without_an_ordinary_bind() {
 /// saved values. `getnetworkinfo` lists the `ServiceID`s from those replies.
 #[tokio::test(flavor = "multi_thread")]
 async fn tor_control_onion_lifecycle() {
+    let _installed = P2P_SAM_GATE.lock().await;
     let td = TestDatadir::new().unwrap();
     let dir = td.path();
     let tor = FakeTor::start().await;
@@ -4194,7 +5733,18 @@ async fn tor_control_onion_lifecycle() {
     cfg.max_run_secs = Some(60);
     let node = spawn_run_p2p(cfg);
     wait_listeners(&[electrum, esplora, rpc]).await;
-    let info = jsonrpc(rpc, "getnetworkinfo", json!([])).await;
+    native_i2p_readiness(rpc, true).await;
+    let info = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = jsonrpc(rpc, "getnetworkinfo", json!([])).await;
+            if info["result"]["localaddresses"].as_array().unwrap().len() == 4 {
+                break info;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all wallet and P2P overlay addresses are published");
     let local: Vec<(String, u64)> = info["result"]["localaddresses"]
         .as_array()
         .unwrap_or_else(|| panic!("{info}"))
@@ -4223,7 +5773,8 @@ async fn tor_control_onion_lifecycle() {
     let sam_replies = sam.take_replies();
     let dests = sam_destinations(&sam_replies);
     assert_eq!(dests.len(), 3, "{sam_replies:?}");
-    let i2p_p2p = rbitcoin_net::i2p_addr_from_sam_b64(&dests[0])
+    let p2p_destination = std::fs::read_to_string(dir.join("i2p/p2p.priv")).unwrap();
+    let i2p_p2p = rbitcoin_net::i2p_addr_from_sam_b64(p2p_destination.trim())
         .expect("sam destination")
         .host_str();
     assert!(local.iter().any(|(a, _)| *a == i2p_p2p), "{local:?}");
@@ -4252,11 +5803,23 @@ async fn tor_control_onion_lifecycle() {
             let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{name} onion key mode");
         }
-        let dest = dir.join("i2p").join(format!("{name}.priv"));
-        assert_eq!(std::fs::read_to_string(&dest).unwrap().trim(), dests[n]);
     }
-    let forwards = starts_with_any(&sam.take_log(), "STREAM FORWARD");
-    for port in [p2p.port(), electrum.port(), esplora.port()] {
+    let commands = sam.take_log();
+    let original_destinations = assert_sam_service_destinations(
+        &commands,
+        &sam.take_destinations(),
+        &dir,
+        electrum,
+        esplora,
+    );
+    assert_eq!(
+        starts_with_any(&commands, "STREAM ACCEPT").len(),
+        1,
+        "{commands:?}"
+    );
+    let forwards = starts_with_any(&commands, "STREAM FORWARD");
+    assert_eq!(forwards.len(), 2, "{forwards:?}");
+    for port in [electrum.port(), esplora.port()] {
         assert!(
             forwards
                 .iter()
@@ -4270,7 +5833,7 @@ async fn tor_control_onion_lifecycle() {
     *tor.methods.lock().unwrap() = "SAFECOOKIE";
     let mut cfg = services_cfg();
     cfg.tor.cookie = Some(cookie.clone());
-    start_and_exit(cfg).await.expect("SAFECOOKIE restart");
+    start_i2p_ready_and_exit(cfg).await;
     let second = tor.take_log();
     assert_eq!(
         starts_with_any(&second, "AUTHCHALLENGE SAFECOOKIE ").len(),
@@ -4290,7 +5853,19 @@ async fn tor_control_onion_lifecycle() {
     {
         assert_eq!(*line, format!("ADD_ONION {key} {target}"));
     }
-    let creates = starts_with_any(&sam.take_log(), "SESSION CREATE");
+    let commands = sam.take_log();
+    let restarted_destinations = assert_sam_service_destinations(
+        &commands,
+        &sam.take_destinations(),
+        &dir,
+        electrum,
+        esplora,
+    );
+    assert_eq!(
+        restarted_destinations, original_destinations,
+        "each service keeps its original destination across restart"
+    );
+    let creates = starts_with_any(&commands, "SESSION CREATE");
     assert_eq!(creates.len(), 3, "{creates:?}");
     for dest in &dests {
         let needle = format!("DESTINATION={dest} ");
@@ -4307,7 +5882,7 @@ async fn tor_control_onion_lifecycle() {
         cfg.esplora_onion = esplora_on;
         cfg.electrum_i2p = esplora_on;
         cfg.esplora_i2p = electrum_on;
-        start_and_exit(cfg).await.expect("wallet overlay switches");
+        start_i2p_ready_and_exit(cfg).await;
         let onion_lines = starts_with_any(&tor.take_log(), "ADD_ONION ");
         let onions: Vec<&str> = onion_lines
             .iter()
@@ -4327,7 +5902,7 @@ async fn tor_control_onion_lifecycle() {
         );
         let forwards = starts_with_any(&sam.take_log(), "STREAM FORWARD");
         for (on, port) in [
-            (true, p2p.port()),
+            (false, p2p.port()),
             (esplora_on, electrum.port()),
             (electrum_on, esplora.port()),
         ] {
@@ -4339,8 +5914,7 @@ async fn tor_control_onion_lifecycle() {
         let _ = (tor.take_replies(), sam.take_replies());
     }
 
-    // The wallet I2P switches need SAM, not --i2p-accept-incoming, which
-    // forwards P2P only.
+    // The wallet I2P switches need SAM independently of native P2P ingress.
     let mut cfg = services_cfg();
     cfg.tor.cookie = Some(cookie.clone());
     cfg.listen.i2p_accept_incoming = false;

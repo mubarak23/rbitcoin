@@ -5,6 +5,7 @@ use base64::Engine;
 use bitcoin_hashes::{hmac, sha256, Hash, HashEngine};
 use rbitcoin_log::{debug, info, warn};
 use rbitcoin_net::PeerHub;
+use rbitcoin_primitives::DisjointBits;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -689,12 +690,12 @@ pub fn hex32(s: &str, field: &str) -> Result<[u8; 32], NodeError> {
         )));
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nybble(chunk[0])
             .ok_or_else(|| NodeError::Init(format!("tor control {field} has non-hex content")))?;
         let lo = hex_nybble(chunk[1])
             .ok_or_else(|| NodeError::Init(format!("tor control {field} has non-hex content")))?;
-        out[i] = (hi << 4) | lo;
+        out[i] = DisjointBits::place_above(u64::from(lo), u64::from(hi), 4) as u8;
     }
     Ok(out)
 }

@@ -60,6 +60,27 @@ fn pack8_roundtrip_modes() {
 }
 
 #[test]
+fn pack8_slab_fields_stay_in_their_bits() {
+    let off = SH8_OFF_MASK;
+    let used = 0xffffu16;
+    let class = SH8_CLASS_MASK as u8;
+    let v = ShHeadValue::slab(class, used, off);
+    let w = pack8(&v).unwrap();
+    assert_eq!(w & SH8_OFF_MASK, off);
+    assert_eq!((w >> SH8_USED_SHIFT) & SH8_USED_MASK, u64::from(used));
+    assert_eq!((w >> SH8_CLASS_SHIFT) & SH8_CLASS_MASK, u64::from(class));
+    assert_eq!(w >> SH8_MODE_SHIFT, 1);
+    assert_eq!(
+        w,
+        off + (u64::from(used) << SH8_USED_SHIFT)
+            + (u64::from(class) << SH8_CLASS_SHIFT)
+            + (1u64 << SH8_MODE_SHIFT)
+    );
+    let extent = pack8(&ShHeadValue::extent(8192)).unwrap();
+    assert_eq!(extent, 8192 + (3u64 << SH8_MODE_SHIFT));
+}
+
+#[test]
 fn pack8_mode_11_extent_roundtrip() {
     let v = ShHeadValue::extent(8192);
     let w = pack8(&v).unwrap();
@@ -125,4 +146,39 @@ fn unpack8_bad_mode_errors() {
         Err(StoreError::Corrupt(m)) => assert_eq!(m, INDEX_REFUSE_PAGED_SH),
         other => panic!("mode 10 must be INDEX_REFUSE_PAGED_SH, got {other:?}"),
     }
+}
+
+/// pack8 overflow neighborhood: each field independently, and one-over the mask.
+#[test]
+fn pack8_overflow_bounds() {
+    let max_fk = ShHeadValue::inline_one(Fk(SH8_PAYLOAD62));
+    assert_eq!(pack8(&max_fk).unwrap(), SH8_PAYLOAD62);
+    assert!(matches!(
+        pack8(&ShHeadValue::inline_one(Fk(SH8_PAYLOAD62 + 1))),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    let max_off = ShHeadValue::slab(0, 2, SH8_OFF_MASK);
+    assert!(pack8(&max_off).is_ok());
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(0, 2, SH8_OFF_MASK + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
+    let max_class = SH8_CLASS_MASK as u8;
+    assert!(pack8(&ShHeadValue::slab(max_class, 2, 0)).is_ok());
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(max_class + 1, 2, 0)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        pack8(&ShHeadValue::slab(max_class + 1, 2, SH8_OFF_MASK + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    let max_page = ShHeadValue::extent(SH8_PAYLOAD62);
+    assert_eq!(pack8(&max_page).unwrap() & SH8_PAYLOAD62, SH8_PAYLOAD62);
+    assert!(matches!(
+        pack8(&ShHeadValue::extent(SH8_PAYLOAD62 + 1)),
+        Err(StoreError::Corrupt(_))
+    ));
 }

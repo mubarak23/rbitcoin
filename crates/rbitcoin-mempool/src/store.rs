@@ -8,8 +8,9 @@
 //! | `{datadir}/mempool/tx.body` | **This file** — unconfirmed live set only |
 //!
 //! Schema **4** packed live records (`fee‖weight‖sigops‖accept_secs‖…`); schema 1–3
-//! recode on open. Body is append-only (`body_persisted_len`);
-//! `persist_due` appends the new records, syncs them, then writes and syncs
+//! recode on open. The body grows by appends (`body_persisted_len`); only the
+//! sigop-cost backfill rewrites a committed record. `persist_due` appends the
+//! new records, syncs them, then writes and syncs
 //! the body length, and only then publishes the new LIVE slots and meta as
 //! one `guard/flush` mark. Compact still renames packed images. An admit
 //! compacts first when dead payloads reach the live payload bytes, so a full
@@ -19,7 +20,7 @@
 //! Open keeps LIVE rows inside the logical body and returns [`MempoolError::Corrupt`]
 //! for an in-range payload that does not decode. The hub moves that image aside.
 //!
-//! # Transport (phase 5b M2)
+//! # Transport
 //!
 //! Process-owned buffers (`meta` fields + `slots` / `body` `Vec`s) are the
 //! source of truth. Sidecar files are updated with normal `read`/`write` /
@@ -43,7 +44,7 @@ use std::time::Instant;
 
 /// File magic: `rBMP` (rbitcoin mempool).
 pub const MEM_MAGIC: [u8; 4] = *b"rBMP";
-/// Schema version for the meta header.
+/// Schema version stamped in the meta, slots, and body headers.
 pub const MEM_SCHEMA: u16 = 4;
 
 #[doc(hidden)]

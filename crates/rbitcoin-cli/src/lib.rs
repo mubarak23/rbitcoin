@@ -69,6 +69,13 @@ const CONVERT_PARAMS: &[(&str, usize, &str, ParamFormat)] = &[
     ("getrawtransaction", 1, "verbosity", ParamFormat::Json),
     ("gettxout", 1, "n", ParamFormat::Json),
     ("gettxout", 2, "include_mempool", ParamFormat::Json),
+    (
+        "gettxoutsetinfo",
+        1,
+        "hash_or_height",
+        ParamFormat::JsonOrString,
+    ),
+    ("gettxoutsetinfo", 2, "use_index", ParamFormat::Json),
     ("gettxspendingprevout", 0, "outputs", ParamFormat::Json),
     ("importmempool", 1, "options", ParamFormat::Json),
     // The three bools share positional slot 1 with `options` in the handler, so
@@ -103,6 +110,8 @@ const CONVERT_PARAMS: &[(&str, usize, &str, ParamFormat)] = &[
         "maxburnamount",
         ParamFormat::JsonOrString,
     ),
+    ("setban", 2, "bantime", ParamFormat::Json),
+    ("setban", 3, "absolute", ParamFormat::Json),
     ("setmocktime", 0, "timestamp", ParamFormat::Json),
     ("stop", 0, "wait", ParamFormat::Json),
     ("submitpackage", 0, "package", ParamFormat::Json),

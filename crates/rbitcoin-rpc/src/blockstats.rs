@@ -1,8 +1,9 @@
 //! Core `getblockstats` — stamped `txstat` rows, reconstruct fallback.
 
+use crate::methods::chain::{median_time_past_header, parse_hash_or_height, HashOrHeight};
 use crate::methods::{
-    map_query, parse_hash32_display, rpc_error, RpcContext, RpcParams, ERR_INVALID_ADDRESS_OR_KEY,
-    ERR_INVALID_PARAMETER, ERR_MISC,
+    core_arg_types, json_type_name, map_query, rpc_error, RpcContext, RpcParams,
+    ERR_INVALID_PARAMETER, ERR_MISC, ERR_TYPE_ERROR,
 };
 use bitcoin::consensus::encode::VarInt;
 use bitcoin::hashes::Hash;
@@ -599,50 +600,26 @@ pub fn help_err() -> Value {
     rpc_error(ERR_MISC, HELP)
 }
 
-#[doc(hidden)]
-pub fn parse_stats(params: &RpcParams) -> Result<Vec<String>, Value> {
-    match params.get(1, "stats") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(a)) => {
-            let mut out = Vec::with_capacity(a.len());
-            for v in a {
-                let s = v.as_str().ok_or_else(|| {
-                    rpc_error(ERR_INVALID_PARAMETER, "Invalid parameter, expected string")
-                })?;
-                out.push(s.to_string());
-            }
-            Ok(out)
-        }
-        Some(_) => Err(rpc_error(
-            ERR_INVALID_PARAMETER,
-            "Invalid parameter, expected array",
-        )),
-    }
-}
-
-#[doc(hidden)]
-pub enum HashOrHeight {
-    Height(i64),
-    Hash([u8; 32]),
-}
-
-#[doc(hidden)]
-pub fn parse_hash_or_height(v: &Value) -> Result<HashOrHeight, Value> {
-    if let Some(n) = v.as_i64() {
-        return Ok(HashOrHeight::Height(n));
-    }
-    if let Some(n) = v.as_u64() {
-        return Ok(HashOrHeight::Height(n as i64));
-    }
-    if let Some(s) = v.as_str() {
-        let h = parse_hash32_display(s)
-            .map_err(|_| rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-        return Ok(HashOrHeight::Hash(h));
-    }
-    Err(rpc_error(
-        ERR_INVALID_PARAMETER,
-        "hash_or_height must be a hash string or height",
-    ))
+/// Core reads each name with `get_str` after `ParseHashOrHeight`, into a
+/// `std::set`: byte order, duplicates collapsed.
+fn stat_names(params: &RpcParams) -> Result<Vec<String>, Value> {
+    let list = params.get_array(1, "stats").map_or(&[][..], Vec::as_slice);
+    let mut names = list
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => Ok(s.clone()),
+            other => Err(rpc_error(
+                ERR_TYPE_ERROR,
+                format!(
+                    "JSON value of type {} is not of expected type string",
+                    json_type_name(other)
+                ),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 #[doc(hidden)]
@@ -650,10 +627,10 @@ pub type PrevoutMap = std::collections::HashMap<OutPoint, TxOut>;
 
 /// Every non-coinbase input of a connected block resolves: in-block parents
 /// from the block, the rest through the spender's `input.body` edges.
-#[doc(hidden)]
-pub fn prevout_map_for_block(
+fn prevout_map_for_block(
     ctx: &RpcContext,
     height: Height,
+    fks: &[Fk],
     block: &Block,
 ) -> Result<PrevoutMap, Value> {
     let store_err = |e: rbitcoin_store::StoreError| rpc_error(ERR_MISC, e.to_string());
@@ -676,11 +653,10 @@ pub fn prevout_map_for_block(
             );
         }
     }
-    let fks = ctx.query.block_tx_fks(height).map_err(store_err)?;
     if fks.len() != block.txdata.len() {
         return Err(broken("tx count".into()));
     }
-    for (tx, fk) in block.txdata.iter().zip(fks).skip(1) {
+    for (tx, &fk) in block.txdata.iter().zip(fks).skip(1) {
         let (_, prevs) = ctx
             .query
             .store()
@@ -716,15 +692,13 @@ pub fn prevout_map_for_block(
     Ok(map)
 }
 
-#[doc(hidden)]
-pub fn stats_for_stamped(
+fn stats_for_stamped(
     ctx: &RpcContext,
     height: Height,
     stamped: &StampedTxstatBlock,
     want: &[String],
 ) -> Result<BlockStats, Value> {
-    let mediantime = rbitcoin_query::median_time_past(ctx.query.as_ref(), height)
-        .unwrap_or(stamped.rec.timestamp);
+    let mediantime = median_time_past_header(ctx, &stamped.rec)?;
     let params = match ctx.chain.as_ref() {
         Some(c) => c.params.clone(),
         None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
@@ -776,15 +750,14 @@ pub fn stats_for_stamped(
     ))
 }
 
-#[doc(hidden)]
-pub fn stats_for_connected(
+fn stats_for_connected(
     ctx: &RpcContext,
     height: Height,
+    rec: &HeaderRecord,
     block: &Block,
     parents: &PrevoutMap,
 ) -> Result<BlockStats, Value> {
-    let mediantime =
-        rbitcoin_query::median_time_past(ctx.query.as_ref(), height).unwrap_or(block.header.time);
+    let mediantime = median_time_past_header(ctx, rec)?;
     let params = match ctx.chain.as_ref() {
         Some(c) => c.params.clone(),
         None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
@@ -796,74 +769,112 @@ pub fn stats_for_connected(
     .map_err(|e| rpc_error(ERR_MISC, e))
 }
 
+fn block_changed_err() -> Value {
+    rpc_error(ERR_MISC, "block changed during getblockstats")
+}
+
+fn ensure_block_pinned(ctx: &RpcContext, height: Height, header_fk: Fk) -> Result<(), Value> {
+    let live = ctx
+        .query
+        .store()
+        .confirmed
+        .get(height)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+    if live != Some(header_fk) {
+        return Err(block_changed_err());
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+type BlockstatsHook = Box<dyn FnOnce(&RpcContext)>;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BEFORE_BLOCKSTATS_COMPUTE: std::cell::RefCell<Option<BlockstatsHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` once in the next `getblockstats` on this thread after loading the
+/// block's `txstat` rows or wire body and before reading its prevouts and
+/// finalizing the response.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn before_next_blockstats_compute(f: impl FnOnce(&RpcContext) + 'static) {
+    BEFORE_BLOCKSTATS_COMPUTE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(debug_assertions)]
+fn fire_before_blockstats_compute(ctx: &RpcContext) {
+    if let Some(f) = BEFORE_BLOCKSTATS_COMPUTE.with(|h| h.borrow_mut().take()) {
+        f(ctx);
+    }
+}
+
 /// `getblockstats hash_or_height ( stats )`
 pub fn getblockstats(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["hash_or_height", "stats"])?;
     if params.pos_len() > 2 {
         return Err(help_err());
     }
-    let Some(raw) = params.get(0, "hash_or_height") else {
-        return Err(help_err());
+    // A named `stats` alone leaves a hole that Core fills with null.
+    let raw = match params.get(0, "hash_or_height") {
+        Some(raw) => raw,
+        None if params.get(1, "stats").is_some() => &Value::Null,
+        None => return Err(help_err()),
     };
-    let want = parse_stats(params)?;
+    core_arg_types(
+        params,
+        &[("hash_or_height", None), ("stats", Some("array"))],
+    )?;
     let tip = ctx.query.tip_height().map(|h| h.0).unwrap_or(0);
-
-    let height = match parse_hash_or_height(raw)? {
-        HashOrHeight::Height(h) => {
-            if h < 0 {
-                return Err(rpc_error(
-                    ERR_INVALID_PARAMETER,
-                    format!("Target block height {h} is negative"),
-                ));
-            }
-            if h > i64::from(tip) {
-                return Err(rpc_error(
-                    ERR_INVALID_PARAMETER,
-                    format!("Target block height {h} after current tip {tip}"),
-                ));
-            }
-            Height(h as u32)
-        }
-        HashOrHeight::Hash(hash) => {
-            match ctx
-                .query
-                .height_of_hash(&hash)
-                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            {
-                Some(height) => height,
-                None => {
-                    if ctx
-                        .query
-                        .get_header_by_hash(&hash)
-                        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-                        .is_some()
-                    {
-                        return Err(rpc_error(
-                            ERR_MISC,
-                            "Block not available (not fully downloaded)",
-                        ));
-                    }
-                    return Err(rpc_error(ERR_INVALID_ADDRESS_OR_KEY, "Block not found"));
-                }
-            }
-        }
+    let target = parse_hash_or_height(ctx, raw, tip)?;
+    let want = stat_names(params)?;
+    let HashOrHeight::Active { height, hash } = target else {
+        return Err(rpc_error(
+            ERR_MISC,
+            "Block not available (not fully downloaded)",
+        ));
     };
+    let (header_fk, rec) = ctx
+        .query
+        .header_at_height(height)
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        .filter(|(_, r)| hash.is_none_or(|want| r.hash == want))
+        .ok_or_else(block_changed_err)?;
 
     if let Some(stamped) = ctx
         .query
-        .stamped_txstat_block(height)
+        .stamped_txstat_header(header_fk, rec.clone())
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
     {
+        #[cfg(debug_assertions)]
+        fire_before_blockstats_compute(ctx);
         let stats = stats_for_stamped(ctx, height, &stamped, &want)?;
+        ensure_block_pinned(ctx, height, header_fk)?;
         return stats.select(&want);
     }
 
+    ctx.query
+        .require_seqsigwit_at(height)
+        .map_err(|e| map_query(e, ERR_MISC, "Block not available (pruned data)"))?;
+    let tx_fks = ctx
+        .query
+        .header_tx_fks(header_fk, Some(&rec.hash))
+        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        .ok_or_else(|| rpc_error(ERR_MISC, "confirmed header missing body list"))?;
     let block = ctx
         .query
-        .reconstruct_block_at_height(height)
+        .reconstruct_archived_block_from_parts(rec.clone(), tx_fks.clone())
         .map_err(|e| map_query(e, ERR_MISC, "Block not available (pruned data)"))?;
-    let parents = prevout_map_for_block(ctx, height, &block)?;
+    if block.block_hash().to_byte_array() != rec.hash {
+        return Err(rpc_error(ERR_MISC, "reconstruct hash mismatch"));
+    }
+    #[cfg(debug_assertions)]
+    fire_before_blockstats_compute(ctx);
+    let parents = prevout_map_for_block(ctx, height, &tx_fks, &block)?;
+    let stats = stats_for_connected(ctx, height, &rec, &block, &parents)?;
+    ensure_block_pinned(ctx, height, header_fk)?;
     let _ = ctx.query.stamp_txstat_from_block(height, &block);
-    let stats = stats_for_connected(ctx, height, &block, &parents)?;
     stats.select(&want)
 }

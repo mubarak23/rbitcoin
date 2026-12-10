@@ -131,7 +131,6 @@ fn parse_named_flag_bits(s: &str) -> TxFlags {
 fn parse_tx_valid_flags(s: &str) -> TxFlags {
     let disabled = parse_named_flag_bits(s);
     let mut f = all_implemented_flags();
-    // Disable bits listed in the fixture string.
     if disabled.p2sh {
         f.p2sh = false;
     }

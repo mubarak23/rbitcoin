@@ -35,6 +35,8 @@ fn create_syncs_the_head_and_multi_list_before_any_mark() {
 fn dense_load_inserts_until_full_without_rehash() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
+    assert!(!h.at_load_cap());
+    assert_eq!(h.multi_count(), 0);
     for i in 0u64..50 {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&i.to_le_bytes());
@@ -64,6 +66,7 @@ fn dense_load_inserts_until_full_without_rehash() {
     );
     assert_eq!(h.slots(), 64);
     assert_eq!(h.get(&[0u8; 32]).unwrap(), Some(Fk(1)));
+    assert!(h.at_load_cap());
     cleanup_hh(&path);
 }
 
@@ -164,6 +167,47 @@ fn torn_chunk_restores_from_ahead_image() {
         !mark.exists(),
         "open must remove the applied header.head mark"
     );
+    cleanup_hh(&path);
+}
+
+/// The header table names up to 2,000 rows per head insert, and in a large
+/// head each row sits in its own chunk. The cache holds them all, so the
+/// batch is one mark and one set of syncs, not one per 256 chunks.
+#[test]
+fn a_full_header_batch_reaches_the_head_under_one_mark() {
+    let path = tmp_path();
+    let slots = 1u64 << 18;
+    let mut chunks = std::collections::BTreeSet::new();
+    let batch: Vec<([u8; 32], Fk)> = (0u64..)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&i.to_le_bytes());
+            key
+        })
+        .filter(|key| {
+            chunks.insert(HashHead::hash_slot(&head_key_prefix(key), slots) / SLOTS_PER_CHUNK)
+        })
+        .take(2_001)
+        .enumerate()
+        .map(|(i, key)| (key, Fk(i as u64 + 1)))
+        .collect();
+    {
+        let h = HashHead::create_with_slots(&path, slots).unwrap();
+        // An empty head takes its first batch as one whole-table write.
+        h.insert_many(&batch[..1]).unwrap();
+        h.flush().unwrap();
+        fail_next_hash_head_flush_after_ahead(&path);
+        assert!(
+            h.insert_many(&batch[1..]).is_err(),
+            "the failpoint must stop the first flush before its pwrite"
+        );
+    }
+    let h = HashHead::open(&path).unwrap();
+    let missing = batch
+        .iter()
+        .filter(|(key, fk)| h.get(key).unwrap() != Some(*fk))
+        .count();
+    assert_eq!(missing, 0, "rows the batch's first mark did not hold");
     cleanup_hh(&path);
 }
 
@@ -333,8 +377,59 @@ fn bulk_fill_empty_roundtrip() {
     cleanup_hh(&path);
 }
 
+/// Whether `fallocate` reserves blocks on the filesystem under `dir`. Where
+/// it does not, a grow extends the length only and the file stays sparse.
+#[cfg(target_os = "linux")]
+fn fallocate_reserves(dir: &std::path::Path) -> bool {
+    use rbitcoin_store::file::{fallocate_unsupported, try_fallocate};
+    let probe = dir.join("fallocate-probe");
+    let file = std::fs::File::create(&probe).unwrap();
+    let reserves = match try_fallocate(&file, 4096) {
+        Ok(()) => true,
+        Err(e) if fallocate_unsupported(&e) => false,
+        Err(e) => panic!("fallocate probe in {}: {e}", dir.display()),
+    };
+    drop(file);
+    std::fs::remove_file(&probe).unwrap();
+    reserves
+}
+
+/// A head's file is exactly `need` long. Where `fallocate` reserves, every
+/// byte of it is allocated, so a slot write cannot hit a full disk, and no
+/// tail past it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn assert_reserves_exactly(path: &std::path::Path, need: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    assert_eq!(meta.len(), need, "{}", path.display());
+    if !fallocate_reserves(path.parent().unwrap()) {
+        return;
+    }
+    let allocated = meta.blocks() * 512;
+    assert!(
+        allocated >= need && allocated < need + 64 * 1024,
+        "{}: {allocated} allocated for {need}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn create_with_slots_sparse_presize() {
+fn create_and_replace_reserve_exactly_the_slot_table() {
+    let path = tmp_path();
+    let slots = 1 << 16;
+    let need = |slots: u64| rbitcoin_store::file::FILE_HEADER_LEN as u64 + SLOT_SIZE as u64 * slots;
+    let h = HashHead::create_with_slots(&path, slots).unwrap();
+    assert_reserves_exactly(&path, need(slots));
+    let grown = path.with_file_name("grown.head");
+    let g = HashHead::create_replaced_oa(&grown, slots * 2).unwrap();
+    assert_reserves_exactly(&grown, need(slots * 2));
+    drop((h, g));
+    cleanup_hh(&path);
+}
+
+#[test]
+fn create_with_slots_presize() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 1024).unwrap();
     assert_eq!(h.state.lock().unwrap().slots, 1024);
@@ -495,11 +590,19 @@ fn head_scale_prefix_and_pack_helpers() {
     let p = head_key_prefix(&full);
     assert_eq!(&p[..], &full[..16]);
     assert_eq!(pack_sole(Fk(7)), 7);
+    // Multi-list journeys pack a small fk. Bit 56 is the low field those
+    // journeys never place; subtracting 128 from that byte clears bit 63.
     let pm = pack_multi(Fk(3));
-    assert_ne!(pm & MULTI_BIT, 0);
+    assert_eq!(pm, (1u64 << 63) | 3);
     let (multi, fk) = unpack_value(pm);
     assert!(multi);
     assert_eq!(fk, Fk(3));
+    let wide = Fk((1u64 << 56) | 3);
+    let pm = pack_multi(wide);
+    assert_eq!(pm, (1u64 << 63) | (1u64 << 56) | 3);
+    let (multi, fk) = unpack_value(pm);
+    assert!(multi);
+    assert_eq!(fk, wide);
     let (multi, fk) = unpack_value(42);
     assert!(!multi);
     assert_eq!(fk, Fk(42));
@@ -513,6 +616,7 @@ fn rewrite_to_slots_replaces_file_keeps_keys() {
     k_multi[0] = 0x11;
     h.insert(&k_multi, Fk(1)).unwrap();
     h.insert(&k_multi, Fk(2)).unwrap();
+    assert_eq!(h.multi_count(), 2);
     let mut k_sole = [0u8; 32];
     k_sole[0] = 0x22;
     h.insert(&k_sole, Fk(3)).unwrap();
@@ -651,5 +755,171 @@ fn a_first_insert_writes_only_the_pages_it_fills() {
     drop(h);
     let h = HashHead::open(&path).unwrap();
     assert_eq!(h.get_all(&key).unwrap(), vec![Fk(7)]);
+    cleanup_hh(&path);
+}
+
+fn key_for_slot(slot: u64, slots: u64) -> [u8; 32] {
+    for i in 0u64.. {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&i.to_le_bytes());
+        if HashHead::hash_slot(&head_key_prefix(&key), slots) == slot {
+            return key;
+        }
+    }
+    unreachable!("no key hashed to slot {slot} of {slots}")
+}
+
+/// Open walks 4096-slot batches. A key in the second batch is at
+/// `header + slot * SLOT_SIZE`, and `slots - slot` is the remainder.
+#[test]
+fn open_reads_a_key_in_the_second_4096_slot_batch() {
+    let path = tmp_path();
+    let slots = 8192u64;
+    let key = key_for_slot(5000, slots);
+    {
+        let h = HashHead::create_with_slots(&path, slots).unwrap();
+        h.insert(&key, Fk(9)).unwrap();
+        h.flush().unwrap();
+    }
+    let h = HashHead::open(&path).unwrap();
+    assert_eq!(h.get(&key).unwrap(), Some(Fk(9)));
+    assert_eq!(h.occupied(), 1);
+    let h = h.rewrite_to_slots(16_384).unwrap();
+    assert_eq!(h.slots(), 16_384);
+    assert_eq!(h.get(&key).unwrap(), Some(Fk(9)));
+    cleanup_hh(&path);
+}
+
+/// Rewrite copies with the same batch offset. Two keys whose new home is the
+/// last slot wrap with `(slot + 1) & (slots - 1)`.
+#[test]
+fn rewrite_places_keys_that_wrap_the_last_slot() {
+    let path = tmp_path();
+    let k1 = key_for_slot(63, 64);
+    let k2 = {
+        let skip = k1;
+        let mut found = None;
+        for i in 0u64.. {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&i.to_le_bytes());
+            if key == skip {
+                continue;
+            }
+            if HashHead::hash_slot(&head_key_prefix(&key), 64) == 63 {
+                found = Some(key);
+                break;
+            }
+        }
+        found.expect("second key for slot 63")
+    };
+    let h = HashHead::create_with_slots(&path, 32).unwrap();
+    h.insert(&k1, Fk(1)).unwrap();
+    h.insert(&k2, Fk(2)).unwrap();
+    h.flush().unwrap();
+    let h = h.rewrite_to_slots(64).unwrap();
+    assert_eq!(h.slots(), 64);
+    assert_eq!(h.get_all(&k1).unwrap(), vec![Fk(1)]);
+    assert_eq!(h.get_all(&k2).unwrap(), vec![Fk(2)]);
+    cleanup_hh(&path);
+}
+
+/// A header-only file is `body == 0`, not a non-multiple of the slot size.
+/// A short remainder is the other arm of that or.
+#[test]
+fn open_rejects_an_empty_hash_head_body() {
+    let path = tmp_path();
+    std::fs::write(
+        &path,
+        rbitcoin_store::file::encode_leading_header(
+            rbitcoin_primitives::TableKind::HashHead,
+            rbitcoin_store::file::FILE_HEADER_LEN as u64,
+        ),
+    )
+    .unwrap();
+    match HashHead::open(&path) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("hash head size"), "{m}"),
+        _ => panic!("empty body must be Corrupt size"),
+    }
+    let short = tmp_path();
+    let mut raw = rbitcoin_store::file::encode_leading_header(
+        rbitcoin_primitives::TableKind::HashHead,
+        rbitcoin_store::file::FILE_HEADER_LEN as u64 + 8,
+    )
+    .to_vec();
+    raw.resize(rbitcoin_store::file::FILE_HEADER_LEN + 8, 0);
+    std::fs::write(&short, &raw).unwrap();
+    match HashHead::open(&short) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("hash head size"), "{m}"),
+        _ => panic!("a non-multiple body must be Corrupt size"),
+    }
+    cleanup_hh(&path);
+    cleanup_hh(&short);
+}
+
+/// Insert into a non-empty table walks `i += 1` per placed key.
+#[test]
+fn insert_many_after_the_first_key_places_the_rest() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 64).unwrap();
+    let mut k0 = [0u8; 32];
+    k0[0] = 0x01;
+    h.insert(&k0, Fk(1)).unwrap();
+    let batch: Vec<_> = (2u64..6)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0] = i as u8;
+            (key, Fk(i))
+        })
+        .collect();
+    h.insert_many(&batch).unwrap();
+    assert_eq!(h.occupied(), 5);
+    assert_eq!(h.get(&k0).unwrap(), Some(Fk(1)));
+    for (key, fk) in &batch {
+        assert_eq!(h.get(key).unwrap(), Some(*fk));
+    }
+    cleanup_hh(&path);
+}
+
+/// `flush` / `flush_async` call through to the table files. An injected
+/// failure must surface; a function replaced with `Ok(())` would swallow it.
+#[cfg(debug_assertions)]
+#[test]
+fn flush_and_flush_async_run_the_table_persists() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
+    let mut key = [0u8; 32];
+    key[0] = 0x44;
+    h.insert(&key, Fk(4)).unwrap();
+    struct Disarm(rbitcoin_store::io_handle::IoHandle);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            rbitcoin_store::io_handle::disarm_pwrite(self.0);
+        }
+    }
+    let handle = h.file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_flush(handle, 1);
+    let _d = Disarm(handle);
+    assert!(
+        h.flush().is_err(),
+        "HashHead::flush must hit the table flush"
+    );
+    drop(_d);
+
+    let handle = h.file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
+    let _d = Disarm(handle);
+    assert!(
+        h.flush_async().is_err(),
+        "HashHead::flush_async must persist the header"
+    );
+    drop(_d);
+
+    let handle = h.multi.file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_hwm_pwrites(handle, 1);
+    let _d = Disarm(handle);
+    assert!(
+        h.multi.flush_async().is_err(),
+        "MultiList::flush_async must persist the header"
+    );
     cleanup_hh(&path);
 }

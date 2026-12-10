@@ -1,8 +1,8 @@
 //! Body-queue rehydrate into confirm after restart.
 //!
-//! Dual-track archive-job Class A pipeline was removed — confirm is sole Class A.
-//! After restart the RAM body queue is empty; Class A bodies on the tip path are
-//! reconstructed into the queue so confirm can claim without re-getdata.
+//! Confirm is the sole Class A writer. After restart the RAM body queue is
+//! empty; Class A bodies on the tip path are reconstructed into the queue so
+//! confirm can claim without re-getdata.
 
 use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;

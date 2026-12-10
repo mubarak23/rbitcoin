@@ -44,17 +44,14 @@ fn assemble_edges_string_hex_push_and_errors() {
     assert!(assemble("   ").unwrap().is_empty());
     let b = assemble("0X5152").expect("hex upper");
     assert_eq!(b, vec![0x51, 0x52]);
-    // Negative scriptnum encoding.
     let b = assemble("-1").expect("neg");
     assert!(!b.is_empty());
     // Larger push → OP_PUSHDATA1 already covered; force OP_PUSHDATA2 via long payload.
     let long = "y".repeat(300);
     let b = assemble(&format!("'{long}'")).expect("pushdata2");
     assert_eq!(b[0], 0x4d); // OP_PUSHDATA2
-                            // Opcode token mixed case / known names.
     let b = assemble("OP_DUP OP_HASH160").expect("ops named");
     assert!(!b.is_empty());
-    // Zero token → OP_0.
     let b = assemble("0").expect("zero");
     assert_eq!(b, vec![0x00]);
     // Small ints use opcode forms (MINIMALDATA-safe), not data pushes.
@@ -413,11 +410,6 @@ fn eval_bare_pair(
     Ok(())
 }
 
-// ── Allowlist: explicit, machine-checked ────────────────────────────────────
-//
-// Format: (json_row_index, reason). Unknown failures must not be soft-passed.
-
-/// Rows we intentionally do not require to match Core yet.
 /// Map our error / Ok to whether it matches Core's expected result code.
 fn outcome_matches(expect: &str, got: &Result<(), String>) -> bool {
     match expect {

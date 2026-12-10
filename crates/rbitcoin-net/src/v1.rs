@@ -8,13 +8,13 @@ use crate::codec::{command_bytes_ok, FramedMessage, MAX_PROTOCOL_MESSAGE_LENGTH}
 use crate::error::NetError;
 use crate::net_permissions::NetPermissionFlags;
 use crate::v2::{
-    bip324_halves, counted_halves, encode_v2_contents, read_v2_frame, read_v2_frame_with_progress,
-    v1_prefix, wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, CountRead, CountWrite,
-    PrefixedRead, V2Reader, V2Writer, WireBytes,
+    bip324_halves, counted_halves, encode_v2_contents, read_v2_frame_with_progress, v1_prefix,
+    wait_v1_prefix_mismatch, write_v2_contents, write_v2_msg, CountRead, CountWrite, PrefixedRead,
+    V2Reader, V2Writer, WireBytes,
 };
-use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::Magic;
+use rbitcoin_primitives::sha256::sha256d;
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -27,7 +27,7 @@ pub const V1_HEADER_LEN: usize = 24;
 const V1_OFFLOAD_LEN: usize = 64 * 1024;
 
 fn checksum(payload: &[u8]) -> [u8; 4] {
-    let h = sha256d::Hash::hash(payload).to_byte_array();
+    let h = sha256d(payload);
     [h[0], h[1], h[2], h[3]]
 }
 
@@ -284,10 +284,13 @@ impl PeerWriter {
 
 /// The version/verack exchange reads through this.
 pub trait FrameRead: Send {
-    fn read_frame(
+    fn read_frame<D>(
         &mut self,
         magic: Magic,
-    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send;
+        on_decoy: D,
+    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send
+    where
+        D: FnMut(usize) -> Result<(), NetError> + Send;
 }
 
 /// The version/verack exchange writes through this.
@@ -299,11 +302,15 @@ pub trait FrameWrite: Send {
 }
 
 impl FrameRead for V2Reader {
-    fn read_frame(
+    fn read_frame<D>(
         &mut self,
         magic: Magic,
-    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send {
-        read_v2_frame(self, magic)
+        on_decoy: D,
+    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send
+    where
+        D: FnMut(usize) -> Result<(), NetError> + Send,
+    {
+        read_v2_frame_with_progress(self, magic, |_, _| {}, on_decoy)
     }
 }
 
@@ -317,11 +324,15 @@ impl FrameWrite for V2Writer {
 }
 
 impl FrameRead for PeerReader {
-    fn read_frame(
+    fn read_frame<D>(
         &mut self,
         magic: Magic,
-    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send {
-        self.read_frame_with_progress(magic, |_, _| {}, |_| Ok(()))
+        on_decoy: D,
+    ) -> impl Future<Output = Result<FramedMessage, NetError>> + Send
+    where
+        D: FnMut(usize) -> Result<(), NetError> + Send,
+    {
+        self.read_frame_with_progress(magic, |_, _| {}, on_decoy)
     }
 }
 

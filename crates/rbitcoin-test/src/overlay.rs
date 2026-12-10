@@ -170,17 +170,21 @@ pub async fn wait_jsonrpc(
     wall: Duration,
     ok: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + wall;
-    loop {
-        let last = match jsonrpc_try(addr, method, params.clone()).await {
-            Ok(v) if ok(&v) => return v,
-            Ok(v) => v.to_string(),
-            Err(e) => e,
-        };
-        if Instant::now() >= deadline {
-            panic!("{method} wall {wall:?}: {last}");
+    let mut last = String::from("no completed RPC reply");
+    match tokio::time::timeout(wall, async {
+        loop {
+            last = match jsonrpc_try(addr, method, params.clone()).await {
+                Ok(v) if ok(&v) => return v,
+                Ok(v) => v.to_string(),
+                Err(e) => e,
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(_) => panic!("{method} wall {wall:?}: {last}"),
     }
 }
 
@@ -474,23 +478,33 @@ pub async fn wait_onion_port(rpc: SocketAddr, port: u16, wall: Duration) -> Stri
 
 pub async fn wait_peer_network(rpc: SocketAddr, net: &str, inbound: bool, wall: Duration) -> Value {
     wait_jsonrpc(rpc, "getpeerinfo", serde_json::json!([]), wall, |v| {
-        v["result"].as_array().is_some_and(|rows| {
-            rows.iter().any(|p| {
-                p["network"] == net && p["inbound"] == inbound && p["startingheight"] != -1
-            })
-        })
+        handshaken_peer_on_network(v, net, inbound).is_some()
     })
     .await
+}
+
+pub fn handshaken_peer_on_network<'a>(
+    info: &'a Value,
+    net: &str,
+    inbound: bool,
+) -> Option<&'a Value> {
+    info["result"].as_array()?.iter().find(|row| {
+        row["network"] == net
+            && row["inbound"] == inbound
+            && row["version"].as_u64().is_some_and(|version| version > 0)
+    })
 }
 
 pub use crate::i2p_dest::i2p_b32_from_dest;
 
 pub async fn socks_http_get(proxy: SocketAddr, host: &str, port: u16, path: &str) -> (u16, String) {
     let dialer = rbitcoin_net::Dialer::socks(proxy, true);
-    let mut stream = dialer
+    let connection = dialer
         .connect_domain(host, port)
         .await
         .unwrap_or_else(|e| panic!("SOCKS {host}:{port}: {e}"));
+    let _sam_session = connection.session;
+    let mut stream = connection.stream;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
@@ -518,10 +532,12 @@ pub async fn socks_electrum_rpc(
     params: Value,
 ) -> Value {
     let dialer = rbitcoin_net::Dialer::socks(proxy, true);
-    let mut stream = dialer
+    let connection = dialer
         .connect_domain(host, port)
         .await
         .unwrap_or_else(|e| panic!("SOCKS electrum {host}:{port}: {e}"));
+    let _sam_session = connection.session;
+    let mut stream = connection.stream;
     let req = serde_json::json!({"id":1,"jsonrpc":"2.0","method":method,"params":params})
         .to_string()
         + "\n";

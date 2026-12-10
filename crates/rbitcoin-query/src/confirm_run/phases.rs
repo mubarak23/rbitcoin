@@ -325,7 +325,8 @@ pub fn bip34_ancestor_for_write(
         return Some(hash);
     }
     let first = prepared.first()?;
-    if params.bip34_hash.is_none() || first.height.0 <= params.btc.bip34_height {
+    params.bip34_hash?;
+    if first.height.0 <= params.btc.bip34_height {
         return None;
     }
     query.confirmed_bip34_ancestor(params.btc.bip34_height)
@@ -518,8 +519,6 @@ pub fn class_c_commit(
     Ok(out)
 }
 
-/// Returns spend-annotate wall ns measured with a local `Instant`.
-///
 /// Pure-write annotate from structural slots (no pin `get_spender_abs`).
 pub fn post_commit(
     query: &Query,

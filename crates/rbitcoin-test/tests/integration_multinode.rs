@@ -481,7 +481,7 @@ async fn p2p_timeout_getaddr_and_keepalive_ping() {
             .snapshot()
             .into_iter()
             .find(|p| p.inbound && !p.subver.is_empty())
-            .map(|p| p.addrbind)
+            .and_then(|p| p.addrbind.socket_addr())
             .unwrap_or(seed.local_addr);
         let cached = seed.peers.addr_response_for_bind(bind);
         assert_eq!(

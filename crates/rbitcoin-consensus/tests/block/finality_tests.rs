@@ -1,4 +1,4 @@
-//! finality_tests (peeled from block.rs).
+//! Transaction finality and BIP68 sequence locks.
 use bitcoin::script::ScriptBuf;
 use bitcoin::{Amount, Transaction, TxOut, Witness};
 

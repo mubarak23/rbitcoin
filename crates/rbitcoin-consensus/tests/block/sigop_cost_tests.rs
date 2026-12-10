@@ -1,4 +1,4 @@
-//! sigop_cost_tests (peeled from block.rs).
+//! Sigop cost of one transaction and its prevouts.
 use bitcoin::hashes::Hash;
 use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::{Amount, Transaction, TxOut, Witness};
@@ -638,4 +638,18 @@ fn job_tx_traits_and_shared_mut_panic() {
         output: vec![],
     };
     assert!(is_final_tx(&final_tx, 0, 0));
+}
+
+/// A PUSHDATA2 or PUSHDATA4 whose length field is cut short has no last push,
+/// and a PUSHDATA4 after other pushes still reads its length from its own
+/// offset. Kills `i + 1` / `i + 3` length-bound mutants in `last_script_push`
+/// (the truncated forms index past the end and panic).
+#[test]
+fn last_push_short_length_fields_and_late_pushdata4() {
+    assert!(last_script_push(&[0x4d, 0x01]).is_none());
+    assert!(last_script_push(&[0x4e, 0x01, 0x00, 0x00]).is_none());
+    assert_eq!(
+        last_script_push(&[0x00, 0x00, 0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa]),
+        Some(&[0xaau8][..])
+    );
 }

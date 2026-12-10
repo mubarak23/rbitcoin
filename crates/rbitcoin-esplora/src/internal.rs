@@ -729,36 +729,20 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
 }
 
 #[cfg(all(unix, debug_assertions))]
-type PinHook = Box<dyn FnOnce() + Send>;
-
-#[cfg(all(unix, debug_assertions))]
-static OUTSPENDS_PIN_HOOKS: std::sync::Mutex<Vec<(usize, PinHook)>> =
-    std::sync::Mutex::new(Vec::new());
+static OUTSPENDS_PIN_HOOKS: crate::server::QueryHookSlot = crate::server::QueryHookSlot::new();
 
 /// Run `hook` once, after the next by-outpoint outspends request on this
 /// store has pinned its view and before it reads a slot. Debug builds only.
 #[cfg(all(unix, debug_assertions))]
 #[doc(hidden)]
-pub fn set_outspends_pin_hook_for_test(query: &rbitcoin_query::Query, hook: PinHook) {
-    OUTSPENDS_PIN_HOOKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((std::ptr::from_ref(query) as usize, hook));
+pub fn set_outspends_pin_hook_for_test(
+    query: &rbitcoin_query::Query,
+    hook: Box<dyn FnOnce() + Send>,
+) -> crate::server::QueryHookGuard {
+    OUTSPENDS_PIN_HOOKS.arm(query, hook)
 }
 
 #[cfg(all(unix, debug_assertions))]
 fn outspends_pinned(query: &rbitcoin_query::Query) {
-    let key = std::ptr::from_ref(query) as usize;
-    let hook = {
-        let mut hooks = OUTSPENDS_PIN_HOOKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        hooks
-            .iter()
-            .position(|(k, _)| *k == key)
-            .map(|i| hooks.swap_remove(i).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
+    OUTSPENDS_PIN_HOOKS.fire(query);
 }

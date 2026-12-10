@@ -80,6 +80,154 @@ impl Drop for Restore {
     }
 }
 
+#[cfg(unix)]
+struct FileSizeLimit {
+    previous: libc::rlimit,
+    signal: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+impl FileSizeLimit {
+    fn new(bytes: libc::rlim_t) -> Self {
+        let mut previous = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            // SAFETY: `previous` is writable for this call.
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut previous) },
+            0
+        );
+        // SAFETY: SIG_IGN is a valid disposition. The child runs only the
+        // fault-injection branch and restores this before libtest reports.
+        let signal = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(signal, libc::SIG_ERR);
+        let restore = Self { previous, signal };
+        let limited = libc::rlimit {
+            rlim_cur: bytes.min(previous.rlim_max),
+            rlim_max: previous.rlim_max,
+        };
+        // SAFETY: `limited` is readable for the call; the hard limit is unchanged.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limited) }, 0);
+        restore
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileSizeLimit {
+    fn drop(&mut self) {
+        // SAFETY: restore the limit and signal disposition saved by `new`.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_FSIZE, &self.previous);
+            libc::signal(libc::SIGXFSZ, self.signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn i2p_key_write_failure_keeps_the_final_path_retryable() {
+    use rbitcoin_net::i2p_sam::{i2p_b64_encode, load_p2p_address, write_dest_file};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    const CHILD_PATH: &str = "I2P_KEY_WRITE_CHILD_PATH";
+
+    fn interrupted_write(path: &std::path::Path) {
+        let mut child = Command::new(std::env::current_exe().expect("current test binary"))
+            .args([
+                "--exact",
+                "i2p_key_write_failure_keeps_the_final_path_retryable",
+                "--test-threads=1",
+            ])
+            .env(CHILD_PATH, path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn isolated file-size fault");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("file-size fault child did not finish: {result:?}");
+                }
+            }
+        }
+        let output = child
+            .wait_with_output()
+            .expect("reap file-size fault child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated file-size fault: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let mut bytes = vec![0; 387 + 256];
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let path = std::path::PathBuf::from(path);
+        if path.exists() {
+            bytes[0] = 1;
+        }
+        let limited = FileSizeLimit::new(32);
+        let failed = write_dest_file(&path, &i2p_b64_encode(&bytes));
+        drop(limited);
+        let expected_size_limit_failure = format!(
+            "i2p dest {}: {}",
+            path.display(),
+            rbitcoin_store::StoreError::io(&path, std::io::Error::from_raw_os_error(libc::EFBIG))
+        );
+        assert!(
+            matches!(
+                &failed,
+                Err(rbitcoin_net::error::NetError::Encode(message))
+                    if message == &expected_size_limit_failure
+            ),
+            "the write must fail with EFBIG: {failed:?}"
+        );
+        return;
+    }
+
+    let _limit = hold_fd_limit();
+    let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
+    let path = dir.path().join("i2p/p2p.priv");
+    let key = i2p_b64_encode(&bytes);
+
+    interrupted_write(&path);
+    assert!(!path.exists(), "a failed first write leaves no final key");
+    assert!(
+        !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),
+        "a failed write removes its staging file"
+    );
+
+    write_dest_file(&path, &key).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{key}\n"));
+    assert!(load_p2p_address(&path).unwrap().is_some());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    interrupted_write(&path);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{key}\n"),
+        "a failed replacement preserves the existing complete key"
+    );
+    assert!(
+        !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),
+        "the failed replacement also removes its staging file"
+    );
+}
+
 /// Filling the P2P listener must stop while descriptors remain.
 ///
 /// A plain test that takes the limit before it builds the runtime: building a

@@ -2,8 +2,8 @@
 """Per-file ceiling for raw store and mempool page writes.
 
 Counts call sites under crates/rbitcoin-store/src and
-crates/rbitcoin-mempool/src. Skips tests/, benches/, *tests.rs, and
-items marked #[cfg(test)]. Comments and strings do not count.
+crates/rbitcoin-mempool/src. Skips tests/, benches/, `tests.rs`,
+`*_tests.rs`, and items marked #[cfg(test)]. Comments and strings do not count.
 
 lint/page-write-baseline.txt is sorted `path<TAB>token<TAB>count` lines
 for counts above zero. A token above its line, a positive token with no
@@ -27,8 +27,7 @@ resizes a file like `set_len`. For `WriteFile` and `win_set_eof` only
 calls count; the `fn` line that declares or defines one does not.
 
 `write_at`, `write_at_pwrite`, `write_uncommitted`, `pwrite_all`,
-`persist_hwm`, `persist_logical_len`, `write_trailer`, and `zero_range`
-go through `TableFile::pwrite_all` or the same armed-page check. They
+`persist_hwm`, `persist_logical_len`, and `write_trailer` go through `TableFile::pwrite_all` or the same armed-page check. They
 are the door, not a raw site. The raw positional write is
 `std::os::unix::fs::FileExt`, which shares the door's `write_at` name, so
 each mention of `FileExt` (its import or a path-qualified call) is counted.
@@ -129,7 +128,7 @@ def scan(root: str) -> dict[str, int]:
             if "tests" in parts or "benches" in parts:
                 continue
             for name in filenames:
-                if not name.endswith(".rs") or name.endswith("tests.rs"):
+                if not name.endswith(".rs") or ratchet.is_test_module_filename(name):
                     continue
                 rel = f"{rel_dir}/{name}"
                 full = os.path.join(dirpath, name)

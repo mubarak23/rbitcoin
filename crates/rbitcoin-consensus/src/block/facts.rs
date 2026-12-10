@@ -1,7 +1,7 @@
-//! Rule decisions the confirm pipeline used to construct inline.
+//! Rule decisions the confirm pipeline calls after loading rows.
 //!
-//! Query loads rows and then calls these. A missing store row stays a store
-//! error in the caller. The `if` that chooses the reject lives here.
+//! A missing store row stays a store error in the caller. The `if` that
+//! chooses the reject lives here.
 
 use super::{exceeds_sigops_limit, is_final_tx, sequence_locks_satisfied};
 use crate::ConsensusError;

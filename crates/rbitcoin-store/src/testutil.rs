@@ -40,6 +40,20 @@ fn unique_path(label: &str, tick: u128) -> PathBuf {
     std::env::temp_dir().join(format!("rbitcoin-{safe}-{}-{tick}-{n}", std::process::id(),))
 }
 
+/// `create_dir` on `next()` until the name is new. An existing directory or
+/// symlink is left in place and the next name is tried.
+#[doc(hidden)]
+pub fn create_exclusive_dir(mut next: impl FnMut() -> PathBuf) -> std::io::Result<PathBuf> {
+    loop {
+        let path = next();
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Skip every file flush in this process from now on
 /// ([`crate::durability`]). Only [`crate::skip_flushes_before_main!`] calls it.
 #[cfg(debug_assertions)]
@@ -147,8 +161,7 @@ impl TempDir {
     /// `tick` is the clock sample. Two calls with the same sample still differ.
     #[doc(hidden)]
     pub fn labeled_at(label: &str, tick: u128) -> std::io::Result<Self> {
-        let path = unique_path(label, tick);
-        std::fs::create_dir_all(&path)?;
+        let path = create_exclusive_dir(|| unique_path(label, tick))?;
         Ok(Self { path })
     }
 
@@ -157,15 +170,11 @@ impl TempDir {
     /// so the name has no label or timestamp. `create_dir` refusing a
     /// leftover from an earlier process with the same PID keeps it unique.
     pub fn for_socket() -> std::io::Result<Self> {
-        loop {
+        let path = create_exclusive_dir(|| {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("rbitcoin-sock-{}-{n}", std::process::id()));
-            match std::fs::create_dir(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                created => return created.map(|()| Self { path }),
-            }
-        }
+            std::env::temp_dir().join(format!("rbitcoin-sock-{}-{n}", std::process::id()))
+        })?;
+        Ok(Self { path })
     }
 
     pub fn path(&self) -> &Path {
@@ -293,6 +302,7 @@ pub fn checkpoint_observed_spend_gap(
 
 /// Class A writer count sampled when the failure hook last ran on this
 /// thread.
+#[cfg(debug_assertions)]
 pub fn class_a_writers_at_last_failure() -> usize {
     crate::tx_table::WRITERS_AT_LATCH.with(|slot| slot.get())
 }

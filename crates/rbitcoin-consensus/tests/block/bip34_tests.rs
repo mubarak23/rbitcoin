@@ -1,4 +1,4 @@
-//! bip34_tests (peeled from block.rs).
+//! BIP34 coinbase height encoding.
 
 use rbitcoin_consensus::block::bip34_height_script;
 

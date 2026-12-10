@@ -21,7 +21,6 @@ pub mod block_wire;
 pub mod bulk_io;
 #[doc(hidden)]
 pub mod chain;
-mod class_a_legacy;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
@@ -127,6 +126,8 @@ pub mod tx_head_mphf;
 pub mod tx_table;
 #[doc(hidden)]
 pub mod txid_body;
+#[doc(hidden)]
+pub mod txoutset_scan;
 #[doc(hidden)]
 pub mod txstat;
 #[doc(hidden)]

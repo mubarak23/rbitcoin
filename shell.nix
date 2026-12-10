@@ -20,9 +20,9 @@ pkgs.mkShell {
     cargo
     rustfmt
     clippy
-    # Match rustc's LLVM major (nixos-26.05 → rustc 1.95 → LLVM 21).
+    # Match rustc's LLVM major (nixos-26.11 → rustc 1.99 → LLVM 23).
     llvmPackages.bintools
-    llvmPackages.llvm
+    llvmPackages_23.llvm
     cargo-llvm-cov
     ast-grep
     pkg-config
@@ -35,8 +35,8 @@ pkgs.mkShell {
   # Deny rustc warnings for first-party crates (also via workspace.lints).
   RUSTFLAGS = "-Dwarnings";
   shellHook = ''
-    export LLVM_COV="${pkgs.llvmPackages.llvm}/bin/llvm-cov"
-    export LLVM_PROFDATA="${pkgs.llvmPackages.llvm}/bin/llvm-profdata"
+    export LLVM_COV="${pkgs.llvmPackages_23.llvm}/bin/llvm-cov"
+    export LLVM_PROFDATA="${pkgs.llvmPackages_23.llvm}/bin/llvm-profdata"
     # Host gnu debug artifacts (fmt/clippy/test). Coverage uses target/cov
     # (scripts/coverage.sh); musl release is nix/crane, not this tree.
     # Override only if you know why: CARGO_TARGET_DIR=... nix-shell

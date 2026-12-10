@@ -10,6 +10,7 @@ use rbitcoin_ibd::{
 };
 use rbitcoin_log::{debug, info, log_enabled, warn, Category, Level};
 use rbitcoin_net::netaddr::ExternalEndpoint;
+use rbitcoin_net::peers::OutboundSlots;
 use rbitcoin_net::{
     default_port, netgroup_net, sample_reset_serve_perf, socks_dns_seed_dests, AddrMan, AsMap,
     BlockingRegion, ChainHub, Dialer, MempoolHub, NetAddr, OutboundPass, P2PNode, PeerConnType,
@@ -36,9 +37,6 @@ use tokio::sync::{broadcast, Notify};
 pub struct NodeHandle {
     pub config: NodeConfig,
     pub query: Query,
-    /// Durable cluster mempool (opened in `run_p2p` and attached to `ChainHub`).
-    /// Smoke-only `run_node` leaves this `None`.
-    pub mempool: Option<std::sync::Arc<MempoolHub>>,
     /// Exclusive datadir flock (released on drop).
     pub _dir_locks: crate::lock::DirLocks,
 }
@@ -48,10 +46,6 @@ impl std::fmt::Debug for NodeHandle {
         f.debug_struct("NodeHandle")
             .field("config", &self.config)
             .field("network", &self.config.network)
-            .field(
-                "mempool_gen",
-                &self.mempool.as_ref().map(|m| m.generation()),
-            )
             .finish()
     }
 }
@@ -63,10 +57,6 @@ impl NodeHandle {
 
     pub fn shutdown(self) -> Result<(), NodeError> {
         self.query.flush()?;
-        if let Some(mp) = &self.mempool {
-            mp.flush()
-                .map_err(|e| NodeError::Config(format!("mempool flush: {e}")))?;
-        }
         Ok(())
     }
 }
@@ -278,11 +268,16 @@ pub async fn start_rpc_listener(
         package_dialect: config.rpc.package_dialect,
         client_version: config.rpc.client_version,
     };
-    let op_true_signet = config.network == Network::Signet
-        && config
+    let mut op_true_signet = false;
+    if config.network == Network::Signet {
+        if config
             .signet_challenge
             .as_ref()
-            .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE]);
+            .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE])
+        {
+            op_true_signet = true;
+        }
+    }
     let miner: Option<Arc<dyn RpcRegtest>> = if config.network == Network::Regtest || op_true_signet
     {
         Some(Arc::new(HubRegtest(Arc::clone(&node.hub))))
@@ -411,6 +406,7 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let dir_locks = crate::lock::lock_node_dirs(&config)?;
     let params = config.chain_params()?;
     let marker = DatadirNetwork::check(config.datadir.path(), config.network, &params)?;
+    request_forced_sh_rebuild(&config)?;
     let query = Query::open_or_create_layout_checkblocks(
         config.store_layout(),
         config.check_blocks_window(),
@@ -422,9 +418,23 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     Ok(NodeHandle {
         config,
         query,
-        mempool: None,
         _dir_locks: dir_locks,
     })
+}
+
+/// `RBITCOIN_SH_FORCE_REBUILD`: request the rebuild before the store opens,
+/// so open discards an index that does not decode instead of failing on it.
+/// The store opens that index with or without `--sh-index`. The request is
+/// the persisted form of the flag; the finished rebuild clears it.
+fn request_forced_sh_rebuild(config: &NodeConfig) -> Result<(), NodeError> {
+    if !config.sh_force_rebuild {
+        return Ok(());
+    }
+    let store = config.store_layout().dir;
+    if !store.is_dir() {
+        return Ok(());
+    }
+    rbitcoin_store::scripthash::mark_sh_rebuild(&store).map_err(NodeError::Store)
 }
 
 /// The network a datadir was created for: its name and P2P message start,
@@ -632,7 +642,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         .map_err(|e| crate::error::NodeError::Init(format!("index startup repair failed: {e}")))?;
     let clearnet_listen = config.listen.p2p_bind_addr(config.network).is_some();
     let bind = config.listen.start_p2p_bind(config.network);
-    let p2p_inbound = bind.is_some() && config.listen.max_inbound > 0;
+    let mut p2p_inbound = false;
+    if bind.is_some() {
+        if config.listen.max_inbound > 0 {
+            p2p_inbound = true;
+        }
+    }
 
     let start_tip = handle.query.tip_height().map(|h| h.0).unwrap_or(0);
     let run_started = Instant::now();
@@ -671,6 +686,26 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     )
     .await
     .map_err(|e| p2p_start_err("p2p start", e))?;
+    if config.listen.i2p_sam.is_some() {
+        node.peers.set_p2p_i2p_down(true);
+        let destination = config.datadir.path().join("i2p/p2p.priv");
+        match rbitcoin_net::i2p_sam::load_p2p_address(&destination) {
+            Ok(Some(own)) => node.peers.set_p2p_i2p(own),
+            Ok(None) => {}
+            Err(error) if config.listen.i2p_accept_incoming => {
+                return Err(NodeError::Init(format!(
+                    "i2p destination {}: {error}",
+                    destination.display()
+                )));
+            }
+            Err(error) => {
+                warn!(
+                    "i2p destination {}: {error}; incoming disabled, continuing without saved identity filtering",
+                    destination.display()
+                );
+            }
+        }
+    }
     node.peers
         .set_trust_peer(config.trust_peer, config.trust_peer_host.clone());
     if config.trust_peer_set() {
@@ -681,13 +716,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             .unwrap_or_default();
         info!("node: trust-peer {who} is the only dial target");
     }
-    publish_listener_addr(config.datadir.path(), "p2p", node.local_addr);
+    if p2p_inbound {
+        publish_listener_addr(config.datadir.path(), "p2p", node.local_addr);
+    }
     let spend_sync = SpendSync::spawn(std::sync::Arc::clone(&node.hub.query));
     status.attach_p2p(&node.hub, &node.peers);
     let implicit_onion_bind = config.listen.implicit_onion_bind(config.network);
     let requested_onion_bind = config.listen.onion_bind.or(implicit_onion_bind);
-    // With --no-listen and SAM enabled, the primary loopback socket is SAM's.
-    let onion_is_primary = !clearnet_listen && !config.listen.i2p_accept_incoming;
+    let onion_is_primary = !clearnet_listen;
     let mut onion_bind = requested_onion_bind
         .filter(|_| onion_is_primary)
         .map(|_| node.local_addr);
@@ -704,11 +740,15 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     if let Some(addr) = requested_onion_bind.filter(|_| !onion_is_primary) {
         let bound = node.add_listen(addr).await.map_err(|e| {
-            if implicit_onion_bind.is_some() && addr.port() != 0 {
-                NodeError::Init(format!(
+            if implicit_onion_bind.is_some() {
+                if addr.port() != 0 {
+                    NodeError::Init(format!(
                     "Unable to open implicit Tor listener {addr}: {e}. Set --listen {} to keep ordinary P2P listening there and let the OS pick a free Tor port. To choose the Tor port as well, add --listen ADDR:PORT=onion.",
                     node.local_addr,
                 ))
+                } else {
+                    p2p_start_err("p2p onion listen", e)
+                }
             } else {
                 p2p_start_err("p2p onion listen", e)
             }
@@ -722,7 +762,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.hub.set_max_tip_age_secs(secs);
     }
     node.hub.set_prefill_compact(config.prefill_compact);
-    node.hub.set_rpc_wait_tip_idle(config.rpc.wait_tip_idle);
+    if config.rpc.wait_received_blocks {
+        node.hub.enable_rpc_wait_received_blocks();
+    } else {
+        node.hub.set_rpc_wait_tip_idle(config.rpc.wait_tip_idle);
+    }
     if let Some(t) = config.mock_time {
         node.hub.clock.set_mock(t);
     }
@@ -809,24 +853,28 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if proxy_or_onion_without_trust(&config) {
         mempool.set_isolated_broadcast(true);
     }
-    node.peers
-        .set_overlay_loopback_forward(config.listen.i2p_accept_incoming);
     if let Some(secs) = config.listen.peer_timeout_secs {
         node.peers.set_peer_timeout_secs(secs);
     }
     node.peers.set_discover(config.listen.discover);
     let from_peers = discover_from_peers_on(config.listen.discover_from_peers, node.local_addr);
-    if config.listen.discover_from_peers && !from_peers {
-        warn!(
-            "--discover-from-peers ignored: the P2P bind {} is loopback, so peers could not reach the address it would announce (set --listen)",
-            node.local_addr
-        );
+    if config.listen.discover_from_peers {
+        if !from_peers {
+            warn!(
+                "--discover-from-peers ignored: the P2P bind {} is loopback, so peers could not reach the address it would announce (set --listen)",
+                node.local_addr
+            );
+        }
     }
     node.peers.set_discover_from_peers(from_peers);
     node.peers.set_clearnet_listen(clearnet_listen);
     let onion_public_port = config.network.default_p2p_port();
-    if !clearnet_listen && (config.listen.listen_onion || onion_bind.is_some()) {
-        node.peers.set_tor_only_public_port(onion_public_port);
+    if !clearnet_listen {
+        if config.listen.listen_onion {
+            node.peers.set_tor_only_public_port(onion_public_port);
+        } else if onion_bind.is_some() {
+            node.peers.set_tor_only_public_port(onion_public_port);
+        }
     }
     let external = external_endpoints_with_cjdns_bind(
         &config.listen.external_endpoints,
@@ -836,20 +884,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // Accepted inbound is grouped by asmap and told whether this node prunes,
     // so both are set before the listeners open below.
     let asmap = load_asmap(config.datadir.path(), config.asmap.as_deref());
+    node.peers
+        .set_ban_file(config.datadir.path().join("banlist.json"));
     node.peers.set_pruned(config.prune_seqsigwit);
     node.peers.set_asmap(asmap.clone());
     node.peers
+        .set_cjdns_reporting(config.listen.cjdns_reachable);
+    node.peers
         .publish_local_endpoints(node.local_addr.port(), external, table.clone());
-    if p2p_inbound && node.peers.forwarded_loopback_drops_grants() {
-        let onion_fix = if config.listen.i2p_accept_incoming {
-            ""
-        } else {
-            ", or mark the Tor bind with --listen <addr>:<port>=onion"
-        };
-        warn!(
-            "--net-permission grants for loopback do not apply on the P2P listener {}: Tor or I2P peers arrive from loopback there. Give local clients --net-permission-bind=<perms>@127.0.0.1:<port> on a port the forwarder does not use{onion_fix}",
-            node.local_addr
-        );
+    if p2p_inbound {
+        if node.peers.forwarded_loopback_drops_grants() {
+            warn!(
+                "--net-permission grants for loopback do not apply on the P2P listener {}: Tor peers arrive from loopback there. Give local clients --net-permission-bind=<perms>@127.0.0.1:<port> on a port the forwarder does not use, or mark the Tor bind with --listen <addr>:<port>=onion",
+                node.local_addr
+            );
+        }
     }
     if immediate_relay {
         node.peers.set_noban(true);
@@ -909,58 +958,36 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 .expect("control addr set when session exists")
         );
     }
-    if config.listen.listen_onion && !shutdown.requested() {
-        let ctl = tor_ctl
-            .as_ref()
-            .expect("validate requires --tor-control with --listen-onion");
-        let target = onion_bind.expect("native Tor requires a marked P2P listener");
-        shutdown
-            .run_until_cancelled(ctl.add_p2p_onion(
-                config.datadir.path(),
-                target,
-                onion_public_port,
-            ))
-            .await?;
+    if config.listen.listen_onion {
+        if !shutdown.requested() {
+            let ctl = tor_ctl
+                .as_ref()
+                .expect("validate requires --tor-control with --listen-onion");
+            let target = onion_bind.expect("native Tor requires a marked P2P listener");
+            shutdown
+                .run_until_cancelled(ctl.add_p2p_onion(
+                    config.datadir.path(),
+                    target,
+                    onion_public_port,
+                ))
+                .await?;
+        }
     }
     if config.listen.i2p_sam.is_some() {
         node.peers.set_i2p_reachable(true);
     }
-    let mut i2p_sam = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
-        let s = if config.listen.i2p_accept_incoming {
-            let dest = config.datadir.path().join("i2p").join("p2p.priv");
-            rbitcoin_net::I2pSam::connect_persistent(addr, &dest, rbitcoin_net::SAM_RETRY).await
-        } else {
-            rbitcoin_net::I2pSam::connect(addr, rbitcoin_net::SAM_RETRY).await
-        }
-        .map_err(|e| NodeError::Init(format!("i2p sam {addr}: {e}")))?;
-        info!("i2p SAM session on {addr}");
-        Some(s)
+    let _i2p_keeper = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
+        let destination = config
+            .listen
+            .i2p_accept_incoming
+            .then(|| config.datadir.path().join("i2p/p2p.priv"));
+        Some(
+            node.start_i2p(addr, destination)
+                .map_err(|e| NodeError::Init(format!("i2p P2P {addr}: {e}")))?,
+        )
     } else {
         None
     };
-    if config.listen.i2p_accept_incoming && !shutdown.requested() {
-        let port = node.local_addr.port();
-        let sam = i2p_sam
-            .as_mut()
-            .expect("validate requires --i2p-sam with --i2p-accept-incoming");
-        sam.stream_forward(port)
-            .await
-            .map_err(|e| NodeError::Init(format!("i2p STREAM FORWARD {port}: {e}")))?;
-        let local = sam
-            .local_netaddr()
-            .map_err(|e| NodeError::Init(format!("i2p address: {e}")))?;
-        info!("i2p address {local}");
-        node.peers.set_p2p_i2p(local);
-        info!("i2p STREAM FORWARD to {}", node.local_addr);
-    }
-    let _i2p_keeper = i2p_sam.map(|sam| {
-        let role = if config.listen.i2p_accept_incoming {
-            rbitcoin_net::I2pRole::Listen(Arc::clone(&node.peers))
-        } else {
-            rbitcoin_net::I2pRole::Dial
-        };
-        rbitcoin_net::I2pKeeper::spawn(sam, role, rbitcoin_net::I2pBackoff::CORE)
-    });
     // Joined at shutdown. A durable Tip head starts now, before catch-up.
     // Direct stays down until materialize enters Tip.
     let mut sh_writebehind = None;
@@ -1010,9 +1037,23 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let len_before_reach = addrman.len();
     // Reachability before `--only-net`, so a sweep does not drop a net this
     // process can dial and then forget the rows.
-    addrman.set_onion_reachable(config.listen.proxy.is_some() || config.listen.onion.is_some());
-    addrman.set_i2p_reachable(config.listen.i2p_sam.is_some());
-    addrman.set_cjdns_reachable(config.listen.cjdns_reachable);
+    let reachable: Vec<_> = [
+        (rbitcoin_net::OnlyNet::Onion, {
+            let mut onion = false;
+            if config.listen.proxy.is_some() {
+                onion = true;
+            } else if config.listen.onion.is_some() {
+                onion = true;
+            }
+            onion
+        }),
+        (rbitcoin_net::OnlyNet::I2p, config.listen.i2p_sam.is_some()),
+        (rbitcoin_net::OnlyNet::Cjdns, config.listen.cjdns_reachable),
+    ]
+    .into_iter()
+    .filter_map(|(net, enabled)| enabled.then_some(net))
+    .collect();
+    addrman.set_reachable_networks(&reachable);
     addrman.set_only_net(config.listen.only_net.clone());
     let reachability_removed_rows = addrman.len() < len_before_reach;
     node.peers
@@ -1049,33 +1090,46 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // A known book tries its own peers first. The DNS seeds wait on
     // `dns_seeds_when_needed` in the background once the book is shared.
     let known_book = addrman.len();
-    let dns_seeds_deferred = should_resolve_dns_seeds(&config) && known_book > 0;
-    if should_resolve_default_seeds(&config) && !shutdown.requested() {
-        info!(
-            "ibd: resolving DNS/fixed seeds for {}…",
-            config.network.as_str()
-        );
-        let n_before = addrman.len();
-        if should_resolve_dns_seeds(&config) && !dns_seeds_deferred {
-            let network = config.network;
-            let resolve = move || rbitcoin_net::resolve_dns_seeds(network);
-            if let Some(addrs) = dns_seeds_when_needed(0, || 0, &shutdown, resolve).await {
-                addrman.inject(addrs);
-            }
+    let mut dns_seeds_deferred = false;
+    if should_resolve_dns_seeds(&config) {
+        if known_book > 0 {
+            dns_seeds_deferred = true;
         }
-        let fixed = addrman.add_fixed_seeds(config.network);
-        info!(
-            "ibd: seeds resolved (+{} new, {fixed} fixed, book={})",
-            addrman.len().saturating_sub(n_before),
-            addrman.len()
-        );
-    } else if should_queue_proxy_seeds(&config) && !shutdown.requested() {
-        proxy_seeds_queued = true;
-        let n = queue_proxy_seed_addrfetch(&node.peers, config.network);
-        info!("ibd: SOCKS proxy set — queued {n} seed hostnames via SOCKS addrfetch");
-    } else if should_add_fixed_seeds_behind_proxy(&config) && !shutdown.requested() {
-        let fixed = addrman.add_fixed_seeds(config.network);
-        info!("ibd: no clearnet reachable behind the proxy; +{fixed} fixed seeds");
+    }
+    if should_resolve_default_seeds(&config) {
+        if !shutdown.requested() {
+            info!(
+                "ibd: resolving DNS/fixed seeds for {}…",
+                config.network.as_str()
+            );
+            let n_before = addrman.len();
+            if should_resolve_dns_seeds(&config) {
+                if !dns_seeds_deferred {
+                    let network = config.network;
+                    let resolve = move || rbitcoin_net::resolve_dns_seeds(network);
+                    if let Some(addrs) = dns_seeds_when_needed(0, || 0, &shutdown, resolve).await {
+                        addrman.inject(addrs);
+                    }
+                }
+            }
+            let fixed = addrman.add_fixed_seeds(config.network);
+            info!(
+                "ibd: seeds resolved (+{} new, {fixed} fixed, book={})",
+                addrman.len().saturating_sub(n_before),
+                addrman.len()
+            );
+        }
+    } else if should_queue_proxy_seeds(&config) {
+        if !shutdown.requested() {
+            proxy_seeds_queued = true;
+            let n = queue_proxy_seed_addrfetch(&node.peers, config.network);
+            info!("ibd: SOCKS proxy set — queued {n} seed hostnames via SOCKS addrfetch");
+        }
+    } else if should_add_fixed_seeds_behind_proxy(&config) {
+        if !shutdown.requested() {
+            let fixed = addrman.add_fixed_seeds(config.network);
+            info!("ibd: no clearnet reachable behind the proxy; +{fixed} fixed seeds");
+        }
     } else if config.signet_challenge.is_some()
         && !config.listen.has_pinned_connect()
         && addrman.is_empty()
@@ -1084,24 +1138,27 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     let shared_peers = std::sync::Arc::new(std::sync::Mutex::new(addrman.clone()));
     node.peers.set_addrman(std::sync::Arc::clone(&shared_peers));
-    if dns_seeds_deferred && !shutdown.requested() {
-        let peers = Arc::clone(&node.peers);
-        let book = Arc::clone(&shared_peers);
-        let sd = Arc::clone(&shutdown);
-        let network = config.network;
-        tokio::spawn(async move {
-            let outbound = || peers.full_outbound_count();
-            let resolve = move || rbitcoin_net::resolve_dns_seeds(network);
-            if let Some(addrs) = dns_seeds_when_needed(known_book, outbound, &sd, resolve).await {
-                let found = addrs.len();
-                let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-                book.inject(addrs);
-                info!(
-                    "ibd: {found} address(es) found from DNS seeds (book={})",
-                    book.len()
-                );
-            }
-        });
+    if dns_seeds_deferred {
+        if !shutdown.requested() {
+            let peers = Arc::clone(&node.peers);
+            let book = Arc::clone(&shared_peers);
+            let sd = Arc::clone(&shutdown);
+            let network = config.network;
+            tokio::spawn(async move {
+                let outbound = || peers.full_outbound_count();
+                let resolve = move || rbitcoin_net::resolve_dns_seeds(network);
+                if let Some(addrs) = dns_seeds_when_needed(known_book, outbound, &sd, resolve).await
+                {
+                    let found = addrs.len();
+                    let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+                    book.inject(addrs);
+                    info!(
+                        "ibd: {found} address(es) found from DNS seeds (book={})",
+                        book.len()
+                    );
+                }
+            });
+        }
     }
     if proxy_or_onion_without_trust(&config) {
         let _iso = rbitcoin_net::spawn_isolated_broadcast_loop(
@@ -1141,7 +1198,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let trust_peer = config.trust_peer_set();
     let follow_type = follow_dial_type(&pinned);
     let ibd_targets = outbound_dial_targets(trust_peer, &pinned, &addrman, candidate_n, &occupied);
-    let awaiting_dialable = addrman.is_empty() && (reachability_removed_rows || proxy_seeds_queued);
+    let mut awaiting_dialable = false;
+    if addrman.is_empty() {
+        if reachability_removed_rows {
+            awaiting_dialable = true;
+        } else if proxy_seeds_queued {
+            awaiting_dialable = true;
+        }
+    }
     let mut rpc_handle: Option<RpcHandle> = None;
     status.enter(Phase::CatchUp);
     let peerless = main_catch_up_peerless(
@@ -1152,16 +1216,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             .is_tip(),
         config.max_run_secs,
     );
-    // A peerless catch-up can wait indefinitely. Bring RPC up first so
-    // `stop`, `addnode`, and status calls still work while it waits.
-    if matches!(peerless, Peerless::Redial { .. }) && !shutdown.requested() {
+    if !shutdown.requested() {
         rpc_handle =
             shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
         if let Some(h) = &rpc_handle {
             let stop = Arc::clone(&h.stop);
             let sd = Arc::clone(&shutdown);
             tokio::spawn(async move {
-                while !stop.load(Ordering::SeqCst) {
+                while !stop.load(Ordering::SeqCst) && !sd.requested() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 sd.request();
@@ -1206,16 +1268,25 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     );
 
     // Still enter tip-follow when work is below `--min-chain-work` so later
-    // blocks can raise the tip. Relay / getheaders stay gated on the hub floor.
-    if catch_up.is_complete() && !tip_meets_min_work(&config, &node.hub) {
-        info!("ibd: tip work below --min-chain-work — following without relay");
+    // blocks can raise the tip. Relay, getheaders, and wallet listeners stay
+    // gated on the hub floor.
+    if catch_up.is_complete() {
+        if !node.hub.meets_minimum_chain_work() {
+            info!("ibd: tip work below --min-chain-work — following without relay; wallet listeners stay down");
+        }
     }
 
     // tip_follow_ready ≠ sh_tip_ready: follow/relay do not wait on SH materialize.
     let mut tip_follow_ready = false;
     let mut sh_tip_ready = false;
     let mut index_writebehind = None;
-    if catch_up.is_complete() && !shutdown.requested() {
+    let mut enter_tip_mode_now = false;
+    if catch_up.is_complete() {
+        if !shutdown.requested() {
+            enter_tip_mode_now = true;
+        }
+    }
+    if enter_tip_mode_now {
         status.enter(Phase::Indexing);
         let query = Arc::clone(&node.hub.query);
         let cancel = Arc::clone(&shutdown.flag);
@@ -1244,7 +1315,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         );
         tip_follow_ready = gates.tip_follow_ready;
         sh_tip_ready = gates.sh_tip_ready;
-        if tip_follow_ready && !shutdown.requested() {
+        let mut enter_filters = false;
+        if tip_follow_ready {
+            if !shutdown.requested() {
+                enter_filters = true;
+            }
+        }
+        if enter_filters {
             let index_entry = rbitcoin_query::index_tip_entry(&node.hub.query);
             if index_entry.advertise_filters {
                 info!("blockfilter: already at tip; advertising NODE_COMPACT_FILTERS");
@@ -1291,18 +1368,21 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         } else if shutdown.requested() {
             warn!("node: tip entry interrupted — restart to resume");
         }
-    } else if !catch_up.is_complete() && !shutdown.requested() {
-        warn!(
-            "node: catch-up not complete tip={:?} — skip tip mode; restart to resume IBD",
-            node.tip_height()
-        );
+    } else if !shutdown.requested() {
+        end_incomplete_catch_up(node.tip_height(), config.max_run_secs, &shutdown);
     }
 
-    if tip_follow_ready
-        && !shutdown.requested()
-        && addrman.is_empty()
-        && seednodes_allowed(&config.listen)
-    {
+    let mut seednode_now = false;
+    if tip_follow_ready {
+        if !shutdown.requested() {
+            if addrman.is_empty() {
+                if seednodes_allowed(&config.listen) {
+                    seednode_now = true;
+                }
+            }
+        }
+    }
+    if seednode_now {
         for raw in &config.listen.seednodes {
             let addr = match resolve_seednode(raw, config.network) {
                 Ok(a) => a,
@@ -1318,7 +1398,14 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             }
         }
     }
-    if tip_follow_ready && !shutdown.requested() {
+    let mut follow_now = false;
+    if tip_follow_ready {
+        if !shutdown.requested() {
+            follow_now = true;
+        }
+    }
+    if follow_now {
+        node.hub.resume_rpc_tip_reads_for_follow();
         // Pinned `--connect` / `--trust-peer` dial every target. The address
         // book fills up to `--max-outbound` on its own path below.
         let pinned_follow = config.trust_peer_set() || config.listen.has_pinned_connect();
@@ -1331,58 +1418,62 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         // `setmocktime` during that hold must not restart the 10s. Catch-up
         // already stored a dial; drop it here. No queued dial means the
         // window opens on this clock.
-        if addrman.is_empty() && seednodes_allowed(&config.listen) {
-            arm_seednode_follow_wait(&node.hub.clock, 0);
+        if addrman.is_empty() {
+            if seednodes_allowed(&config.listen) {
+                arm_seednode_follow_wait(&node.hub.clock, 0);
+            }
         }
-        if !addrman.is_empty() && seednodes_allowed(&config.listen) {
-            arm_seednode_follow_wait(&node.hub.clock, follow_n);
-            let seeds = config.listen.seednodes.clone();
-            let network = config.network;
-            let peers = Arc::clone(&node.peers);
-            let clock = Arc::clone(&node.hub.clock);
-            let stop = Arc::clone(&shutdown.flag);
-            tokio::spawn(async move {
-                let started = loop {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if let Some(at) = seednode_window_start(clock.connection_attempt_at()) {
-                        break at;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                };
-                loop {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if seednode_delay_elapsed(started, clock.now_secs()) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if peers.outbound_full_relay_ids().len() >= 2 {
-                    return;
-                }
-                for raw in &seeds {
-                    let addr = match resolve_seednode(raw, network) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            warn!("seednode {raw}: {e}");
-                            continue;
+        if !addrman.is_empty() {
+            if seednodes_allowed(&config.listen) {
+                arm_seednode_follow_wait(&node.hub.clock, follow_n);
+                let seeds = config.listen.seednodes.clone();
+                let network = config.network;
+                let peers = Arc::clone(&node.peers);
+                let clock = Arc::clone(&node.hub.clock);
+                let stop = Arc::clone(&shutdown.flag);
+                tokio::spawn(async move {
+                    let started = loop {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
                         }
+                        if let Some(at) = seednode_window_start(clock.connection_attempt_at()) {
+                            break at;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     };
-                    let host = raw.split(':').next().unwrap_or(raw);
-                    info!(
+                    loop {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if seednode_delay_elapsed(started, clock.now_secs()) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if peers.outbound_full_relay_ids().len() >= 2 {
+                        return;
+                    }
+                    for raw in &seeds {
+                        let addr = match resolve_seednode(raw, network) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                warn!("seednode {raw}: {e}");
+                                continue;
+                            }
+                        };
+                        let host = raw.split(':').next().unwrap_or(raw);
+                        info!(
                         "Couldn't connect to peers from addrman after {ADD_NEXT_SEEDNODE_SECS} seconds. Adding seednode ({host}) to addrfetch"
                     );
-                    if let Err(e) = peers.dial_net(addr, PeerConnType::AddrFetch) {
-                        warn!("seednode dial {addr}: {e}");
+                        if let Err(e) = peers.dial_net(addr, PeerConnType::AddrFetch) {
+                            warn!("seednode dial {addr}: {e}");
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         if pinned_follow {
             if catch_up.dial_failed_all() {
@@ -1417,8 +1508,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                         }
                     }
                 }
-                if node.follow_live_count() == 0 && !targets.is_empty() {
-                    warn!("node: no follow peers connected — tip announce may stall");
+                if node.follow_live_count() == 0 {
+                    if !targets.is_empty() {
+                        warn!("node: no follow peers connected — tip announce may stall");
+                    }
                 }
             }
         } else {
@@ -1499,10 +1592,6 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(h) = esplora_handles.first() {
         publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
     }
-    if rpc_handle.is_none() && !shutdown.requested() {
-        rpc_handle =
-            shutdown.or_fail(start_rpc_listener(&config, &node, &mempool, &shared_peers).await);
-    }
     let sv2_tp = if shutdown.requested() {
         None
     } else {
@@ -1519,6 +1608,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 i2p_wallet.extend(
                     shutdown.or_fail(
                         wallet_i2p_forward(
+                            &shutdown,
                             addr,
                             &config,
                             WalletListener::Electrum,
@@ -1532,6 +1622,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 i2p_wallet.extend(
                     shutdown.or_fail(
                         wallet_i2p_forward(
+                            &shutdown,
                             addr,
                             &config,
                             WalletListener::Esplora,
@@ -1556,7 +1647,15 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         }
     }
 
-    if tip_follow_ready && config.max_run_secs != Some(0) && !shutdown.requested() {
+    let mut follow_loop = false;
+    if tip_follow_ready {
+        if config.max_run_secs != Some(0) {
+            if !shutdown.requested() {
+                follow_loop = true;
+            }
+        }
+    }
+    if follow_loop {
         status.enter(Phase::Following);
         let deadline = config
             .max_run_secs
@@ -1564,10 +1663,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let mut last_tip = node.tip_height().unwrap_or(0);
         let started = Instant::now();
         let mut last_tip_change = Instant::now();
-        const TIP_PERF_SECS: u64 = 5;
         let stale_tip = config.stale_tip;
         let mut tip_rx = node.hub.subscribe_tips();
-        let mut perf_tick = tokio::time::interval(Duration::from_secs(TIP_PERF_SECS));
+        let mut perf_tick = tokio::time::interval(config.tip_perf_every);
         let mut rss_cadence = RssCadence::default();
         perf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         perf_tick.tick().await;
@@ -1595,123 +1693,146 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 }
             }
 
-            // A durable head can lag `include_hwm` at tip entry. Electrum stays
-            // down until write-behind covers the tip, then this same process binds.
-            let electrum_due =
-                config.shindex && config.listen.electrum.is_some() && electrum_handles.is_empty();
-            let esplora_due =
-                config.shindex && config.listen.esplora.is_some() && esplora_handles.is_empty();
-            if (electrum_due || esplora_due) && node.hub.query.sh_is_tip_ready() {
-                let mut bound_now = false;
-                if electrum_due {
-                    let (handles, bridge, onion) = shutdown.or_fail(
-                        start_electrum_if_ready(
-                            true,
-                            config.listen.electrum,
-                            config.sptweaks_dust,
-                            config.electrum_max_subs,
-                            config.electrum_max_sp_subs,
-                            config.electrum_idle_timeout,
-                            &shutdown,
-                            &node.hub,
-                            &params,
-                            &mempool,
-                            &status.electrum_listen,
-                        )
-                        .await,
-                    );
-                    if let (Some(ctl), Some(h)) = (tor_ctl.as_ref(), handles.first()) {
-                        shutdown.or_fail(
-                            add_wallet_onion(
+            // Electrum and Esplora stay down until `--min-chain-work` is met
+            // and (with `--sh-index`) write-behind covers the tip.
+            let mut electrum_due = false;
+            if config.listen.electrum.is_some() {
+                if electrum_handles.is_empty() {
+                    electrum_due = true;
+                }
+            }
+            let mut esplora_due = false;
+            if config.listen.esplora.is_some() {
+                if esplora_handles.is_empty() {
+                    esplora_due = true;
+                }
+            }
+            let mut either_due = false;
+            if electrum_due {
+                either_due = true;
+            } else if esplora_due {
+                either_due = true;
+            }
+            if either_due {
+                if wallet_listeners_ready(
+                    node.hub.meets_minimum_chain_work(),
+                    config.shindex,
+                    || node.hub.query.sh_is_tip_ready(),
+                ) {
+                    let mut electrum_bound = None;
+                    let mut esplora_bound = None;
+                    if electrum_due {
+                        let (handles, bridge, onion) = shutdown.or_fail(
+                            start_electrum_if_ready(
+                                true,
+                                config.listen.electrum,
+                                config.sptweaks_dust,
+                                config.electrum_max_subs,
+                                config.electrum_max_sp_subs,
+                                config.electrum_idle_timeout,
                                 &shutdown,
-                                &config,
-                                ctl,
-                                WalletListener::Electrum,
-                                h.local_addr,
-                                Some(Arc::clone(&onion)),
+                                &node.hub,
+                                &params,
+                                &mempool,
+                                &status.electrum_listen,
                             )
                             .await,
                         );
-                    }
-                    if let Some(addr) = config.listen.i2p_sam {
                         if let Some(h) = handles.first() {
+                            publish_listener_addr(config.datadir.path(), "electrum", h.local_addr);
+                            electrum_bound = Some((h.local_addr, onion));
+                        }
+                        electrum_bridge = bridge;
+                        electrum_handles = handles;
+                    }
+                    if esplora_due {
+                        let handles = shutdown.or_fail(
+                            start_esplora_if_ready(
+                                true,
+                                config.listen.esplora.clone(),
+                                config.network,
+                                config
+                                    .esplora_block_template
+                                    .then_some(config.mempool.blocksonly),
+                                config.esplora_max_inflight,
+                                config.esplora_min_drain_rate,
+                                &shutdown,
+                                Arc::clone(&node.hub),
+                                &mempool,
+                            )
+                            .await,
+                        );
+                        if let Some(h) = handles.first() {
+                            publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
+                            esplora_bound = Some(h.local_addr);
+                        }
+                        esplora_handles = handles;
+                    }
+                    if electrum_bound.is_some() || esplora_bound.is_some() {
+                        info!("node: tip readiness met — wallet services bound");
+                    }
+                    if let Some(ctl) = tor_ctl.as_ref().filter(|_| !shutdown.requested()) {
+                        if let Some((addr, onion)) = electrum_bound.as_ref() {
+                            shutdown.or_fail(
+                                add_wallet_onion(
+                                    &shutdown,
+                                    &config,
+                                    ctl,
+                                    WalletListener::Electrum,
+                                    *addr,
+                                    Some(Arc::clone(onion)),
+                                )
+                                .await,
+                            );
+                        }
+                        if let Some(addr) = esplora_bound {
+                            shutdown.or_fail(
+                                add_wallet_onion(
+                                    &shutdown,
+                                    &config,
+                                    ctl,
+                                    WalletListener::Esplora,
+                                    addr,
+                                    None,
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                    if let Some(sam) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
+                        if let Some((addr, _)) = electrum_bound {
                             i2p_wallet.extend(
                                 shutdown.or_fail(
                                     wallet_i2p_forward(
-                                        addr,
+                                        &shutdown,
+                                        sam,
                                         &config,
                                         WalletListener::Electrum,
-                                        h.local_addr.port(),
+                                        addr.port(),
                                     )
                                     .await,
                                 ),
                             );
                         }
-                    }
-                    if let Some(h) = handles.first() {
-                        bound_now = true;
-                        publish_listener_addr(config.datadir.path(), "electrum", h.local_addr);
-                    }
-                    electrum_bridge = bridge;
-                    electrum_handles = handles;
-                }
-                if esplora_due {
-                    let handles = shutdown.or_fail(
-                        start_esplora_if_ready(
-                            true,
-                            config.listen.esplora.clone(),
-                            config.network,
-                            config
-                                .esplora_block_template
-                                .then_some(config.mempool.blocksonly),
-                            config.esplora_max_inflight,
-                            config.esplora_min_drain_rate,
-                            &shutdown,
-                            Arc::clone(&node.hub),
-                            &mempool,
-                        )
-                        .await,
-                    );
-                    if let (Some(ctl), Some(h)) = (tor_ctl.as_ref(), handles.first()) {
-                        shutdown.or_fail(
-                            add_wallet_onion(
-                                &shutdown,
-                                &config,
-                                ctl,
-                                WalletListener::Esplora,
-                                h.local_addr,
-                                None,
-                            )
-                            .await,
-                        );
-                    }
-                    if let Some(addr) = config.listen.i2p_sam {
-                        if let Some(h) = handles.first() {
+                        if let Some(addr) = esplora_bound {
                             i2p_wallet.extend(
                                 shutdown.or_fail(
                                     wallet_i2p_forward(
-                                        addr,
+                                        &shutdown,
+                                        sam,
                                         &config,
                                         WalletListener::Esplora,
-                                        h.local_addr.port(),
+                                        addr.port(),
                                     )
                                     .await,
                                 ),
                             );
                         }
                     }
-                    if let Some(h) = handles.first() {
-                        bound_now = true;
-                        publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
-                    }
-                    esplora_handles = handles;
-                }
-                if bound_now {
-                    info!("node: scripthash inclusion reached the tip — wallet services bound");
                 }
             }
 
-            // Prefer shutdown, then the 5s perf tick when both ready. Do **not**
+            // Prefer shutdown, then the perf tick when both ready. Do **not**
             // put tip_rx ahead of perf under `biased` — multi-block catch-up can
             // keep tip events always ready and starve meters (no tip: perf lines).
             let rpc_live = rpc_handle.is_some();
@@ -1897,7 +2018,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
             };
-            let replacement = stale_follow_replacement(&node.peers, &shared_peers, evict_id);
+            let replacement =
+                stale_follow_replacement(&node.peers, &shared_peers, evict_id, max_out);
             if replacement.is_empty() {
                 node.peers.note_outbound_pass(OutboundPass::NoSpare);
                 continue;
@@ -2031,8 +2153,10 @@ fn log_settle_waits() {
     let (n, us, max_us) = settle.waits.take_window();
     let gave_up = settle.gave_up.take_window();
     let refused = settle.refused.take_window();
-    if n == 0 && refused == 0 {
-        return;
+    if n == 0 {
+        if refused == 0 {
+            return;
+        }
     }
     info!(
         "api: settle waits={n} total_ms={} max_ms={} gave_up={gave_up} refused={refused} \
@@ -2065,35 +2189,71 @@ pub fn tip_meets_min_work(config: &NodeConfig, hub: &rbitcoin_net::ChainHub) -> 
 
 #[doc(hidden)]
 pub fn should_resolve_default_seeds(config: &NodeConfig) -> bool {
-    seeds_allowed(config) && config.listen.proxy.is_none()
+    let mut resolve = false;
+    if seeds_allowed(config) {
+        if config.listen.proxy.is_none() {
+            resolve = true;
+        }
+    }
+    resolve
 }
 
 #[doc(hidden)]
 pub fn should_queue_proxy_seeds(config: &NodeConfig) -> bool {
-    seeds_allowed(config)
-        && config.listen.proxy.is_some()
-        && config.listen.clearnet_reachable()
-        && !socks_dns_seed_dests(config.network).is_empty()
+    let mut queue = false;
+    if seeds_allowed(config) {
+        if config.listen.proxy.is_some() {
+            if config.listen.clearnet_reachable() {
+                if !socks_dns_seed_dests(config.network).is_empty() {
+                    queue = true;
+                }
+            }
+        }
+    }
+    queue
 }
 
 /// Behind `--proxy` with no clearnet reachable, no seed hostname is asked,
 /// so the fixed onion, I2P, and CJDNS seeds are the only first peers.
-fn should_add_fixed_seeds_behind_proxy(config: &NodeConfig) -> bool {
-    seeds_allowed(config) && config.listen.proxy.is_some() && !config.listen.clearnet_reachable()
+#[doc(hidden)]
+pub fn should_add_fixed_seeds_behind_proxy(config: &NodeConfig) -> bool {
+    let mut add = false;
+    if seeds_allowed(config) {
+        if config.listen.proxy.is_some() {
+            if !config.listen.clearnet_reachable() {
+                add = true;
+            }
+        }
+    }
+    add
 }
 
-fn seeds_allowed(config: &NodeConfig) -> bool {
-    config.listen.use_seeds
-        && !config.trust_peer_set()
-        && !config.listen.has_pinned_connect()
-        && config.signet_challenge.is_none()
+#[doc(hidden)]
+pub fn seeds_allowed(config: &NodeConfig) -> bool {
+    let mut allowed = false;
+    if config.listen.use_seeds {
+        if !config.trust_peer_set() {
+            if !config.listen.has_pinned_connect() {
+                if config.signet_challenge.is_none() {
+                    allowed = true;
+                }
+            }
+        }
+    }
+    allowed
 }
 
 /// DNS seed hostnames are looked up only when this node can dial IPv4 or
 /// IPv6. Under `--only-net onion` the fixed onion seeds still apply.
 #[doc(hidden)]
 pub fn should_resolve_dns_seeds(config: &NodeConfig) -> bool {
-    should_resolve_default_seeds(config) && config.listen.clearnet_reachable()
+    let mut resolve = false;
+    if should_resolve_default_seeds(config) {
+        if config.listen.clearnet_reachable() {
+            resolve = true;
+        }
+    }
+    resolve
 }
 
 /// Isolated broadcast dials peers other than the pinned session.
@@ -2388,13 +2548,7 @@ pub async fn wait_for_dialable_targets(
                     *addrman = g.clone();
                 }
             }
-            follow_dial_targets(
-                pinned,
-                addrman,
-                candidate_n,
-                occupied,
-                overlay_outbound_live(occupied),
-            )
+            follow_dial_targets(pinned, addrman, candidate_n, occupied, occupied)
         };
         let targets = sample();
         if !targets.is_empty() {
@@ -2441,20 +2595,54 @@ pub fn refresh_follow_targets(
     outbound_dial_targets(trust_peer, pinned, addrman, max_out, occupied)
 }
 
-pub fn catch_up_after_ok(accepted: u32, tip: u32, shutdown: bool) -> CatchUp {
-    if shutdown || (tip == 0 && accepted == 0) {
+/// IBD returned. A run that accepted nothing and left the tip at genesis is
+/// complete only when IBD caught up with its peers there (a peer whose chain
+/// is genesis alone), whatever peers it dialed. Otherwise, or on shutdown, it
+/// is incomplete.
+pub fn catch_up_after_ok(accepted: u32, caught_up: bool, tip: u32, shutdown: bool) -> CatchUp {
+    let mut incomplete = shutdown;
+    if !incomplete {
+        if tip == 0 {
+            if accepted == 0 {
+                if !caught_up {
+                    incomplete = true;
+                }
+            }
+        }
+    }
+    if incomplete {
         CatchUp::Incomplete
     } else {
         CatchUp::complete()
     }
 }
 
-pub fn catch_up_after_err(tip: u32, index_is_tip: bool, shutdown: bool) -> CatchUp {
-    if !shutdown && tip > 0 && index_is_tip {
-        CatchUp::complete_dial_failed()
+pub fn catch_up_after_err(
+    err: &rbitcoin_net::NetError,
+    tip: u32,
+    index_is_tip: bool,
+    shutdown: &Shutdown,
+) -> CatchUp {
+    if shutdown.requested() {
+        warn!("signal: IBD cancelled ({err})");
+    } else if matches!(err, rbitcoin_net::NetError::IbdUndrained) {
+        // Neither tip indexes nor a pinned genesis peer can recover a body
+        // left behind by the IBD writer. Stop before either fallback runs.
+        shutdown.fail(NodeError::Init(err.to_string()));
     } else {
-        CatchUp::Incomplete
+        let mut tip_indexes = false;
+        if tip > 0 {
+            if index_is_tip {
+                tip_indexes = true;
+            }
+        }
+        if tip_indexes {
+            warn!("ibd: incomplete: {err}, tip={tip}, tip indexes present, continuing tip-follow");
+            return CatchUp::complete_dial_failed();
+        }
+        warn!("ibd: incomplete: {err}, tip={tip}, keeping catch-up indexes (restart to resume)");
     }
+    CatchUp::Incomplete
 }
 
 /// A stored header path with more work than the confirmed tip.
@@ -2547,13 +2735,75 @@ fn api_surfaces(config: &NodeConfig) -> Vec<rbitcoin_query::ApiSurface> {
     let rpc = config.rpc.socket || config.rpc.listen.is_some();
     [
         (ApiSurface::Rpc, rpc),
-        (ApiSurface::Rest, rpc && config.rpc.rest),
+        (ApiSurface::Rest, {
+            let mut rest = false;
+            if rpc {
+                if config.rpc.rest {
+                    rest = true;
+                }
+            }
+            rest
+        }),
         (ApiSurface::Esplora, config.listen.esplora.is_some()),
         (ApiSurface::Electrum, config.listen.electrum.is_some()),
     ]
     .into_iter()
     .filter_map(|(surface, on)| on.then_some(surface))
     .collect()
+}
+
+/// Store the keep depth, then refuse a witness cut this start must not make.
+///
+/// The tweak bit is still off. The stem cut cannot be undone, so the refusal
+/// runs before `set_prune_seqsigwit`. Prune still off is the first enable. A
+/// sidecar that says nothing was dropped, while the locator still names rows,
+/// is a crash between that write and the cut. A real watermark is a floor: a
+/// wider keep does not lower it, and the tweak gate uses that floor. A held
+/// prune has an empty locator and is not this gate.
+fn startup_seqsigwit_keep(
+    query: &Query,
+    config: &NodeConfig,
+    taproot_height: u32,
+) -> Result<(), NodeError> {
+    query.set_seqsigwit_keep_heights(config.prune_seqsigwit_keep_heights)?;
+    if config.prune_seqsigwit {
+        if config.prune_seqsigwit_keep_heights > rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
+        {
+            warn!(
+                "prune-seqsigwit keep heights {} is above {}; disk is the limit",
+                config.prune_seqsigwit_keep_heights,
+                rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN
+            );
+        }
+    }
+    if !config.prune_seqsigwit && query.prune_seqsigwit() {
+        return Err(NodeError::Config(
+            "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),
+        ));
+    }
+    let stem_still_names_rows = query.store().txs.seqsigwit_loc.count() > 0;
+    // An interrupted cut still has the archive. Tweak files on disk matter
+    // even when this start omitted `--sp-tweaks`: the first enable already
+    // refuses in that case, and this cut cannot be undone. Any other start
+    // leaves that metadata alone, including a stat error on a datadir that
+    // is not about to cut.
+    let probe_tweak_files = config.prune_seqsigwit && !config.sptweaks && stem_still_names_rows;
+    let tweak_files = if probe_tweak_files {
+        rbitcoin_store::SpTweaksTable::files_present(query.store().cold_files_dir())
+            .map_err(|e| NodeError::Config(e.to_string()))?
+    } else {
+        false
+    };
+    let tweaks_matter = config.sptweaks || tweak_files;
+    if config.prune_seqsigwit
+        && tweaks_matter
+        && (!query.prune_seqsigwit() || stem_still_names_rows)
+    {
+        query
+            .refuse_adding_prune_with_tweaks(rbitcoin_primitives::Height(taproot_height))
+            .map_err(|e| NodeError::Config(e.to_string()))?;
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -2580,18 +2830,7 @@ pub fn apply_startup_index_mode(
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
-    if !config.prune_seqsigwit && query.prune_seqsigwit() {
-        return Err(NodeError::Config(
-            "datadir is pruned-seqsigwit; restart with --prune-seqsigwit enabled".into(),
-        ));
-    }
-    if config.prune_seqsigwit && config.sptweaks && !query.prune_seqsigwit() {
-        // The enabled bit is false until the call below, and the stem cut
-        // cannot be undone. Refuse before either write.
-        query
-            .refuse_adding_prune_with_tweaks(rbitcoin_primitives::Height(taproot_height))
-            .map_err(|e| NodeError::Config(e.to_string()))?;
-    }
+    startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {
         query.set_prune_seqsigwit(true)?;
     }
@@ -2600,7 +2839,7 @@ pub fn apply_startup_index_mode(
         match query.set_sptweaks_enabled(true, origin) {
             Ok(()) => true,
             // Prune refusals stay fatal. Any other enable error on an
-            // unpruned node is the old warning: the node still starts.
+            // unpruned node is a warning; the node still starts.
             Err(e) if config.prune_seqsigwit => {
                 return Err(NodeError::Config(e.to_string()));
             }
@@ -2617,13 +2856,15 @@ pub fn apply_startup_index_mode(
     };
     // The tip can be durable before the tweak rows. Seal that gap while
     // the spills are still on disk, then advance the prune height.
-    if config.prune_seqsigwit && tweaks_on {
-        rbitcoin_query::prepare_live_indexes(query).map_err(|e| {
-            crate::error::NodeError::Init(format!("index startup repair failed: {e}"))
-        })?;
-        query
-            .refuse_prune_advance_past_tweaks()
-            .map_err(|e| NodeError::Config(e.to_string()))?;
+    if config.prune_seqsigwit {
+        if tweaks_on {
+            rbitcoin_query::prepare_live_indexes(query).map_err(|e| {
+                crate::error::NodeError::Init(format!("index startup repair failed: {e}"))
+            })?;
+            query
+                .refuse_prune_advance_past_tweaks()
+                .map_err(|e| NodeError::Config(e.to_string()))?;
+        }
     }
     if config.prune_seqsigwit {
         query.apply_prune_seqsigwit_tip()?;
@@ -2680,9 +2921,14 @@ pub async fn run_ibd_or_skip(
     let mut targets = ibd_targets.to_vec();
     // `--trust-peer` has one pinned dial. An empty list is a failed resolve,
     // not a reason to wait for the peers file.
-    let wait_for_discovery = !node.hub.query.trust_peer()
-        && awaiting_dialable
-        && matches!(peerless, Peerless::Redial { .. });
+    let mut wait_for_discovery = false;
+    if !node.hub.query.trust_peer() {
+        if awaiting_dialable {
+            if matches!(peerless, Peerless::Redial { .. }) {
+                wait_for_discovery = true;
+            }
+        }
+    }
     if targets.is_empty() {
         if wait_for_discovery {
             info!("ibd: no dialable address yet — keeping catch-up open while discovery continues");
@@ -2752,8 +2998,13 @@ pub async fn run_ibd_or_skip(
     // that used to drop a nested multi-thread runtime mid-async and panic
     // (`Cannot drop a runtime in an async context`), making Ctrl+C slow/noisy.
     let cancel = Some(Arc::clone(&shutdown.flag));
-    let catch_up = match rbitcoin_ibd::sync_cancellable(node, &targets, ibd_cfg, cancel).await {
-        Ok(n) => {
+    let catch_up = match rbitcoin_ibd::sync_outcome_cancellable(node, &targets, ibd_cfg, cancel)
+        .await
+    {
+        Ok(rbitcoin_ibd::IbdOutcome {
+            accepted: n,
+            caught_up,
+        }) => {
             if shutdown.requested() {
                 warn!(
                     "ibd: catch-up interrupted accepted≈{n} tip={:?}",
@@ -2761,7 +3012,15 @@ pub async fn run_ibd_or_skip(
                 );
             } else {
                 let tip = node.tip_height().unwrap_or(0);
-                if tip == 0 && n == 0 {
+                let mut genesis_zero = false;
+                if tip == 0 {
+                    if n == 0 {
+                        if !caught_up {
+                            genesis_zero = true;
+                        }
+                    }
+                }
+                if genesis_zero {
                     warn!(
                         "ibd: returned ok with tip=0 accepted=0 — treating as incomplete (no tip mode)"
                     );
@@ -2769,40 +3028,23 @@ pub async fn run_ibd_or_skip(
                     info!("ibd: catch-up accepted≈{n} tip={:?}", node.tip_height());
                 }
             }
-            catch_up_after_ok(n, node.tip_height().unwrap_or(0), shutdown.requested())
-        }
-        Err(e) => {
-            if shutdown.requested() {
-                warn!("signal: IBD cancelled ({e})");
-            } else {
-                let tip = node.tip_height().unwrap_or(0);
-                if tip > 0
-                    && node
-                        .hub
-                        .query
-                        .index_mode()
-                        .expect("index mode cell")
-                        .is_tip()
-                {
-                    warn!(
-                        "ibd: incomplete: {e}; tip={tip:?} — tip indexes present, continuing tip-follow"
-                    );
-                } else {
-                    warn!(
-                        "ibd: incomplete: {e}; tip={tip:?} — keeping catch-up indexes (no tip mode; restart to resume)"
-                    );
-                }
-            }
-            catch_up_after_err(
+            catch_up_after_ok(
+                n,
+                caught_up,
                 node.tip_height().unwrap_or(0),
-                node.hub
-                    .query
-                    .index_mode()
-                    .expect("index mode cell")
-                    .is_tip(),
                 shutdown.requested(),
             )
         }
+        Err(e) => catch_up_after_err(
+            &e,
+            node.tip_height().unwrap_or(0),
+            node.hub
+                .query
+                .index_mode()
+                .expect("index mode cell")
+                .is_tip(),
+            shutdown,
+        ),
     };
     if let Ok(g) = shared_peers.lock() {
         *addrman = g.clone();
@@ -3015,8 +3257,10 @@ async fn add_wallet_onion(
         .map(|_| ())
 }
 
-/// SAM `STREAM FORWARD` to a wallet listener. `None` when its I2P switch is off.
+/// SAM `STREAM FORWARD` to a wallet listener. `None` when its I2P switch is off
+/// or shutdown cancels the setup.
 async fn wallet_i2p_forward(
+    shutdown: &Shutdown,
     sam_addr: SocketAddr,
     config: &NodeConfig,
     listener: WalletListener,
@@ -3025,13 +3269,15 @@ async fn wallet_i2p_forward(
     if !listener.i2p(config) {
         return Ok(None);
     }
-    let sam =
-        start_i2p_named_forward(sam_addr, config.datadir.path(), listener.name(), port).await?;
-    Ok(Some(rbitcoin_net::I2pKeeper::spawn(
-        sam,
-        rbitcoin_net::I2pRole::Wallet,
-        rbitcoin_net::I2pBackoff::CORE,
-    )))
+    Ok(shutdown
+        .run_until_cancelled(start_i2p_named_forward(
+            sam_addr,
+            config.datadir.path(),
+            listener.name(),
+            port,
+        ))
+        .await?
+        .map(|sam| rbitcoin_net::I2pKeeper::spawn_wallet(sam, rbitcoin_net::I2pBackoff::CORE)))
 }
 
 pub async fn start_i2p_named_forward(
@@ -3132,6 +3378,25 @@ pub async fn sync_tx_relay(
     Ok(())
 }
 
+/// Work floor first. The scripthash read runs only after that, and only
+/// when the index is on, so a tip move cannot pair an old cover with new work.
+#[doc(hidden)]
+pub fn wallet_listeners_ready(
+    meets_work: bool,
+    shindex: bool,
+    sh_tip_ready: impl FnOnce() -> bool,
+) -> bool {
+    if meets_work {
+        if !shindex {
+            return true;
+        }
+        if sh_tip_ready() {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn start_electrum_if_ready(
     sh_tip_ready: bool,
@@ -3157,7 +3422,10 @@ pub async fn start_electrum_if_ready(
     let Some(addr) = addr else {
         return Ok((Vec::new(), None, onion_tcp));
     };
-    if !sh_tip_ready || shutdown.requested() {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
+        return Ok((Vec::new(), None, onion_tcp));
+    }
+    if shutdown.requested() {
         return Ok((Vec::new(), None, onion_tcp));
     }
     let q = hub.query.clone();
@@ -3221,7 +3489,10 @@ pub async fn start_esplora_if_ready(
     let Some(listen) = listen else {
         return Ok(Vec::new());
     };
-    if !sh_tip_ready || shutdown.requested() {
+    if !wallet_listeners_ready(hub.meets_minimum_chain_work(), true, || sh_tip_ready) {
+        return Ok(Vec::new());
+    }
+    if shutdown.requested() {
         return Ok(Vec::new());
     }
     let q = hub.query.clone();
@@ -3551,6 +3822,21 @@ pub fn enter_tip_mode(
     sh_tip_ready_gates(query)
 }
 
+/// A catch-up that ends unfinished, with no stop requested, fails the
+/// process so `Restart=on-failure` resumes IBD, as Core exits non-zero on a
+/// fatal error. A run capped by `max_run_secs` gives up on purpose and
+/// exits 0.
+#[doc(hidden)]
+pub fn end_incomplete_catch_up(tip: Option<u32>, max_run_secs: Option<u64>, shutdown: &Shutdown) {
+    if max_run_secs.is_some() {
+        warn!("node: catch-up not complete tip={tip:?} — skip tip mode; restart to resume IBD");
+        return;
+    }
+    shutdown.fail(NodeError::Init(format!(
+        "catch-up not complete tip={tip:?}; restart to resume IBD"
+    )));
+}
+
 /// No-peer policy for the startup catch-up. With tip indexes a give-up still
 /// enters tip follow, whose supervisor keeps dialing. A run capped by
 /// `max_run_secs` must return to its caller. Otherwise a give-up ends the
@@ -3678,25 +3964,17 @@ pub fn outbound_dial_targets(
     if trust_peer {
         pinned.to_vec()
     } else {
-        follow_dial_targets(pinned, book, max, occupied, overlay_outbound_live(occupied))
+        follow_dial_targets(pinned, book, max, occupied, occupied)
     }
 }
 
-/// An onion or I2P net in `occupied` is a live or in-flight outbound: inbound
-/// sessions key by socket and never carry an overlay net.
-fn overlay_outbound_live(occupied: &[rbitcoin_net::NetAddr]) -> bool {
-    occupied.iter().any(|a| a.is_overlay())
-}
-
 /// `--connect` is operator-pinned: no netgroup filter. Otherwise rank + diversity.
-/// `overlay_live` keeps a one-peer batch on clearnet while an onion or I2P
-/// outbound is up.
 pub fn follow_dial_targets(
     connect: &[rbitcoin_net::NetAddr],
     book: &AddrMan,
     max: usize,
     occupied: &[rbitcoin_net::NetAddr],
-    overlay_live: bool,
+    represented: &[NetAddr],
 ) -> Vec<rbitcoin_net::NetAddr> {
     if !connect.is_empty() {
         connect.to_vec()
@@ -3707,7 +3985,7 @@ pub fn follow_dial_targets(
             .copied()
             .filter_map(rbitcoin_net::NetAddr::socket_addr)
             .collect();
-        book.take_dial_candidates_net(max, &exclude, &socks, overlay_live)
+        book.take_dial_candidates_net(max, &exclude, &socks, represented)
     }
 }
 
@@ -3770,10 +4048,8 @@ pub fn seednodes_allowed(listen: &ListenOpts) -> bool {
     !listen.seednodes.is_empty() && !listen.has_pinned_connect()
 }
 
-/// Whether this wake should run the stale-tip redial check.
-///
-/// Perf (5s) and RPC-stop (50ms) ticks must still evaluate stale. A one-shot
-/// `sleep` in the same `select!` is reset on every such wake and never fires.
+/// True when the live outbound full-relay count fills `max_outbound`, so a
+/// stale-tip rotation must evict a peer rather than add one.
 pub fn stale_follow_needs_room(follow_live: usize, max_outbound: usize) -> bool {
     follow_live >= max_outbound.max(1)
 }
@@ -3832,7 +4108,9 @@ pub async fn tip_follow_next_wake(
 }
 
 /// Dial `outbound-full-relay` until the live count plus in-flight dials
-/// reaches `max_out`. `--connect` and `--trust-peer` do not use the book.
+/// reaches `max_out`. At targets of at least 16, paced missing-network
+/// maintenance can hold one extra until successful surplus pruning.
+/// `--connect` and `--trust-peer` do not use the book.
 /// `--trusted` (noban) still fills. Stale rotation does not evict that hub:
 /// `outbound_full_relay_rows` is empty while noban is set.
 pub fn refill_outbound_full_relay(
@@ -3845,16 +4123,44 @@ pub fn refill_outbound_full_relay(
         peers.note_outbound_pass(OutboundPass::SkippedPinned);
         return;
     }
-    let slots = outbound_slots(peers);
+    let maintenance =
+        if max_out >= rbitcoin_net::peers::OUTBOUND_DIVERSITY_MIN_FULL_RELAY && !peers.is_noban() {
+            peers.outbound_maintenance_due()
+        } else {
+            rbitcoin_net::peers::OutboundMaintenanceDue::default()
+        };
+    if maintenance.prune {
+        peers.evict_extra_full_relay(max_out);
+    }
+    let slots = peers.outbound_slots();
     if slots.live >= max_out {
+        if maintenance.probe
+            && slots.live == max_out
+            && slots.pending == 0
+            && slots.successful == max_out
+        {
+            let exclude = slots.busy.iter().copied().collect();
+            let groups: Vec<_> = slots
+                .groups
+                .iter()
+                .filter_map(|a| a.socket_addr())
+                .collect();
+            let picked = shared_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .missing_network_candidate(&exclude, &groups, &slots.represented);
+            if let Some(addr) = picked {
+                queue_outbound_full_relay(peers, shared_peers, &[addr]);
+                return;
+            }
+        }
         peers.note_outbound_pass(OutboundPass::NoSpare);
         return;
     }
     let room = max_out
         .saturating_sub(slots.live)
         .saturating_sub(slots.pending);
-    let overlay_live = overlay_outbound_live(&slots.busy);
-    let picked = outbound_full_relay_candidates(shared_peers, room, &slots, overlay_live);
+    let picked = outbound_full_relay_candidates(shared_peers, room, &slots);
     if picked.is_empty() {
         peers.note_outbound_pass(OutboundPass::NoSpare);
         return;
@@ -3864,58 +4170,37 @@ pub fn refill_outbound_full_relay(
 
 /// One full-relay replacement for the stale-tip rotation, picked before
 /// `evict_id` is disconnected. The evicted net stays excluded, but it does
-/// not count as a live overlay: when it is the only onion or I2P session,
-/// the replacement may take the overlay slot. Its netgroup still counts as
-/// taken, as every outbound peer's does when Core opens its extra outbound.
+/// not count as represented: a replacement on its network may be selected.
+/// Its netgroup stays taken, as when Core opens an extra outbound.
+/// A pending diversity attempt or surplus defers stale rotation.
 #[doc(hidden)]
 pub fn stale_follow_replacement(
     peers: &rbitcoin_net::PeerHub,
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     evict_id: u64,
+    max_out: usize,
 ) -> Vec<NetAddr> {
-    let slots = outbound_slots(peers);
-    let evicted = peers.get(evict_id).map(|p| p.net);
-    let overlay_live = slots
-        .busy
-        .iter()
-        .any(|a| a.is_overlay() && Some(*a) != evicted);
-    outbound_full_relay_candidates(shared_peers, 1, &slots, overlay_live)
-}
-
-/// What a full-relay refill or replacement must leave alone.
-struct OutboundSlots {
-    /// Every live session (so a full-relay dial does not stick on an address
-    /// that is already inbound, manual, or addr-fetch) and every in-flight
-    /// dial. None of these is dialed again.
-    busy: Vec<NetAddr>,
-    /// [`rbitcoin_net::PeerHub::outbound_group_nets`].
-    groups: Vec<NetAddr>,
-    /// Live outbound full-relay sessions: the quota count.
-    live: usize,
-    /// In-flight dials that are not already a live session.
-    pending: usize,
-}
-
-fn outbound_slots(peers: &rbitcoin_net::PeerHub) -> OutboundSlots {
-    let mut busy = peers.live_outbound_full_relay_nets();
-    let live = busy.len();
-    for peer in peers.live_peers() {
-        if !busy.contains(&peer.net) {
-            busy.push(peer.net);
-        }
+    let mut slots = peers.outbound_slots();
+    if slots.live.saturating_add(slots.pending) > max_out {
+        return Vec::new();
     }
-    let inflight = peers.in_flight_nets();
-    let pending = inflight.iter().filter(|net| !busy.contains(net)).count();
-    for net in inflight {
-        if !busy.contains(&net) {
-            busy.push(net);
-        }
+    if let Some(evicted) = peers.get(evict_id) {
+        slots.represented.retain(|net| *net != evicted.net);
     }
-    OutboundSlots {
-        busy,
-        groups: peers.outbound_group_nets(),
-        live,
-        pending,
+    // Rotation disconnects the current peer before the replacement
+    // dial runs, and the dial refuses a manually banned target: a
+    // banned candidate is no replacement. Pick one candidate at a
+    // time (a wider batch would change the selector's own overlay
+    // rule) and set each banned pick aside, so a banned-only book
+    // leaves the current peer in place and an eligible row behind a
+    // banned one is picked instead.
+    loop {
+        let picked = outbound_full_relay_candidates(shared_peers, 1, &slots);
+        match picked.into_iter().next() {
+            None => return Vec::new(),
+            Some(net) if peers.net_banned(net) => slots.busy.push(net),
+            Some(net) => return vec![net],
+        }
     }
 }
 
@@ -3923,7 +4208,6 @@ fn outbound_full_relay_candidates(
     shared_peers: &Arc<std::sync::Mutex<AddrMan>>,
     room: usize,
     slots: &OutboundSlots,
-    overlay_live: bool,
 ) -> Vec<NetAddr> {
     if room == 0 {
         return Vec::new();
@@ -3936,7 +4220,7 @@ fn outbound_full_relay_candidates(
         .filter_map(NetAddr::socket_addr)
         .collect();
     let book = shared_peers.lock().unwrap_or_else(|e| e.into_inner());
-    book.take_dial_candidates_net(room, &exclude, &groups, overlay_live)
+    book.take_dial_candidates_net(room, &exclude, &groups, &slots.represented)
 }
 
 fn queue_outbound_full_relay(

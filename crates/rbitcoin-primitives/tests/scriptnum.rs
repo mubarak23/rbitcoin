@@ -21,10 +21,10 @@ fn roundtrip_and_width() {
     let min32 = scriptnum_encode(i32::MIN as i64);
     assert_eq!(min32.len(), 5);
     assert_eq!(
-        scriptnum_decode_width(&min32, 5, true).unwrap(),
+        scriptnum_decode_locktime(&min32, true).unwrap(),
         i32::MIN as i64
     );
-    assert_eq!(scriptnum_decode_width(&[0x80], 5, false).unwrap(), 0);
+    assert_eq!(scriptnum_decode_locktime(&[0x80], false).unwrap(), 0);
     assert!(matches!(
         scriptnum_decode(&[0x00], true),
         Err(ScriptNumError::NonMinimal)
@@ -34,7 +34,27 @@ fn roundtrip_and_width() {
         Err(ScriptNumError::Overflow)
     ));
     assert_eq!(
-        scriptnum_decode_width(&[0, 0, 0, 0, 1], 5, false).unwrap(),
+        scriptnum_decode_locktime(&[0, 0, 0, 0, 1], false).unwrap(),
         1 << 32
+    );
+    assert!(matches!(
+        scriptnum_decode_locktime(&[0, 0, 0, 0, 0, 1], false),
+        Err(ScriptNumError::Overflow)
+    ));
+}
+
+#[test]
+fn encode_covers_the_whole_i64_range() {
+    assert_eq!(
+        scriptnum_encode(i64::MIN),
+        [0, 0, 0, 0, 0, 0, 0, 0x80, 0x80]
+    );
+    assert_eq!(
+        scriptnum_encode(-i64::MAX),
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        scriptnum_encode(i64::MAX),
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
     );
 }

@@ -47,7 +47,6 @@ impl SealedFuse8 {
     /// Build from distinct mixed-key u64s (caller must dedupe).
     pub fn build(keys: &[u64]) -> Result<Self, StoreError> {
         if keys.is_empty() {
-            // Empty sealed segment: dummy key so construction succeeds.
             return Ok(Self {
                 filter: BinaryFuse8::try_from_keys(&[0u64])
                     .map_err(|_| StoreError::Corrupt("binary fuse8 empty build"))?,

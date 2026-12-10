@@ -760,7 +760,6 @@ async fn ephemeral_broadcast() {
     }
     stop_task(sender).await;
     stop_task(recipient).await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

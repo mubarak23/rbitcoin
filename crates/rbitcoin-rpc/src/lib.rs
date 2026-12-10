@@ -12,6 +12,8 @@ pub mod blockstats;
 pub mod methods;
 #[doc(hidden)]
 pub mod server;
+#[doc(hidden)]
+pub mod txoutset;
 
 pub use auth::{
     default_socket_path, default_token_path, read_cookie_file, RpcAuth, RpcCookiePerms,
@@ -22,8 +24,3 @@ pub use methods::{
 pub use server::{
     run_rpc, RpcConfig, RpcHandle, DEFAULT_RPC_WORK_QUEUE, REST_MAX_HTTP_BODY, RPC_MAX_HTTP_BODY,
 };
-
-/// Root HTTP path for the node RPC endpoint.
-pub fn node_rpc_path() -> &'static str {
-    "/"
-}

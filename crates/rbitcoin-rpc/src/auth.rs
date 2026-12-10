@@ -61,9 +61,10 @@ pub fn default_socket_path(datadir: &Path) -> PathBuf {
 
 /// Widest mode an operator declared for `--rpc-cookie-file`.
 ///
-/// The node never creates or chmods the cookie. `owner` is mode 0600.
-/// `group` is at most 0640 (group read). `all` is at most 0644 (world read).
-/// The check is Unix mode bits. Windows ignores the flag.
+/// The node never creates or chmods the cookie. `owner` allows no group or
+/// world bits (0600 is the usual mode). `group` is at most 0640 (group read).
+/// `all` is at most 0644 (world read). The check is Unix mode bits. Windows
+/// ignores the flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RpcCookiePerms {
     #[default]

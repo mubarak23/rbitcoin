@@ -339,7 +339,6 @@ impl ScriptHashHead {
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
         file.set_logical_len(need)?;
-        file.zero_range(FILE_HEADER_LEN as u64, body_bytes)?;
         let _ = store_occ_sidecar(file.path(), 0);
         Ok(Self {
             file,
@@ -1044,7 +1043,7 @@ impl<'a> SlotPageCache<'a> {
             }
         }
         let mut writes = 0u32;
-        for (_, chunk) in self.chunks.iter_mut() {
+        for chunk in self.chunks.values_mut() {
             if chunk.dirty {
                 let off = ScriptHashHead::slot_file_off(chunk.base_slot);
                 self.head.file.write_at(off, &chunk.data)?;

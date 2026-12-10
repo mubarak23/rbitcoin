@@ -1,4 +1,5 @@
 use rbitcoin_store::io_backend::*;
+use rbitcoin_store::io_handle::overlapped_skip_queue_event;
 
 #[test]
 fn parse_tokens() {
@@ -16,6 +17,14 @@ fn parse_tokens() {
     assert_eq!(parse_read_token("pwrite"), Some(ReadIoBackend::Pread));
     assert!(parse_read_token("mmap").is_none());
     assert!(parse_read_token("alternate").is_none());
+}
+
+#[test]
+fn overlapped_event_keeps_the_low_bit_set() {
+    assert_eq!(overlapped_skip_queue_event(0x1000), 0x1001);
+    assert_eq!(overlapped_skip_queue_event(0x1001), 0x1001);
+    let top = 1usize << (usize::BITS - 1);
+    assert_eq!(overlapped_skip_queue_event(top), top | 1);
 }
 
 #[test]

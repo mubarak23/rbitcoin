@@ -77,17 +77,12 @@ pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
 }
 
 #[doc(hidden)]
-pub fn accept_fees_json(fee_sat: u64, weight: u64, wtxid: &str) -> Value {
-    accept_fees_parts(fee_sat, fee_sat, weight, &[wtxid.to_string()])
-}
-
-#[doc(hidden)]
 pub fn accept_fees_parts(base_sat: u64, eff_sat: u64, weight: u64, includes: &[String]) -> Value {
-    let vsize = rbitcoin_consensus::policy::vbytes_ceil(weight).max(1);
-    let sat_kvb = eff_sat.saturating_mul(1000).checked_div(vsize).unwrap_or(0);
+    let sat_kvb = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(eff_sat, weight);
+    let rate_sat = i64::try_from(sat_kvb).unwrap_or(i64::MAX);
     json!({
         "base": sat_btc_json(base_sat as i64),
-        "effective-feerate": sat_btc_json(sat_kvb as i64),
+        "effective-feerate": sat_btc_json(rate_sat),
         "effective-includes": includes,
     })
 }
@@ -120,18 +115,18 @@ pub fn submit_fees_json(
             };
             inc.push(hash_hex_display(&wt.to_byte_array()));
         }
-        if inc.len() == ids.len() && vsize_sum > 0 {
-            return accept_fees_parts(
-                base_fee,
-                eff.max(0) as u64,
-                vsize_sum.saturating_mul(4),
-                &inc,
-            );
+        if inc.len() == ids.len() {
+            if vsize_sum > 0 {
+                return accept_fees_parts(
+                    base_fee,
+                    eff.clamp(0, i128::from(u64::MAX)) as u64,
+                    vsize_sum.saturating_mul(4),
+                    &inc,
+                );
+            }
         }
     }
-    let modified = i128::from(base_fee)
-        .saturating_add(i128::from(mp.fee_delta(txid)))
-        .max(0) as u64;
+    let modified = rbitcoin_consensus::policy::modified_fee_sat(base_fee, mp.fee_delta(txid));
     accept_fees_parts(base_fee, modified, weight, &[wtxid.to_string()])
 }
 
@@ -956,26 +951,23 @@ pub async fn sendrawtransaction_async(
     .expect("sendrawtransaction")
 }
 
-/// Test latch between publish and `note_unbroadcast`. Clear in production,
-/// so this returns without yielding. The wait is on the admit task: aborting
-/// the request does not cancel it.
+/// Test latch between publish and `note_unbroadcast`. Release builds return
+/// at once. The wait is on the admit task: aborting the request does not
+/// cancel it.
 async fn park_before_unbroadcast_note(mp: &MempoolHub) {
-    if !mp
-        .pause_before_unbroadcast_note
-        .load(std::sync::atomic::Ordering::Acquire)
+    #[cfg(not(debug_assertions))]
+    let _ = mp;
+    #[cfg(debug_assertions)]
     {
-        return;
+        use std::sync::atomic::Ordering;
+        if mp.pause_before_unbroadcast_note.load(Ordering::Acquire) {
+            mp.unbroadcast_note_parked.store(true, Ordering::Release);
+            while mp.pause_before_unbroadcast_note.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            mp.unbroadcast_note_parked.store(false, Ordering::Release);
+        }
     }
-    mp.unbroadcast_note_parked
-        .store(true, std::sync::atomic::Ordering::Release);
-    while mp
-        .pause_before_unbroadcast_note
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        tokio::task::yield_now().await;
-    }
-    mp.unbroadcast_note_parked
-        .store(false, std::sync::atomic::Ordering::Release);
 }
 
 fn sendraw_after_accept(
@@ -1078,6 +1070,7 @@ fn test_accept_row_json(row: &TestAcceptRow) -> Value {
     match &row.verdict {
         TestAcceptVerdict::Allowed {
             fee_sat,
+            modified_fee_sat,
             weight,
             vsize_bip141,
         } => json!({
@@ -1087,7 +1080,7 @@ fn test_accept_row_json(row: &TestAcceptRow) -> Value {
             "vsize": rbitcoin_consensus::policy::vbytes_ceil(*weight),
             "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(*weight),
             "vsize_bip141": vsize_bip141,
-            "fees": accept_fees_json(*fee_sat, *weight, &wtxid),
+            "fees": accept_fees_parts(*fee_sat, *modified_fee_sat, *weight, &[wtxid]),
         }),
         TestAcceptVerdict::Rejected { reason, details } => {
             let mut out = json!({
@@ -1602,7 +1595,20 @@ pub async fn submitpackage_async(
         .mempool
         .clone()
         .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    if arr.is_empty() || arr.len() > MempoolHub::max_package_count() {
+    submitpackage_hex_async(&mp, arr, max_feerate, max_burn, ctx.package_dialect).await
+}
+
+/// Core `submitpackage` on hex members, after its parameters are parsed.
+/// Esplora `POST /txs/package` answers with this too, because
+/// mempool/electrs relays bitcoind `submitpackage` there.
+pub async fn submitpackage_hex_async(
+    mp: &Arc<MempoolHub>,
+    hexes: &[Value],
+    max_feerate: u64,
+    max_burn: u64,
+    dialect: bool,
+) -> Result<Value, Value> {
+    if hexes.is_empty() || hexes.len() > MempoolHub::max_package_count() {
         return Err(rpc_error(
             ERR_INVALID_PARAMETER,
             format!(
@@ -1611,23 +1617,23 @@ pub async fn submitpackage_async(
             ),
         ));
     }
-    let txs = submitpackage_txs(ctx, arr, max_burn)?;
-    let mp_s = Arc::clone(&mp);
+    let txs = submitpackage_txs(hexes, max_burn, dialect)?;
+    let mp_s = Arc::clone(mp);
     let txs_s = txs.clone();
     if let Some(done) =
         rbitcoin_net::off_pool_budgeted(move || submitpackage_screen(&mp_s, &txs_s)).await?
     {
         return Ok(done);
     }
-    Ok(submitpackage_admit_async(&mp, txs, max_feerate).await)
+    Ok(submitpackage_admit_async(mp, txs, max_feerate).await)
 }
 
 /// Core `submitpackage` decode: each member's `maxburnamount` as it decodes,
 /// then the topology gate.
 fn submitpackage_txs(
-    ctx: &RpcContext,
     arr: &[Value],
     max_burn: u64,
+    dialect: bool,
 ) -> Result<Vec<Transaction>, Value> {
     let mut txs = Vec::with_capacity(arr.len());
     for v in arr {
@@ -1638,7 +1644,7 @@ fn submitpackage_txs(
         reject_burn_over_max(&tx, max_burn)?;
         txs.push(tx);
     }
-    if submitpackage_topology_disallowed(&txs, ctx.package_dialect) {
+    if submitpackage_topology_disallowed(&txs, dialect) {
         return Err(rpc_error(ERR_VERIFY_ERROR, PACKAGE_TOPOLOGY_DISALLOWED));
     }
     Ok(txs)
@@ -1701,7 +1707,9 @@ pub async fn submitpackage_admit_async(
 ) -> Value {
     let mp_p = Arc::clone(mp);
     let txs_p = txs;
-    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p, max_feerate)).await;
+    let plan =
+        rbitcoin_net::off_pool_budgeted(move || submitpackage_plan(&mp_p, &txs_p, max_feerate))
+            .await;
     let mp_a = Arc::clone(mp);
     // `note_unbroadcast` is inside `submitpackage_apply`. That call shares
     // the admit task so a dropped request still records each published member.

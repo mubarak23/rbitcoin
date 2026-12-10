@@ -1,11 +1,7 @@
+use crate::testutil::tmp;
 use rbitcoin_store::binary_fuse8::{BinaryFuse8, Fingerprints};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::fuse8_filter::*;
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("fuse8");
-    let _ = std::fs::create_dir_all(&p);
-    p
-}
 
 #[test]
 fn fuse8_segment_count_must_be_a_multiple_of_segment_length() {
@@ -29,7 +25,7 @@ fn fuse8_segment_count_must_be_a_multiple_of_segment_length() {
         Ok(_) => panic!("segment count 0 was accepted"),
         Err(other) => panic!("{other}"),
     }
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("geom.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -57,6 +53,38 @@ fn fuse8_segment_length_must_be_power_of_two() {
     }
 }
 
+/// Neighborhood of v2 `min_fp = segment_count_length + 2 * segment_length`.
+#[test]
+fn fuse8_fingerprints_shorter_than_hash_geometry() {
+    let segment_length = 4u32;
+    let segment_count_length = 4u32;
+    let min_fp = u64::from(segment_count_length) + 2 * u64::from(segment_length);
+    assert_eq!(min_fp, 12);
+    let mut ok = vec![0u8; 28 + min_fp as usize];
+    ok[8..12].copy_from_slice(&segment_length.to_le_bytes());
+    ok[12..16].copy_from_slice(&(segment_length - 1).to_le_bytes());
+    ok[16..20].copy_from_slice(&segment_count_length.to_le_bytes());
+    ok[20..28].copy_from_slice(&min_fp.to_le_bytes());
+    parse_v2_geometry(&ok).expect("exact min_fp");
+    let mut short = ok.clone();
+    let n = min_fp - 1;
+    short.truncate(28 + n as usize);
+    short[20..28].copy_from_slice(&n.to_le_bytes());
+    match parse_v2_geometry(&short) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("shorter"), "{msg}"),
+        _ => panic!("short geometry must be corrupt"),
+    }
+    let mut tiny = vec![0u8; 28 + 5];
+    tiny[8..12].copy_from_slice(&segment_length.to_le_bytes());
+    tiny[12..16].copy_from_slice(&(segment_length - 1).to_le_bytes());
+    tiny[16..20].copy_from_slice(&segment_count_length.to_le_bytes());
+    tiny[20..28].copy_from_slice(&5u64.to_le_bytes());
+    match parse_v2_geometry(&tiny) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("shorter"), "{msg}"),
+        _ => panic!("5-byte fingerprint must be corrupt"),
+    }
+}
+
 fn decode_body(payload: &[u8]) -> Result<BinaryFuse8, StoreError> {
     let geo = parse_v2_geometry(payload)?;
     let fingerprints = Fingerprints::Heap(
@@ -75,7 +103,7 @@ fn decode_body(payload: &[u8]) -> Result<BinaryFuse8, StoreError> {
 
 #[test]
 fn empty_fuse_file_is_corrupt_empty() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("empty.fuse8");
     std::fs::write(&path, b"").unwrap();
     match SealedFuse8::read_from(&path) {
@@ -94,7 +122,7 @@ fn no_false_negatives_and_roundtrip() {
     for &k in &keys {
         assert!(f.contains(k), "FN on {k}");
     }
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("seg.fuse8");
     f.write_to(&path).unwrap();
     let f2 = SealedFuse8::read_from(&path).unwrap();
@@ -116,7 +144,7 @@ fn empty_build_and_bad_header_errors() {
     let _ = empty.contains(0);
     assert!(empty.fingerprint_bytes() > 0);
 
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("bad.fuse8");
     std::fs::write(
         &path,
@@ -134,7 +162,7 @@ fn empty_build_and_bad_header_errors() {
 
 #[test]
 fn v2_unreadable_body_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("badv2.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -150,7 +178,7 @@ fn v2_unreadable_body_is_corrupt() {
 
 #[test]
 fn fuse8_wrapped_body_length_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("wrap.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&VERSION_V2.to_le_bytes());
@@ -234,7 +262,7 @@ fn fuse_key_from_mixed_xors_quarters() {
 
 #[test]
 fn roundtrip_v2_write_read_and_fingerprint_bytes() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("rt.fuse8");
     let gate = SealedFuse8::build(&[10u64, 20, 30, 40, 50]).unwrap();
     assert!(gate.fingerprint_bytes() > 0);
@@ -252,7 +280,7 @@ fn roundtrip_v2_write_read_and_fingerprint_bytes() {
 
 #[test]
 fn open_unknown_version_is_corrupt() {
-    let dir = tmp();
+    let dir = tmp("fuse8");
     let path = dir.join("v99.fuse8");
     let mut raw = Vec::from(*MAGIC);
     raw.extend_from_slice(&99u32.to_le_bytes());

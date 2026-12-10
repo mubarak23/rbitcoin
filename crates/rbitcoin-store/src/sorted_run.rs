@@ -1,7 +1,7 @@
 //! Worker cap from free RAM. Used by `tx.head` rebuild and scripthash extract.
 //!
-//! The sorted-run codec is gone. Tip materialize does not write `scripthash.runs`.
-//! Store open unlinks leftover names in that directory except `SEAL`.
+//! Tip materialize does not write `scripthash.runs`. Store open unlinks
+//! leftover names in that directory except `SEAL`.
 
 /// Cap workers at 1 per `per_worker` free bytes (floor 1, clamp 1..=256 vs CPUs).
 pub fn workers_for_free_ram(cpus: usize, free_bytes: u64, per_worker: u64) -> usize {

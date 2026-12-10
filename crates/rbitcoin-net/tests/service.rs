@@ -9,6 +9,115 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+#[cfg(debug_assertions)]
+#[test]
+fn native_inbound_policy_does_not_block_the_reactor() {
+    use crate::i2p_native::{command, destination, local_io, session_ok};
+    use rbitcoin_net::i2p_sam::{clear_installed, i2p_addr_from_sam_b64, write_line};
+    use rbitcoin_net::peer::V2PlainSession;
+
+    let _gate = crate::i2p_sam::INSTALL_GATE.blocking_lock();
+    let (entered, progressed) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            clear_installed();
+            let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (dir, query) = rbitcoin_query::testutil::tiny_query_labeled("i2p-admission-lock");
+            let mut node = P2PNode::start_inner(
+                None,
+                query,
+                ChainParams::regtest(),
+                Milestone::NONE,
+                "/rbitcoin:admission/".into(),
+                8,
+                rbitcoin_net::socks::Dialer::Direct,
+                rbitcoin_net::REDIAL_INTERVAL_TEST,
+                true,
+            )
+            .await
+            .unwrap();
+            let keeper = node
+                .start_i2p(
+                    router.local_addr().unwrap(),
+                    Some(dir.path().join("p2p.priv")),
+                )
+                .unwrap();
+            let (mut control, _) = command(&router, "SESSION CREATE ").await;
+            session_ok(&mut control, &destination(41, true)).await;
+            let (mut incoming, _) = command(&router, "STREAM ACCEPT ").await;
+            write_line(&mut incoming, "STREAM STATUS RESULT=OK")
+                .await
+                .unwrap();
+            let remote = destination(42, false);
+            write_line(&mut incoming, &remote).await.unwrap();
+            // A second ACCEPT proves the first authenticated stream reached
+            // the handoff queue while admission is held closed.
+            let (_next, _) = command(&router, "STREAM ACCEPT ").await;
+
+            let peers = node.peers.clone();
+            let handle = tokio::runtime::Handle::current();
+            let (holding, held) = tokio::sync::oneshot::channel();
+            let (open, opened) = std::sync::mpsc::sync_channel(0);
+            let (observed, progress) = tokio::sync::oneshot::channel();
+            let controller = std::thread::spawn(move || {
+                let policy = peers.discouraged_addrs.lock().unwrap();
+                let before = peers.inbound_policy_entries();
+                holding.send(()).unwrap();
+                opened.recv_timeout(Duration::from_secs(5)).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while peers.inbound_policy_entries() == before
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let entered = peers.inbound_policy_entries() != before;
+                let (pulse, pulsed) = std::sync::mpsc::sync_channel(1);
+                if entered {
+                    handle.spawn(async move {
+                        let _ = pulse.send(());
+                    });
+                }
+                let progressed = entered && pulsed.recv_timeout(Duration::from_secs(2)).is_ok();
+                drop(policy);
+                observed.send((entered, progressed)).unwrap();
+            });
+            held.await.unwrap();
+            node.peers
+                .publish_local_endpoints(0, Vec::new(), Default::default());
+            open.send(()).unwrap();
+            let observed = progress.await.unwrap();
+            controller.join().unwrap();
+
+            let peer = V2PlainSession::outbound_regtest(
+                incoming,
+                "/admitted-i2p-peer/",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let row = local_io(first_handshaken(node.peers.clone(), true))
+                .await
+                .unwrap()
+                .expect("inbound peer completes after the policy lock is released");
+            assert_eq!(row.net, i2p_addr_from_sam_b64(&remote).unwrap());
+            drop(peer);
+            node.shutdown().await;
+            drop(keeper);
+            clear_installed();
+            observed
+        });
+    assert!(
+        entered,
+        "the authenticated I2P stream did not enter admission policy"
+    );
+    assert!(
+        progressed,
+        "an admission policy lock stopped the Tokio reactor"
+    );
+}
+
 /// First handshaken row in the table, polled without sleeping so a row
 /// published before its fields are set is the one seen.
 fn first_handshaken(
@@ -101,6 +210,191 @@ async fn feeler_does_not_dial_a_discouraged_address() {
         matches!(err, NetError::Protocol("discouraged")),
         "feeler dialed a discouraged address, got {err:?}"
     );
+}
+
+/// A ban that lands while a feeler connect is still pending must stop
+/// the handshake: the feeler branch re-reads the ban list after
+/// `connect_net` returns, before `run_feeler` sends a version. A gated
+/// SOCKS proxy holds the connect, so only that re-check can stop this
+/// feeler: the pre-connect check already passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feeler_banned_during_connect_never_handshakes() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let at_gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
+    let (bytes_tx, mut bytes_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let gate = tokio::spawn(async move {
+        let (mut c, _) = proxy.accept().await.unwrap();
+        let mut greet = [0u8; 2];
+        c.read_exact(&mut greet).await.unwrap();
+        let mut methods = vec![0u8; greet[1] as usize];
+        c.read_exact(&mut methods).await.unwrap();
+        if methods.contains(&0x02) {
+            c.write_all(&[5, 0x02]).await.unwrap();
+            let mut ver = [0u8; 1];
+            c.read_exact(&mut ver).await.unwrap();
+            let mut ulen = [0u8; 1];
+            c.read_exact(&mut ulen).await.unwrap();
+            let mut user = vec![0u8; ulen[0] as usize];
+            c.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            c.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            c.read_exact(&mut pass).await.unwrap();
+            c.write_all(&[1, 0]).await.unwrap();
+        } else {
+            c.write_all(&[5, 0x00]).await.unwrap();
+        }
+        let mut hdr = [0u8; 4];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 1, "test gate expects a CONNECT");
+        assert_eq!(hdr[3], 1, "test gate expects an IPv4 CONNECT");
+        let mut a = [0u8; 6];
+        c.read_exact(&mut a).await.unwrap();
+        gate_seen.notify_one();
+        gate_release.notified().await;
+        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        // A version message is the first thing a feeler sends once the
+        // connect lands. The banned path must send nothing.
+        let mut buf = [0u8; 1];
+        let spoke =
+            match tokio::time::timeout(std::time::Duration::from_millis(500), c.read(&mut buf))
+                .await
+            {
+                Ok(Ok(n)) => n > 0,
+                _ => false,
+            };
+        let _ = bytes_tx.send(spoke);
+    });
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-ban-race");
+    let far = SocketAddr::from(([127, 0, 0, 1], 8333));
+    let feeler = {
+        let peers = Arc::clone(&peers);
+        tokio::spawn(async move {
+            run_outbound_session(
+                rbitcoin_net::peers::DialTarget::Socket(far),
+                None,
+                Magic::REGTEST,
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Arc::new(hub),
+                peers,
+                "/rbitcoin:test/".into(),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                rbitcoin_net::peers::PeerConnType::Feeler,
+                rbitcoin_net::socks::Dialer::socks(proxy_addr, false),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), at_gate.notified())
+        .await
+        .expect("the feeler never reached the proxy gate");
+    let target = rbitcoin_net::parse_ban_target("127.0.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    release.notify_one();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), feeler)
+        .await
+        .expect("the feeler did not return after the gate released")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::Protocol("banned")),
+        "feeler banned during connect, got {err:?}"
+    );
+    let spoke = tokio::time::timeout(std::time::Duration::from_secs(5), bytes_rx.recv())
+        .await
+        .expect("the gate never reported")
+        .expect("the gate closed early");
+    assert!(!spoke, "the feeler sent a version to a banned target");
+    let _ = std::fs::remove_dir_all(dir.path());
+    gate.abort();
+}
+
+/// A Tor-only dialer has no clearnet proxy, so a hostname dial resolves
+/// and connects locally even though the dialer is the proxy variant:
+/// the connected address is the endpoint, and a ban on it refuses the
+/// dial before the handshake, exactly as for a direct dial.
+#[tokio::test]
+async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
+    use std::net::SocketAddr;
+
+    // "localhost" may resolve to either family: listen on both, on
+    // one port, and ban both loopbacks.
+    let v6 = TcpListener::bind("[::1]:0").await.unwrap();
+    let port = v6.local_addr().unwrap().port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let hold = tokio::spawn(async move {
+        tokio::select! {
+            s = listener.accept() => { let _ = s; }
+            s = v6.accept() => { let _ = s; }
+        }
+        let _ = accepted_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    });
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    peers.set_mock_now(1_700_000_000);
+    for host in ["127.0.0.1", "::1"] {
+        peers
+            .ban_add(
+                rbitcoin_net::ban::parse_ban_target(host).unwrap(),
+                1_700_100_000,
+                false,
+            )
+            .unwrap();
+    }
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tor-only-host-ban");
+    // The Tor proxy address is never contacted for a clearnet name.
+    let dialer = rbitcoin_net::socks::Dialer::with_proxies(
+        None,
+        Some(SocketAddr::from(([127, 0, 0, 1], 9050))),
+        true,
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        prepare_outbound_session(
+            rbitcoin_net::peers::DialTarget::Domain {
+                host: "localhost".into(),
+                port,
+            },
+            None,
+            Magic::REGTEST,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::new(hub),
+            peers,
+            "/rbitcoin:test/".into(),
+            Arc::new(AtomicUsize::new(0)),
+            PeerConnType::OutboundFullRelay,
+            dialer,
+        ),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(dir.path());
+    let err = match result.expect("the dial did not return") {
+        Ok(_) => panic!("a banned resolved address must refuse the dial"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, NetError::Protocol("banned")),
+        "tor-only hostname dial to a banned address, got {err:?}"
+    );
+    // The refusal came after the connect, from the resolved-address
+    // check: the listener accepted a connection. (A pre-dial refusal
+    // would leave it unaccepted.)
+    tokio::time::timeout(std::time::Duration::from_secs(5), accepted_rx.recv())
+        .await
+        .expect("the listener never accepted")
+        .expect("the listener closed early");
+    hold.abort();
 }
 
 /// `--proxy` turns the DNS seeds into addr-fetch dials by name. The
@@ -801,7 +1095,7 @@ async fn listener_cap_silent_inbound_releases_the_slot() {
 
 /// A node started with `hold_inbound` binds its listener but accepts
 /// nothing until `publish_local_endpoints` installs the permission table and
-/// endpoints. Tor or I2P inbound that arrives while start is still wiring
+/// endpoints. Tor inbound that arrives while start is still wiring
 /// forwarding comes from loopback; it must be judged as forwarded, not
 /// against the per-source handshake cap (#2099).
 #[tokio::test]
@@ -842,12 +1136,16 @@ async fn held_inbound_waits_for_the_forwarding_facts() {
         "nothing is accepted before the endpoints are published"
     );
 
-    node.peers.set_overlay_loopback_forward(true);
     node.peers.publish_local_endpoints(
         node.local_addr.port(),
-        Vec::new(),
+        vec![
+            "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:28333"
+                .parse()
+                .unwrap(),
+        ],
         NetPermTable {
             onion_bind: Some(onion),
+            onion_bind_is_implicit: true,
             ..Default::default()
         },
     );
@@ -1074,6 +1372,59 @@ async fn shutdown_finishes_without_the_dial_grace() {
         "dial and retry must observe shutdown, took {elapsed:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Neighborhood of `P2PNode::user_agent` and `wait_height`: the start
+/// argument is the advertised agent, a zero timeout is due, and a future
+/// deadline waits.
+#[tokio::test]
+async fn user_agent_and_wait_height_neighborhood() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    assert_ne!(default_user_agent(), "xyzzy");
+    assert!(!default_user_agent().is_empty());
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("ua-wait");
+    let node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:test/".into(),
+        0,
+        rbitcoin_net::socks::Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    assert_eq!(node.user_agent(), "/rbitcoin:test/");
+    assert_ne!(node.user_agent(), "");
+    assert_ne!(node.user_agent(), "xyzzy");
+
+    match tokio::time::timeout(
+        Duration::from_millis(200),
+        node.wait_height(1, Duration::ZERO),
+    )
+    .await
+    {
+        Ok(Err(NetError::Timeout)) => {}
+        other => panic!("a zero wait for a future height is due, got {other:?}"),
+    }
+
+    {
+        tokio::time::pause();
+        let wait = node.wait_height(1, Duration::from_secs(1));
+        tokio::pin!(wait);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(wait.as_mut().poll(&mut cx), Poll::Pending),
+            "a one-second deadline is still in the future"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(wait.as_mut().await, Err(NetError::Timeout)));
+    }
+    node.shutdown().await;
 }
 
 /// No IPv6 socket on this host: `socket(AF_INET6)` fails, or `[::]` is not
@@ -1377,4 +1728,544 @@ async fn handshakes_refresh_only_outbound_rows() {
     );
 
     cli.shutdown().await;
+}
+
+#[tokio::test]
+async fn normal_i2p_outbound_keeps_logical_local_endpoint() {
+    use crate::i2p_native::{command, destination, local_io, session_ok};
+    use rbitcoin_net::i2p_sam::{clear_installed, i2p_addr_from_sam_b64, sam_kv, write_line};
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::socks::Dialer;
+
+    let _gate = crate::i2p_sam::INSTALL_GATE.lock().await;
+    clear_installed();
+    let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (dir, query) = rbitcoin_query::testutil::tiny_query_labeled("i2p-outbound-endpoint");
+    let mut node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:i2p-outbound/".into(),
+        8,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let keeper = node
+        .start_i2p(
+            router.local_addr().unwrap(),
+            Some(dir.path().join("p2p.priv")),
+        )
+        .unwrap();
+    let saved = destination(31, true);
+    let own = i2p_addr_from_sam_b64(&saved).unwrap();
+    let remote = i2p_addr_from_sam_b64(&destination(47, false)).unwrap();
+    let (mut control, create) = command(&router, "SESSION CREATE ").await;
+    session_ok(&mut control, &saved).await;
+    let (mut accept, _) = command(&router, "STREAM ACCEPT ").await;
+    write_line(&mut accept, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+
+    let target = DialTarget::from_net(remote);
+    assert!(matches!(target, DialTarget::Domain { .. }));
+    let prepared = tokio::spawn(prepare_outbound_session(
+        target,
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::OutboundFullRelay,
+        Dialer::Direct,
+    ));
+    let (mut outgoing, connect) = command(&router, "STREAM CONNECT ").await;
+    assert_eq!(sam_kv(&connect, "ID"), sam_kv(&create, "ID"));
+    assert_eq!(
+        sam_kv(&connect, "DESTINATION"),
+        Some(remote.host_str().as_str())
+    );
+    write_line(&mut outgoing, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let connecting = local_io(async {
+        loop {
+            if let Some(row) = node
+                .peers
+                .snapshot()
+                .into_iter()
+                .find(|row| row.net == remote)
+            {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!connecting.handshake_complete);
+
+    let hint = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    let handshake = connect_and_handshake_timed(
+        Duration::from_secs(5),
+        outgoing,
+        Magic::REGTEST,
+        hint,
+        hint,
+        0,
+        true,
+        "/rbitcoin:i2p-peer/",
+        HandshakePolicy::plain(),
+    )
+    .await
+    .unwrap();
+    let prepared = local_io(prepared)
+        .await
+        .unwrap()
+        .expect("I2P outbound handshake");
+    let completed = node.peers.get(prepared.id).unwrap().snapshot(1_000);
+    assert!(completed.handshake_complete);
+    assert_eq!(completed.transport.as_str(), "v2");
+    assert_eq!(connecting.id, completed.id);
+    node.peers.unregister(prepared.id);
+    drop(prepared);
+    drop(handshake);
+    node.shutdown().await;
+    drop(keeper);
+    clear_installed();
+    assert_eq!(
+        (
+            connecting.net,
+            connecting.addrbind,
+            completed.net,
+            completed.addrbind
+        ),
+        (remote, own, remote, own),
+        "normal I2P dialing retains its authenticated endpoints through handshake"
+    );
+}
+
+#[tokio::test]
+async fn normal_i2p_outbound_owns_transient_control_through_session_exit() {
+    use crate::i2p_native::{command, destination, local_io, session_ok};
+    use rbitcoin_net::i2p_sam::{
+        clear_installed, i2p_addr_from_sam_b64, sam_kv, write_line, SamControl,
+    };
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::socks::Dialer;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    async fn control_alive(control: &mut TcpStream) {
+        write_line(control, "PING normal peer owns control")
+            .await
+            .unwrap();
+        assert_eq!(
+            local_io(SamControl::default().read_line(control))
+                .await
+                .unwrap(),
+            "PONG normal peer owns control"
+        );
+    }
+
+    let _gate = crate::i2p_sam::INSTALL_GATE.lock().await;
+    clear_installed();
+    let router = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("i2p-transient-normal");
+    let mut node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:i2p-transient/".into(),
+        0,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let keeper = node.start_i2p(router.local_addr().unwrap(), None).unwrap();
+    let own_key = destination(53, true);
+    let own = i2p_addr_from_sam_b64(&own_key).unwrap();
+    let remote = i2p_addr_from_sam_b64(&destination(59, false)).unwrap();
+    let target = DialTarget::from_net(remote);
+    assert!(matches!(target, DialTarget::Domain { .. }));
+    let preparing = tokio::spawn(prepare_outbound_session(
+        target,
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::OutboundFullRelay,
+        Dialer::Direct,
+    ));
+    let (mut control, create) = command(&router, "SESSION CREATE ").await;
+    assert_eq!(sam_kv(&create, "DESTINATION"), Some("TRANSIENT"));
+    session_ok(&mut control, &own_key).await;
+    let (mut outgoing, connect) = command(&router, "STREAM CONNECT ").await;
+    assert_eq!(sam_kv(&connect, "ID"), sam_kv(&create, "ID"));
+    write_line(&mut outgoing, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let connecting = local_io(async {
+        loop {
+            if let Some(row) = node
+                .peers
+                .snapshot()
+                .into_iter()
+                .find(|row| row.net == remote)
+            {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!connecting.handshake_complete);
+    assert_eq!((connecting.net, connecting.addrbind), (remote, own));
+    control_alive(&mut control).await;
+
+    let hint = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    let remote_handshake = connect_and_handshake_timed(
+        Duration::from_secs(5),
+        outgoing,
+        Magic::REGTEST,
+        hint,
+        hint,
+        0,
+        true,
+        "/rbitcoin:i2p-transient-peer/",
+        HandshakePolicy::plain(),
+    )
+    .await
+    .unwrap();
+    let prepared = local_io(preparing)
+        .await
+        .unwrap()
+        .expect("transient I2P handshake");
+    assert!(
+        prepared.session.is_some(),
+        "prepared session owns its transient control"
+    );
+    assert_eq!((prepared.sess.net, prepared.sess.addrbind), (remote, own));
+    let id = prepared.id;
+    control_alive(&mut control).await;
+    let running = tokio::spawn(run_prepared_outbound(prepared));
+    local_io(async {
+        while node
+            .peers
+            .get(id)
+            .is_none_or(|peer| peer.writer().is_none())
+        {
+            assert!(
+                !running.is_finished(),
+                "normal session reaches its writer loop"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    control_alive(&mut control).await;
+    assert!(!running.is_finished());
+
+    drop(remote_handshake);
+    let _session_result = local_io(running)
+        .await
+        .expect("normal session exits after peer closure");
+    assert_eq!(
+        local_io(control.read(&mut [0])).await.unwrap(),
+        0,
+        "session exit closes transient control while its node keeper is still alive"
+    );
+    assert!(node.peers.get(id).is_none());
+    let preparing = tokio::spawn(prepare_outbound_session(
+        DialTarget::from_net(remote),
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::Manual,
+        Dialer::Direct,
+    ));
+    let (mut control, _) = command(&router, "SESSION CREATE ").await;
+    session_ok(&mut control, &own_key).await;
+    let (mut data, _) = command(&router, "STREAM CONNECT ").await;
+    write_line(&mut data, "STREAM STATUS RESULT=OK")
+        .await
+        .unwrap();
+    let id = local_io(async {
+        loop {
+            if let Some(row) = node
+                .peers
+                .snapshot()
+                .into_iter()
+                .find(|row| row.net == remote)
+            {
+                assert!(!row.handshake_complete);
+                break row.id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(node.peers.is_own_address(own));
+    assert!(node.peers.disconnect_id(id));
+    local_io(data.read_to_end(&mut Vec::new())).await.unwrap();
+    assert_eq!(local_io(control.read(&mut [0])).await.unwrap(), 0);
+    assert!(local_io(preparing).await.unwrap().is_err());
+    assert!(!node.peers.is_own_address(own));
+    node.shutdown().await;
+    drop(keeper);
+    clear_installed();
+}
+
+#[cfg(target_os = "linux")]
+fn outbound_socket_inode(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> String {
+    let encoded = |addr: std::net::SocketAddr| {
+        let std::net::IpAddr::V4(ip) = addr.ip() else {
+            panic!("the fixture uses IPv4 loopback");
+        };
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(ip.octets()),
+            addr.port()
+        )
+    };
+    let local = encoded(local);
+    let remote = encoded(remote);
+    std::fs::read_to_string("/proc/self/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields[1] == local && fields[2] == remote).then(|| fields[9].to_owned())
+        })
+        .expect("outbound connection inode")
+}
+
+#[cfg(target_os = "linux")]
+fn owns_socket_inode(inode: &str) -> bool {
+    let target = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    std::fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .read_link()
+            .is_ok_and(|link| link == target)
+    })
+}
+
+#[tokio::test]
+async fn cancelled_outbound_preparation_releases_its_row_and_socket() {
+    use crate::i2p_native::local_io;
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use rbitcoin_net::peers::DialTarget;
+    use rbitcoin_net::socks::Dialer;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("cancel-outbound");
+    let node = P2PNode::start_outbound_only(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:cancel-outbound/".into(),
+        0,
+        Dialer::Direct,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = DialTarget::Socket(remote.local_addr().unwrap());
+    let preparing = tokio::spawn(prepare_outbound_session(
+        target.clone(),
+        None,
+        Magic::REGTEST,
+        node.local_addr,
+        node.hub.clone(),
+        node.peers.clone(),
+        node.user_agent.clone(),
+        node.follow_live.clone(),
+        PeerConnType::Manual,
+        Dialer::Direct,
+    ));
+    let (_silent_peer, _) = local_io(remote.accept()).await.unwrap();
+    let row = local_io(async {
+        loop {
+            if let Some(row) = node.peers.snapshot().into_iter().next() {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!row.handshake_complete);
+    #[cfg(target_os = "linux")]
+    let inode = outbound_socket_inode(
+        row.addrbind.socket_addr().unwrap(),
+        remote.local_addr().unwrap(),
+    );
+    preparing.abort();
+    assert!(matches!(local_io(preparing).await, Err(error) if error.is_cancelled()));
+    assert!(
+        node.peers.get(row.id).is_none(),
+        "cancelled preparation must unregister its provisional peer"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !owns_socket_inode(&inode),
+        "cancelled socket descriptor leaked"
+    );
+    assert!(!node.peers.is_target_live(&target));
+    assert!(node.peers.in_flight_nets().is_empty());
+
+    assert!(node.peers.dial_outbound_full_relay(target.net_addr()));
+    let (retry, _) = local_io(remote.accept()).await.unwrap();
+    let remote_handshake = local_io(connect_and_handshake_timed(
+        Duration::from_secs(5),
+        retry,
+        Magic::REGTEST,
+        remote.local_addr().unwrap(),
+        node.local_addr,
+        0,
+        true,
+        "/rbitcoin:retry/",
+        HandshakePolicy::plain(),
+    ))
+    .await
+    .unwrap();
+    let completed = local_io(first_handshaken(node.peers.clone(), false))
+        .await
+        .unwrap()
+        .expect("retried peer completes the handshake");
+    assert!(
+        node.peers.is_target_live(&target),
+        "handover retains the peer"
+    );
+    assert!(node.peers.disconnect_id(completed.id));
+    drop(remote_handshake);
+    node.shutdown().await;
+}
+
+/// A ban that lands while an outbound dial is still connecting must
+/// not leave a live session: publication re-checks the ban list after
+/// the handshake and refuses the session. A gated SOCKS proxy holds the
+/// dial inside `connect_net`, before any session row exists, so nothing
+/// but the re-check can stop this session: `ban_add` has no live or
+/// provisional row to disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ban_added_during_dial_blocks_session_publication() {
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let far_addr = far.local_addr().unwrap();
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let at_gate = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
+    let gate = tokio::spawn(async move {
+        let (mut c, _) = proxy.accept().await.unwrap();
+        let mut ver_n = [0u8; 2];
+        c.read_exact(&mut ver_n).await.unwrap();
+        let mut methods = vec![0u8; ver_n[1] as usize];
+        c.read_exact(&mut methods).await.unwrap();
+        if methods.contains(&0x02) {
+            c.write_all(&[5, 0x02]).await.unwrap();
+            let mut ver = [0u8; 1];
+            c.read_exact(&mut ver).await.unwrap();
+            let mut ulen = [0u8; 1];
+            c.read_exact(&mut ulen).await.unwrap();
+            let mut user = vec![0u8; ulen[0] as usize];
+            c.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            c.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            c.read_exact(&mut pass).await.unwrap();
+            c.write_all(&[1, 0]).await.unwrap();
+        } else {
+            c.write_all(&[5, 0x00]).await.unwrap();
+        }
+        let mut hdr = [0u8; 4];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 1, "test gate expects an IPv4 CONNECT");
+        let mut a = [0u8; 4];
+        c.read_exact(&mut a).await.unwrap();
+        let mut p = [0u8; 2];
+        c.read_exact(&mut p).await.unwrap();
+        let dest = SocketAddr::from((Ipv4Addr::new(a[0], a[1], a[2], a[3]), u16::from_be_bytes(p)));
+        gate_seen.notify_one();
+        gate_release.notified().await;
+        let mut peer = tokio::net::TcpStream::connect(dest).await.unwrap();
+        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut c, &mut peer).await;
+    });
+
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("ban-race");
+    let mut node = P2PNode::start_outbound_only(
+        q,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        "/rbitcoin:0.1.0(ban-race)/".into(),
+        0,
+        rbitcoin_net::socks::Dialer::socks(proxy_addr, false),
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    let peers = Arc::clone(&node.peers);
+    let dial = tokio::spawn(async move { node.follow_from(far_addr).await });
+    tokio::time::timeout(Duration::from_secs(5), at_gate.notified())
+        .await
+        .expect("the dial never reached the proxy gate");
+    assert!(
+        peers.snapshot().is_empty(),
+        "no session row exists while the dial is held"
+    );
+    let target = rbitcoin_net::parse_ban_target("127.0.0.1").unwrap();
+    peers
+        .ban_add(target, peers.now_secs() + 3600, false)
+        .unwrap();
+    release.notify_one();
+    // The far end answers the handshake once the splice is up; its own
+    // result does not matter, the dial side may close on refusal.
+    let far_side = tokio::spawn(async move {
+        let (stream, _) = far.accept().await.unwrap();
+        let _ = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            stream,
+            Magic::REGTEST,
+            far_addr,
+            far_addr,
+            0,
+            true,
+            "/rbitcoin:test/",
+            HandshakePolicy::plain(),
+        )
+        .await;
+    });
+    let err = dial
+        .await
+        .unwrap()
+        .expect_err("a session banned mid-dial is refused");
+    assert!(err.to_string().contains("banned"), "dial error: {err}");
+    assert!(
+        peers.snapshot().is_empty(),
+        "no session is published: {:?}",
+        peers.snapshot()
+    );
+    far_side.abort();
+    gate.abort();
 }

@@ -24,6 +24,7 @@ fn dummy_slot(id: usize) -> PeerSlot {
         .unwrap()
         .spawn(async {});
     PeerSlot {
+        rpc_id: None,
         id,
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 18444),
         net: rbitcoin_net::NetAddr::from_socket(SocketAddr::new(
@@ -79,10 +80,10 @@ fn pio_pin_dropping_io_tasks_aborts_both_halves() {
                 let _hold = read_tx;
                 std::future::pending::<()>().await;
             }),
-            writer: tokio::spawn(async move {
+            writer: Some(tokio::spawn(async move {
                 let _hold = write_tx;
                 std::future::pending::<()>().await;
-            }),
+            })),
         };
         drop(tasks);
         tokio::task::yield_now().await;
@@ -526,6 +527,48 @@ async fn one_solicited_headers_reply_stays_off_the_session_window() {
     assert!(body_rx.try_recv().is_err(), "the overflow stays connected");
 }
 
+/// An unsolicited empty `headers` frame is charged to the session window and
+/// dropped after decode so it cannot race ahead of a later `getheaders` ask
+/// across the async decode pool. A solicited empty reply still reaches `ctrl`.
+#[tokio::test]
+async fn unsolicited_empty_headers_is_dropped_at_reader_before_later_ask() {
+    use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
+
+    let (mut ctx, _out, _body_rx, mut ctrl_rx) = test_ctx(1);
+    ctx.rate = PeerRateLimiter::new(4, DEFAULT_MAX_BYTES_PER_SEC);
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    assert_eq!(ctx.rate.cur_msgs, 1, "unsolicited empty frame is charged");
+
+    // A later ask arrives while the unsolicited empty frame may still decode,
+    // followed by a solicited non-empty reply. Only the solicited reply may
+    // arrive on `ctrl`, never the earlier unsolicited empty frame.
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert_eq!(
+            headers.len(),
+            1,
+            "the earlier unsolicited empty frame must not reach ctrl"
+        ),
+        _ => panic!("expected solicited headers event"),
+    }
+
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited empty reply reaches ctrl")
+        .expect("ctrl open");
+    match ev {
+        PeerEvent::Headers { headers, .. } => assert!(headers.is_empty()),
+        _ => panic!("expected solicited empty headers event"),
+    }
+}
+
 /// A `notfound` is not a headers reply: it neither spends the ask nor skips
 /// the window.
 #[tokio::test]
@@ -624,6 +667,7 @@ fn test_ctx(
         net: FROM,
         out_tx,
         sinks: PeerEventSinks {
+            rpc_id: None,
             body: body_tx,
             ctrl: ctrl_tx,
         },
@@ -908,10 +952,10 @@ fn short_block_frames_score_like_other_frames() {
 fn light_permit_exhaustion_scores_like_other_frames() {
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
     let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(!ctx.handle(Ok(frame)));
     assert!(body_rx.try_recv().is_err());
-    let frame = framed(*b"inv\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
+    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
     assert!(ctx.handle(Ok(frame)));
     match recv_body(&mut body_rx) {
         PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
@@ -1045,6 +1089,7 @@ fn sinks() -> (
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     (
         PeerEventSinks {
+            rpc_id: None,
             body: body_tx,
             ctrl: ctrl_tx,
         },
@@ -1159,6 +1204,7 @@ fn event_sinks_send_body_and_ctrl() {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
+        rpc_id: None,
         body: body_tx,
         ctrl: ctrl_tx,
     };
@@ -1435,4 +1481,296 @@ fn pong_written_while_a_ping_lands_is_not_lost() {
     }
     reader.join().unwrap();
     assert_eq!(lost, 0, "{lost} of {ROUNDS} pings were never answered");
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A light frame that holds a decode permit is charged to the peer window.
+#[test]
+fn a_permitted_light_frame_is_charged_to_the_rate_window() {
+    rt().block_on(async {
+        let (mut ctx, _, _, _) = test_ctx(1);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert_eq!(ctx.light.tasks.len(), 1);
+        assert_eq!(ctx.ban_score, 0);
+    });
+}
+
+/// A light frame that fits, with no decode permit left, is charged once and
+/// not decoded.
+#[test]
+fn a_light_frame_with_no_permit_is_charged_once() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(0);
+        let payload = vec![1u8, 2, 3, 4];
+        let n = payload.len() as u64;
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert_eq!(ctx.light_decode.available_permits(), 0);
+        assert!(body_rx.try_recv().is_err(), "no permit is not a ban");
+    });
+}
+
+/// Over budget, the frame is not decoded and its permit stays free. The
+/// failed charge is not repeated. The second strike reaches the disconnect.
+#[test]
+fn a_permitted_light_frame_over_budget_is_not_decoded() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let permits = ctx.light_decode.available_permits();
+        ctx.rate.max_bytes = 4;
+        let frame = || framed(*b"verack\0\0\0\0\0\0", vec![0u8; 10]);
+        assert!(!ctx.on_light(frame()));
+        assert_eq!(ctx.rate.cur_msgs, 0);
+        assert_eq!(ctx.rate.cur_bytes, 0);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.light_decode.available_permits(), permits);
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+        assert!(body_rx.try_recv().is_err(), "one strike stays connected");
+        assert!(ctx.on_light(frame()));
+        assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
+        assert_eq!(ctx.light_decode.available_permits(), permits);
+        match body_rx.try_recv() {
+            Ok(PeerEvent::Dead { reason, .. }) => {
+                assert!(reason.contains("misbehavior"), "{reason}");
+            }
+            Ok(_) => panic!("expected a threshold disconnect"),
+            Err(_) => panic!("expected a threshold disconnect"),
+        }
+    });
+}
+
+/// A redundant `version` frame after IBD handshake is charged to the rate
+/// window and ignored without decoding or disconnecting the live peer.
+#[test]
+fn redundant_oversize_version_is_ignored_without_disconnecting() {
+    rt().block_on(async {
+        let (mut ctx, _, mut body_rx, _) = test_ctx(2);
+        let mut payload = vec![0u8; 80];
+        payload.push(0xfd);
+        payload.extend_from_slice(&257u16.to_le_bytes());
+        payload.resize(payload.len() + 257 + 5, b'a');
+        let n = payload.len() as u64;
+        assert!(!ctx.dispatch_frame(framed(*b"version\0\0\0\0\0", payload)));
+        assert_eq!(ctx.rate.cur_msgs, 1);
+        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.ban_score, 0);
+        assert!(body_rx.try_recv().is_err());
+    });
+}
+
+/// One addr or addrv2 message delivers the first [`MAX_ADDR_TO_SEND`] rows.
+#[test]
+fn one_addr_message_cannot_deliver_more_than_the_send_cap() {
+    use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
+    use rbitcoin_net::peer::MAX_ADDR_TO_SEND;
+
+    let nth = |a: u8, b: u8, i: usize| Ipv4Addr::new(a, b, (i / 200) as u8, (i % 200) as u8 + 1);
+    let flags = ServiceFlags::NETWORK | ServiceFlags::P2P_V2;
+    let v1: Vec<(u32, Address)> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| {
+            let sa = SocketAddr::new(IpAddr::V4(nth(1, 2, i)), 8333);
+            (1, Address::new(&sa, flags))
+        })
+        .collect();
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
+    relay_addr(3, FROM, &_ctx.sinks, &v1);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addr is truncated, not banned"
+    );
+    expect_addr_prefix(
+        &mut ctrl_rx,
+        SocketAddr::new(IpAddr::V4(nth(1, 2, 0)), 8333),
+        SocketAddr::new(IpAddr::V4(nth(1, 2, MAX_ADDR_TO_SEND - 1)), 8333),
+    );
+
+    let v2: Vec<AddrV2Message> = (0..MAX_ADDR_TO_SEND + 1)
+        .map(|i| AddrV2Message {
+            time: 1,
+            services: flags,
+            addr: AddrV2::Ipv4(nth(3, 4, i)),
+            port: 8333,
+        })
+        .collect();
+    let (_ctx, _, mut body_rx, mut ctrl_rx) = test_ctx(1);
+    relay_addrv2(3, FROM, &_ctx.sinks, &v2);
+    assert!(
+        body_rx.try_recv().is_err(),
+        "an oversized addrv2 is truncated, not banned"
+    );
+    expect_addr_prefix(
+        &mut ctrl_rx,
+        SocketAddr::new(IpAddr::V4(nth(3, 4, 0)), 8333),
+        SocketAddr::new(IpAddr::V4(nth(3, 4, MAX_ADDR_TO_SEND - 1)), 8333),
+    );
+}
+
+fn expect_addr_prefix(
+    rx: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    first: SocketAddr,
+    last: SocketAddr,
+) {
+    use rbitcoin_net::peer::MAX_ADDR_TO_SEND;
+
+    let addrs = match rx.try_recv() {
+        Ok(PeerEvent::Addrs { addrs, .. }) => addrs,
+        Ok(_) => panic!("expected addr delivery"),
+        Err(_) => panic!("expected addr delivery"),
+    };
+    assert_eq!(addrs.len(), MAX_ADDR_TO_SEND);
+    let socket = |addr: &rbitcoin_net::NetAddr| match addr {
+        rbitcoin_net::NetAddr::Ip(sa) => *sa,
+        other => panic!("expected an ip address, got {other:?}"),
+    };
+    assert_eq!(socket(&addrs[0].1), first);
+    assert_eq!(socket(&addrs[MAX_ADDR_TO_SEND - 1].1), last);
+}
+
+#[test]
+fn ibd_learns_i2p_addrv2_port_zero_without_accepting_ip_port_zero() {
+    use bitcoin::p2p::address::AddrV2Message;
+    use rbitcoin_ibd::ibd::events::inject_learned_addrs;
+    use rbitcoin_net::{AddrMan, NetAddr};
+
+    let now = 1_700_000_000u64;
+    let source = NetAddr::I2p {
+        dest: [0x11; 32],
+        port: 0,
+    };
+    let zero_port = NetAddr::I2p {
+        dest: [0x22; 32],
+        port: 0,
+    };
+    let nonzero_port = NetAddr::I2p {
+        dest: [0x33; 32],
+        port: 8333,
+    };
+    let ip_zero = NetAddr::Ip("9.9.9.9:0".parse().unwrap());
+    let rows: Vec<_> = [zero_port, nonzero_port, ip_zero]
+        .into_iter()
+        .map(|addr| AddrV2Message {
+            time: now as u32,
+            services: ServiceFlags::NETWORK | ServiceFlags::P2P_V2,
+            addr: addr.to_addrv2(),
+            port: addr.port(),
+        })
+        .collect();
+    let learned = net_addrs_from_addrv2(&rows);
+    assert_eq!(
+        learned,
+        vec![(now as u32, zero_port), (now as u32, nonzero_port)]
+    );
+    let mut book = AddrMan::new();
+    book.set_i2p_reachable(true);
+    inject_learned_addrs(
+        &mut book,
+        &learned,
+        "127.0.0.1:0".parse().unwrap(),
+        source,
+        1,
+        now,
+    );
+    assert!(
+        book.entry_of(&nonzero_port).is_none(),
+        "unsupported I2P ports must not enter the dial book"
+    );
+    assert!(
+        book.entry_of(&zero_port).is_some(),
+        "SAM's port-zero I2P address is a dial candidate"
+    );
+    assert!(book.entry_of(&ip_zero).is_none());
+    assert_eq!(
+        book.source_group_of(zero_port),
+        Some(rbitcoin_net::netgroup::netgroup_net(source, None)),
+        "the logical I2P sender is charged for its gossip"
+    );
+}
+/// Aborting the parent while it is suspended after the reader spawn
+/// but before the writer exists still aborts the reader: the guard is
+/// created with the reader, before the yield. A detached reader would
+/// leave its oneshot open.
+#[test]
+fn pio_pin_abort_before_writer_spawn_aborts_reader() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let parent = tokio::spawn(async move {
+            let mut guard = PeerIoTasks {
+                reader: tokio::spawn(async move {
+                    let _hold = read_tx;
+                    std::future::pending::<()>().await;
+                }),
+                writer: None,
+            };
+            // The guard exists and the writer does not. Signal that
+            // instead of yielding: yield_now does not order the two
+            // tasks, so the abort could land before this first poll
+            // and the test would pass without the guard ever existing.
+            let _ = ready_tx.send(());
+            // The abort lands here, before the writer is spawned.
+            std::future::pending::<()>().await;
+            guard.writer = Some(tokio::spawn(async {}));
+            let _ = &mut guard;
+        });
+        ready_rx.await.expect("the parent created its guard");
+        parent.abort();
+        // The reader's held sender closes only when the reader is
+        // dropped, which is the guard's drop doing its work. Wait for
+        // the close: one yield does not guarantee the drop has run,
+        // and a surviving reader would leave the channel open until
+        // the timeout instead of passing or failing on a sample.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), read_rx).await;
+        assert!(
+            matches!(closed, Ok(Err(_))),
+            "the reader survived the parent's abort: {closed:?}"
+        );
+    });
+}
+
+/// One assign pass queues a getdata per block. The peer must see them as one
+/// message, and a command queued between them must keep its place.
+#[test]
+fn queued_getdata_merges_and_keeps_command_order() {
+    let hash = |n: u8| BlockHash::from_byte_array([n; 32]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for cmd in [
+        PeerCmd::GetData {
+            hashes: vec![hash(2)],
+        },
+        PeerCmd::GetData {
+            hashes: vec![hash(3), hash(4)],
+        },
+        PeerCmd::GetHeaders { locator: vec![] },
+        PeerCmd::GetData {
+            hashes: vec![hash(5)],
+        },
+    ] {
+        assert!(tx.send(cmd).is_ok());
+    }
+    let mut hashes = vec![hash(1)];
+    let next = merge_queued_getdata(&mut hashes, &mut rx);
+    assert_eq!(hashes, [hash(1), hash(2), hash(3), hash(4)]);
+    assert!(
+        matches!(next, Some(PeerCmd::GetHeaders { .. })),
+        "the getheaders goes out before the getdata queued after it"
+    );
+    assert!(matches!(rx.try_recv(), Ok(PeerCmd::GetData { hashes }) if hashes == [hash(5)]));
 }

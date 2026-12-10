@@ -34,14 +34,6 @@
 //! **Memory rule:** graph + body buffers stay proportional to the live set
 //! (`Arc<Transaction>` shared by load/accept). Sidecars use process `Vec` +
 //! file write (no `memmap2`).
-//!
-//! # Phases (plan.md)
-//!
-//! - **P1:** open / flush / reopen empty skeleton  
-//! - **P2:** TxGraph + linearization + Libre single-tx accept + durable commit  
-//! - **P3:** package accept (CPFP), durable remove, block/reorg hooks  
-//! - **P5:** full RBF + pure RBFR (1.25×) + package RBF + worst-chunk eviction  
-
 #![forbid(unsafe_code)]
 
 #[doc(hidden)]

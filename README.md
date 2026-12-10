@@ -2,36 +2,39 @@
 
 [![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rbitcoin-org/rbitcoin/badges/coverage.json)](TESTING.md)
 
-Bitcoin **full node** in Rust aimed at **production server-side** use: multi-peer
-IBD, tip follow, block/tx relay (tip mode), optional **Core-class JSON-RPC**, and
-in-process **Electrum + optional Esplora REST** (scripthash index via
-`--sh-index`, default off; Core+electrs drop-in:
-[`COMPAT.md`](./COMPAT.md)) — built
-around a **relational archive (Class A/B/C)** and a **pure-Rust
+Bitcoin **full node** in Rust for **production server-side** use. It runs
+multi-peer IBD, tip follow, and block/tx relay (tip mode). It serves optional
+**Core-class JSON-RPC** and in-process **Electrum + optional Esplora REST**.
+The scripthash index is `--sh-index`, default off. That Electrum and Esplora
+surface is a Core+electrs drop-in: [`COMPAT.md`](./COMPAT.md). The node is
+built around a **relational archive (Class A/B/C)** and a **pure-Rust
 consensus/script** path.
 
 > **0.10.99** is the in-tree version (pre-**0.11.0**). The published
 > GitHub Release is **0.10.0**. The patch line is **`v0.10.x`**.
+>
 > Mainnet is the network to run. A consensus split is vanishingly
 > unlikely. **1.0** is where further hardening, a support window, and
 > signed release binaries are planned. This release is not signed.
 >
 > The default mainnet milestone is block **966143**
 > (`00000000000000000000748969ec33043c0e52a763c6dd5193861f559f2c72e3`),
-> Bitcoin Core 32.1’s `defaultAssumeValid` block.
-> Script and signature checks skip only when that hash and the block being
-> connected are the header-path occupants at their heights. Stored minimum
-> chain work is not that gate. `--milestone 0` checks every script. An
-> explicit height skips by height alone. Signet, testnet4, and testnet5 check
-> every script by default.
+> Bitcoin Core 32.1’s `defaultAssumeValid` block. Script and signature
+> checks skip only when that hash and the block being connected are the
+> header-path occupants at their heights. Stored minimum chain work is not
+> that gate.
 >
-> Occupied **0.6.x** stores refuse: wipe the datadir and sync again.
-> A 0.7, 0.8, or 0.9 directory opens in place. The upgrade is one way: an
-> older binary then refuses the directory
-> ([`docs/operator/storage.md`](./docs/operator/storage.md)). Electrum and Esplora need
-> **`--sh-index`** (default off) for address history. Report security
-> issues privately: [`SECURITY.md`](./SECURITY.md). Runbook:
-> [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
+> `--milestone 0` checks every script. An explicit height skips by height
+> alone. Signet, testnet4, and testnet5 check every script by default.
+>
+> Occupied **0.6.x** stores refuse: wipe the datadir and sync again. A 0.7,
+> 0.8, or 0.9 directory opens in place. The upgrade is one way: an older
+> binary then refuses the directory
+> ([`docs/operator/storage.md`](./docs/operator/storage.md)).
+>
+> Electrum and Esplora need **`--sh-index`** (default off) for address
+> history. Report security issues privately: [`SECURITY.md`](./SECURITY.md).
+> Runbook: [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
 
 | | |
 |--|--|
@@ -40,7 +43,7 @@ consensus/script** path.
 | **Platform** | **Linux musl** (x86_64 and aarch64) is the operator path. The container image is `ghcr.io/rbitcoin-org/rbitcoin`. Windows / Darwin are published snapshots (no IoRing; Darwin not notarized) |
 | **Security** | [`SECURITY.md`](./SECURITY.md) — **0.10.x** is the published line; support window and signed binaries are 1.0 |
 | **Design** | [`docs/architecture.md`](./docs/architecture.md) — why this node is different |
-| **Develop** | rustup 1.95, no Nix — [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
+| **Develop** | rustup 1.99, no Nix — [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
 | **Coverage** | Production-file line coverage floor is 92% (`LH*100 >= LF*92`). [`TESTING.md`](./TESTING.md) |
 
 ## Why this node is different
@@ -59,44 +62,46 @@ Product surface: [`COMPAT.md`](./COMPAT.md). RPC subset: [`docs/rpc.md`](./docs/
 
 ## Status
 
-Core pipelines exist (store, consensus, P2P IBD, tip follow, scripthash,
-Electrum, Esplora REST, libre mempool) for the **server-side / wallet-client
-backend** role. Mainnet is that job. It is not a full Core RPC clone and
-not Fulcrum. First hour on regtest (mine → Electrum → Esplora):
+Core pipelines exist for the **server-side / wallet-client backend** role:
+store, consensus, P2P IBD, tip follow, scripthash, Electrum, Esplora REST,
+and libre mempool. Mainnet is that job. It is not a full Core RPC clone and
+not Fulcrum.
+
+First hour on regtest (mine → Electrum → Esplora):
 [`docs/operator/operations.md`](./docs/operator/operations.md#first-hour-regtest).
 The mainnet runbook is [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
-Ongoing test growth is [`docs/quality.md`](./docs/quality.md). A 1.0 tag
-is the support window and signed binaries in [`SECURITY.md`](./SECURITY.md).
+Ongoing test growth is [`docs/quality.md`](./docs/quality.md). A 1.0 tag is
+the support window and signed binaries in [`SECURITY.md`](./SECURITY.md).
 
-**0.8:** drop-in for **mempool/electrs or Blockstream electrs HTTP** (not
-address-prefix, not their `/api/v1/` Node process). Core RPC for that stack
-is TCP plus an opt-in Core cookie (`--rpc-cookie-file`), so stock mempool
+**0.8:** drop-in for **mempool/electrs or Blockstream electrs HTTP**. It is
+not address-prefix, and not their `/api/v1/` Node process. Core RPC for that
+stack is TCP plus an opt-in Core cookie (`--rpc-cookie-file`), so stock mempool
 `CORE_RPC` works unpatched; a unix-socket patch stays optional. Product
 surface: [`COMPAT.md`](./COMPAT.md).
 
 **Authorship:** first-party code is **AI-written** (Grok / xAI) under
-**Brandon Black** ([@reardencode](https://github.com/reardencode)) prompting —
-details in [`SECURITY.md`](./SECURITY.md). Default milestone and script skip:
-[`docs/operator/mainnet.md`](./docs/operator/mainnet.md). Signet and a
+**Brandon Black** ([@reardencode](https://github.com/reardencode)) prompting.
+Details are in [`SECURITY.md`](./SECURITY.md). Default milestone and script
+skip: [`docs/operator/mainnet.md`](./docs/operator/mainnet.md). Signet and a
 constrained host: [`docs/operator/field-notes.md`](./docs/operator/field-notes.md).
 
 ## Build
 
 ### Develop (any OS, Nix optional)
 
-**Nix is not required.** Rust **1.95** via [rustup](https://rustup.rs)
+**Nix is not required.** Rust **1.99** comes from [rustup](https://rustup.rs)
 ([`rust-toolchain.toml`](./rust-toolchain.toml)). Clone, first build, `--smoke`,
-and Windows/macOS notes: **[`CONTRIBUTING.md`](./CONTRIBUTING.md)** (Getting
-started).
+and Windows/macOS notes are in **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**
+(Getting started).
 
 ```bash
 git clone https://github.com/rbitcoin-org/rbitcoin.git && cd rbitcoin
 cargo build -p rbitcoin-node -p rbitcoin-cli
 ```
 
-Linux-only optional pin (`nix develop` / `nix-shell`, same `flake.lock` as
-release). Agents use one worktree per session (topic branch per PR) and let
-Actions run workspace/coverage gates — [`AGENTS.md`](./AGENTS.md).
+The Linux-only optional pin is `nix develop` / `nix-shell`, with the same
+`flake.lock` as release. Agents use one worktree per session (topic branch per
+PR) and let Actions run workspace/coverage gates — [`AGENTS.md`](./AGENTS.md).
 
 ### Portable static release (Linux operator)
 
@@ -105,8 +110,8 @@ byte-identity: [`docs/reproducible-builds.md`](./docs/reproducible-builds.md).
 Day-to-day flags: [`docs/operator/`](./docs/operator/). The task index is [`OPERATOR.md`](./OPERATOR.md). Mainnet:
 [`docs/operator/mainnet.md`](./docs/operator/mainnet.md).
 
-Do **not** use `cargo build --release` inside `nix-shell` / `nix develop` as the
-operator binary — that links against the Nix store glibc and fails outside the
+Do **not** use `cargo build --release` inside `nix-shell` / `nix develop` as
+the operator binary. It links against the Nix store glibc and fails outside the
 store.
 
 ## Crates

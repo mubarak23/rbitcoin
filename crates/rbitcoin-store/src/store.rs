@@ -2,13 +2,153 @@ use crate::chain::{flush_class_c_tables, ConfirmedTable, HeaderTxsTable, StrongT
 use crate::error::StoreError;
 use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
-use crate::height_fence::{HeightFence, MtpRing};
+use crate::height_fence::{FenceRun, HeightFence, MtpRing};
 use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
-use rbitcoin_primitives::{schema_file_openable, Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{
+    schema_file_openable, DisjointBits, Fk, Height, SCHEMA_VERSION, STORE_MAGIC,
+};
 use std::path::{Path, PathBuf};
+
+/// Drop strong bits whose create is not on the best chain at or below `limit`.
+///
+/// `fks` that are already false stay false. The true ones are walked in fk
+/// order against the fence, which is sorted by `first_fk`.
+fn keep_confirmed(runs: &[FenceRun], fks: &[Fk], limit: u32, bits: &mut [bool]) {
+    let mut order: Vec<usize> = (0..fks.len())
+        .filter(|&i| bits.get(i) == Some(&true))
+        .collect();
+    order.sort_unstable_by_key(|&i| fks[i].0);
+    // Runs are sorted by first_fk and disjoint, so their ends are monotone
+    // too. Find the first run once; the loop then advances that cursor, so a
+    // chunk with one spender does not walk from genesis and a full chunk
+    // does not binary-search the fence per fk.
+    let mut ri = order.first().map_or(0, |&i| {
+        runs.partition_point(|run| run.first_fk.saturating_add(u64::from(run.count)) <= fks[i].0)
+    });
+    for i in order {
+        let id = fks[i].0;
+        while ri < runs.len() && runs[ri].first_fk.saturating_add(u64::from(runs[ri].count)) <= id {
+            ri += 1;
+        }
+        let on = runs
+            .get(ri)
+            .is_some_and(|run| run.contains(id) && run.height <= limit);
+        bits[i] = on;
+    }
+}
+
+fn defer_multi(group: &[(bool, Fk)]) -> bool {
+    group
+        .iter()
+        .any(|&(multi, field)| multi && !field.is_null())
+}
+
+fn sole_fks_live(slots: &[Vec<(bool, Fk)>]) -> Vec<Fk> {
+    let mut fks = Vec::new();
+    for group in slots {
+        if defer_multi(group) {
+            continue;
+        }
+        push_sole_fks(&mut fks, group);
+    }
+    fks
+}
+
+fn push_sole_fks(fks: &mut Vec<Fk>, group: &[(bool, Fk)]) {
+    for &(multi, field) in group {
+        if multi || field.is_null() {
+            continue;
+        }
+        fks.push(field);
+    }
+}
+
+struct SoleCursor<'a> {
+    at: &'a mut usize,
+    strong: &'a [bool],
+    tip: Option<u32>,
+}
+
+fn sole_vouts(
+    store: &Store,
+    create: Fk,
+    group: &[(bool, Fk)],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Option<Vec<u32>>, StoreError> {
+    if defer_multi(group) {
+        return Ok(None);
+    }
+    let mut vouts = Vec::new();
+    let mut cur = SoleCursor { at, strong, tip };
+    for (vout, &slot) in group.iter().enumerate() {
+        push_unspent(store, create, vout, slot, &mut cur, &mut vouts)?;
+    }
+    Ok(Some(vouts))
+}
+
+fn push_unspent(
+    store: &Store,
+    create: Fk,
+    vout: usize,
+    slot: (bool, Fk),
+    cur: &mut SoleCursor<'_>,
+    vouts: &mut Vec<u32>,
+) -> Result<(), StoreError> {
+    let vout = u32::try_from(vout)
+        .map_err(|_| StoreError::Corrupt("invariant: vout overflow in txout span"))?;
+    if !store.slot_spent(create, vout, slot, cur.at, cur.strong, cur.tip)? {
+        vouts.push(vout);
+    }
+    Ok(())
+}
+
+fn live_rows(
+    store: &Store,
+    first: u64,
+    slots: &[Vec<(bool, Fk)>],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Vec<Vec<u32>>, StoreError> {
+    let mut out = Vec::with_capacity(slots.len());
+    for (ci, group) in slots.iter().enumerate() {
+        out.push(live_row(
+            store,
+            Fk(first + ci as u64),
+            group,
+            at,
+            strong,
+            tip,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Unspent vouts of one create, including a multi-spender output.
+///
+/// A multi slot is resolved here. That can read `spent.ovf`, so the scan
+/// calls this only after its ring is down. [`sole_vouts`] leaves that create
+/// for this path instead.
+fn live_row(
+    store: &Store,
+    create: Fk,
+    group: &[(bool, Fk)],
+    at: &mut usize,
+    strong: &[bool],
+    tip: Option<u32>,
+) -> Result<Vec<u32>, StoreError> {
+    let mut vouts = Vec::new();
+    let mut cur = SoleCursor { at, strong, tip };
+    for (vout, &slot) in group.iter().enumerate() {
+        push_unspent(store, create, vout, slot, &mut cur, &mut vouts)?;
+    }
+    Ok(vouts)
+}
 
 /// Sidecar in the hot `{datadir}/store`. Present when the append-only files live
 /// under `{datadir-cold}/store`. Presence-only (the path comes from the operator).
@@ -190,9 +330,16 @@ pub fn refuse_cold_index_dirs(hot: &Path, cold: &Path) -> Result<(), StoreError>
 
 #[doc(hidden)]
 pub fn seqsigwit_files_present(dir: &Path) -> bool {
-    dir.join("seqsigwit.body").exists()
-        || dir.join("seqsigwit.loc").exists()
-        || dir.join("seqsigwit.idx").exists()
+    if dir.join("seqsigwit.body").exists() {
+        return true;
+    }
+    if dir.join("seqsigwit.loc").exists() {
+        return true;
+    }
+    if dir.join("seqsigwit.idx").exists() {
+        return true;
+    }
+    false
 }
 
 #[doc(hidden)]
@@ -452,6 +599,63 @@ pub fn keep_unspent_vout_subsequence<T>(
             false
         }
     });
+}
+
+/// Note `height` on the pending word. The next spend freeze reads it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn note_pending_at_next_spend_freeze(height: u32) {
+    SPEND_FREEZE_PENDING.with(|c| c.set(Some(height)));
+}
+
+#[cfg(debug_assertions)]
+fn take_spend_freeze_pending() -> Option<u32> {
+    SPEND_FREEZE_PENDING.with(|c| c.replace(None))
+}
+
+fn pending_height(word: &std::sync::atomic::AtomicU64) -> Option<u32> {
+    use std::sync::atomic::Ordering;
+    match word.load(Ordering::Acquire) & 0xffff_ffff {
+        0 => None,
+        h => Some(h.saturating_sub(1) as u32),
+    }
+}
+
+fn note_annotate_pending(word: &std::sync::atomic::AtomicU64, height: u32) -> u64 {
+    use std::sync::atomic::Ordering;
+    let v = u64::from(height) + 1;
+    if v > u64::from(u32::MAX) {
+        return word.load(Ordering::Acquire);
+    }
+    word.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let cur_h = cur & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (cur >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        (next != cur).then_some(next)
+    })
+    .map_or(0, |prev| {
+        let cur_h = prev & 0xffff_ffff;
+        let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
+        let mut gen = (prev >> 32).wrapping_add(1);
+        if gen == 0 {
+            gen = 1;
+        }
+        let next = DisjointBits::place_above(new_h, gen, 32);
+        if next == prev {
+            prev
+        } else {
+            next
+        }
+    })
+}
+
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static SPEND_FREEZE_PENDING: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 impl Store {
@@ -780,8 +984,10 @@ impl Store {
             }
             let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
-                if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
-                    out.push((txid, Fk(fk)));
+                if sorted.binary_search(&txid).is_ok() {
+                    if fence.height_of(Fk(fk)).is_some() {
+                        out.push((txid, Fk(fk)));
+                    }
                 }
             }
             cur = end + 1;
@@ -839,7 +1045,10 @@ impl Store {
                 "height fence: header_txs range missing",
             ));
         };
-        if n == 0 || first.is_null() {
+        if n == 0 {
+            return Err(StoreError::Corrupt("height fence: header_txs range empty"));
+        }
+        if first.is_null() {
             return Err(StoreError::Corrupt("height fence: header_txs range empty"));
         }
         let time = self.headers.get(header_fk).ok().map(|r| r.timestamp);
@@ -853,6 +1062,10 @@ impl Store {
 
     /// After tip shrink: drop the disconnected height’s run.
     pub fn height_fence_pop_tip(&self, height: Height) {
+        // Bump before the run leaves. A scan that samples the generation
+        // must see a disconnect even if it catches the fence mid-pop.
+        self.spend_reorg_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.fence_write().pop_height(height.0);
         let _ = self.rebuild_mtp_ring();
     }
@@ -942,6 +1155,143 @@ impl Store {
         self.txs.get_full_span(first, last)
     }
 
+    /// Unspent outputs of creates `first..=last` at `tip`, one create at a time.
+    ///
+    /// Each create is visited once its txout and txid bytes are in hand, then
+    /// those bytes are dropped. `tip` `None` counts no spender. This does not
+    /// read `seqsigwit.body`.
+    pub fn for_each_live_create_at<F>(
+        &self,
+        first: u64,
+        last: u64,
+        tip: Option<u32>,
+        visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(crate::tx_table::SpanCreate) -> Result<(), StoreError>,
+    {
+        crate::txoutset_scan::run(self, first, last, tip, None, visit)
+    }
+
+    /// Like [`Self::for_each_live_create_at`], stopping with
+    /// [`StoreError::Cancelled`] when `cancel` is set. The HTTP scan uses
+    /// this so a disconnected client stops holding its store permit.
+    #[doc(hidden)]
+    pub fn for_each_live_create_at_cancellable<F>(
+        &self,
+        first: u64,
+        last: u64,
+        tip: Option<u32>,
+        cancel: &std::sync::atomic::AtomicBool,
+        visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(crate::tx_table::SpanCreate) -> Result<(), StoreError>,
+    {
+        crate::txoutset_scan::run(self, first, last, tip, Some(cancel), visit)
+    }
+
+    pub(crate) fn live_vouts_at(
+        &self,
+        first: u64,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, StoreError> {
+        let strong = self.sole_strong_at(slots, tip)?;
+        let mut at = 0usize;
+        let out = live_rows(self, first, slots, &mut at, &strong, tip)?;
+        if at != strong.len() {
+            return Err(StoreError::Corrupt("sole spender count"));
+        }
+        Ok(out)
+    }
+
+    /// One strong-bit sample for every create that is not deferred.
+    ///
+    /// `None` means the create has a multi-spender output. Resolving that
+    /// can read `spent.ovf`, so the caller does it outside the scan session.
+    /// Sole spenders on a deferred create are not part of this sample.
+    pub(crate) fn live_vouts_sole_at(
+        &self,
+        first: u64,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<Option<Vec<u32>>>, StoreError> {
+        let strong = self.strong_confirmed(&sole_fks_live(slots), tip)?;
+        let mut at = 0usize;
+        let mut out = Vec::with_capacity(slots.len());
+        for (ci, group) in slots.iter().enumerate() {
+            out.push(sole_vouts(
+                self,
+                Fk(first + ci as u64),
+                group,
+                &mut at,
+                &strong,
+                tip,
+            )?);
+        }
+        if at != strong.len() {
+            return Err(StoreError::Corrupt("sole spender count"));
+        }
+        Ok(out)
+    }
+
+    fn sole_strong_at(
+        &self,
+        slots: &[Vec<(bool, Fk)>],
+        tip: Option<u32>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let mut fks = Vec::new();
+        for group in slots {
+            for &(multi, field) in group {
+                if multi || field.is_null() {
+                    continue;
+                }
+                fks.push(field);
+            }
+        }
+        self.strong_confirmed(&fks, tip)
+    }
+
+    fn strong_confirmed(&self, fks: &[Fk], tip: Option<u32>) -> Result<Vec<bool>, StoreError> {
+        let Some(limit) = tip else {
+            return Ok(vec![false; fks.len()]);
+        };
+        let mut bits = self.strong_tx.strong_bits(fks)?;
+        // Snapshot the runs and release the read guard before the sort and
+        // walk. They are CPU work, and a reorg must not wait on them; a
+        // reorg during the chunk is caught by the scan's generation check.
+        let runs = {
+            let fence = self.fence();
+            std::sync::Arc::clone(&fence.runs)
+        };
+        keep_confirmed(&runs, fks, limit, &mut bits);
+        Ok(bits)
+    }
+
+    fn slot_spent(
+        &self,
+        create: Fk,
+        vout: u32,
+        slot: (bool, Fk),
+        at: &mut usize,
+        strong: &[bool],
+        tip: Option<u32>,
+    ) -> Result<bool, StoreError> {
+        let (multi, field) = slot;
+        if field.is_null() {
+            return Ok(false);
+        }
+        if multi {
+            return self.has_confirmed_strong_spender_create_at(create, vout, None, tip);
+        }
+        let spent = *strong
+            .get(*at)
+            .ok_or(StoreError::Corrupt("sole spender count"))?;
+        *at += 1;
+        Ok(spent)
+    }
+
     /// Meta + every output of one create (no input materialization).
     pub fn get_tx_meta_and_outputs(
         &self,
@@ -1007,7 +1357,6 @@ impl Store {
         self.txs.txstat.get_range(first, last, Some(&blob))
     }
 
-    /// Overwrite one existing `txstat` row that fits in 8 B (tests / placeholders).
     /// `n_in` from `input.loc`, or `None` when that create is unstamped.
     pub fn input_n_in(&self, fk: Fk) -> Result<Option<u32>, StoreError> {
         self.txs.input.n_in(fk)
@@ -1350,16 +1699,26 @@ impl Store {
         &self,
         txid: &[u8; 32],
     ) -> Result<Option<(Fk, u32)>, StoreError> {
+        self.get_fk_by_txid_tip_height_at(txid, None)
+    }
+
+    /// Like [`Self::get_fk_by_txid_tip_height`], ignoring fence entries above
+    /// `max_height` so a duplicate extending the fence before tip publication
+    /// cannot hide an older live instance.
+    pub fn get_fk_by_txid_tip_height_at(
+        &self,
+        txid: &[u8; 32],
+        max_height: Option<u32>,
+    ) -> Result<Option<(Fk, u32)>, StoreError> {
         #[cfg(debug_assertions)]
         self.tip_txid_lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let connected = |matches: &[Fk], next| {
             let fence = self.fence();
-            matches
-                .iter()
-                .copied()
-                .chain(next)
-                .find_map(|fk| Some((fk, fence.height_of(fk)?)))
+            matches.iter().copied().chain(next).find_map(|fk| {
+                let h = fence.height_of(fk)?;
+                max_height.is_none_or(|max| h <= max).then_some((fk, h))
+            })
         };
         let mut unconnected = Vec::new();
         let mixed = self.txs.secret.mix_txid(txid);
@@ -2086,21 +2445,22 @@ impl Store {
         Ok(())
     }
 
-    /// Full Class C **connect** barrier: pre-tip tables **then** `confirmed[]` last.
-    ///
-    /// Complete-or-fail per table. Call **before** body-queue dequeue so a kill
-    /// mid-commit can re-drive from BQ when the barrier had not finished.
-    ///
-    /// **Tip last on connect:** `confirmed` is published after the pre-tip
-    /// tables, so a kill cannot advance the tip ahead of that barrier. Open
-    /// sets a missing fence bit in `restore_strong_from_fence` and clears a
-    /// bit the fence does not name. A missing fence bit is not permanent.
-    ///
-    /// After confirmed is durable, publish soft `crate::TIP_SEAL_NAME` so open
-    /// can clamp an incomplete extension that never finished this barrier.
     /// Height whose spend annotations were `sync_data`'d. Missing means none.
     pub fn spend_annotated_through(&self) -> Result<Option<u32>, StoreError> {
         Ok(crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.annotated_through()))
+    }
+
+    /// Height replay rewrites above, given a marker already clamped to the tip.
+    ///
+    /// The commit ring's sealed tip is the newest height that commit holds
+    /// spends for. A marker above it skipped spends that are in neither the
+    /// delta nor a later replay. No ring is not that gap: a chain with no
+    /// spends has a marker and an empty commit.
+    pub fn spend_replay_floor(&self, annotated: u32) -> u32 {
+        match self.txs.spend_commit_sealed_tip() {
+            Some(sealed) if sealed < annotated => sealed,
+            _ => annotated,
+        }
     }
 
     /// `sync_data` the stems replay and the tip window read, then publish the marker at `tip`.
@@ -2118,7 +2478,7 @@ impl Store {
             .load(std::sync::atomic::Ordering::Acquire);
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(Some(tip), |meta| self.spend_slot_still_live(meta))?;
         self.store_spend_marker(tip, tip, gen)?;
         Ok(t.elapsed().as_nanos() as u64)
     }
@@ -2127,6 +2487,10 @@ impl Store {
     ///
     /// A disconnect bumps [`Self::spend_reorg_gen`] before it takes the same
     /// lock. A publish sampled at `gen` writes nothing when that word moved.
+    ///
+    /// The marker write does not read the spend delta. The disconnect
+    /// lowers the newest ring tip on its own, after it releases the utxo
+    /// view.
     #[doc(hidden)]
     pub fn store_spend_marker(
         &self,
@@ -2213,30 +2577,92 @@ impl Store {
             .drop_spends_above(tip, |meta| self.spend_slot_still_live(meta))
     }
 
+    /// The in-process freeze tip falls to the chain. Takes no writer, so
+    /// the caller can do it while it still holds the utxo view.
+    pub fn cap_spend_sealed_tip(&self) {
+        let tip = self.confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs.cap_sealed_tip(tip);
+    }
+
+    /// The newest committed ring tip falls to `tip`. No new generation.
+    /// An older ring entry keeps the height this tip used to name.
+    ///
+    /// `tip` is the chain height sampled while the utxo view was held.
+    /// Reading it again after the writer wait can see a reconnect, and
+    /// the lower would then keep no record of the disconnect.
+    pub fn lower_spend_ring_tip(&self, tip: u32) -> Result<(), StoreError> {
+        self.txs.lower_sealed_tip(tip)
+    }
+
     pub fn relax_spend_pace(&self) {
         self.txs.relax_spend_pace();
     }
 
     fn publish_open_spend_pages(
         &self,
-        height: u32,
+        seal_limit: Option<u32>,
         keep: impl FnMut(&[u8; 8]) -> Result<bool, StoreError>,
     ) -> Result<(), StoreError> {
         let publish = &self.utxo_publish;
         let view = &self.utxo_view;
         let confirmed = &self.confirmed;
         let spenders = &self.spenders;
-        let txs = &self.txs;
         let durable =
             crate::spend_durable::SpendDurable::load(self.path())?.map(|m| m.durable_through());
         let reorgs = &self.spend_reorg_gen;
         let filtered = &self.spend_freeze_reorg_gen;
+        let annotate_from = &self.spend_annotate_from;
+        // A disconnect leaves the newest ring tip at the chain and an
+        // older entry above it. Drop those spends once, before this
+        // checkpoint can fold them. An unchanged ring returns here
+        // without a new generation.
+        let chain_tip = confirmed.tip_height().map_or(0, |h| h.0);
+        self.txs
+            .drop_spends_above(chain_tip, |meta| self.spend_slot_still_live(meta))?;
+        let txs = &self.txs;
         self.txs.checkpoint_spend_pages(
             |log| {
+                // A test notes a failed annotate here, after this closure
+                // starts and before the cap is read. Debug builds only,
+                // same as the commit-rename fault hook.
+                #[cfg(debug_assertions)]
+                if let Some(h) = take_spend_freeze_pending() {
+                    let _ = note_annotate_pending(annotate_from, h);
+                }
                 {
                     use std::sync::atomic::Ordering;
                     let _g = hold_view(publish, view);
-                    let tip = confirmed.tip_height().map(|h| h.0).unwrap_or(height);
+                    // Tip first, then pending. A confirm notes pending before
+                    // it publishes the tip and clears that note only after it
+                    // drops this view, so a tip read here still has the note
+                    // set. The ring must not claim a height whose spends were
+                    // never noted: replay trusts the tip.
+                    let chain = confirmed
+                        .tip_height()
+                        .map(|h| h.0)
+                        .unwrap_or_else(|| seal_limit.unwrap_or(0));
+                    // Replay names the highest height this commit may claim.
+                    // A chunk checkpoint runs while the chain is already at
+                    // the end of the gap. Sealing that end would make the
+                    // commit claim heights the marker still has ahead of it.
+                    // The periodic checkpoint does not pass a limit: its
+                    // snapshot can lag notes already in the open map, and
+                    // sealing those notes at the snapshot puts their
+                    // spenders above the ring.
+                    let mut tip = match seal_limit {
+                        Some(limit) => chain.min(limit),
+                        None => chain,
+                    };
+                    // Pending means a confirm published the tip and has not
+                    // finished the annotate. An empty map does not hold those
+                    // spends, so the ring stays below them. A map that already
+                    // holds notes is sealed at `tip` above: lowering it would
+                    // say those notes sit below their spenders.
+                    if log.open_is_empty() {
+                        if let Some(p) = pending_height(annotate_from) {
+                            tip = tip.min(p.saturating_sub(1));
+                        }
+                    }
                     let seen = reorgs.load(Ordering::Acquire);
                     let disconnected = filtered.load(Ordering::Acquire) != seen;
                     log.freeze_open(tip, disconnected.then_some(keep))?;
@@ -2252,6 +2678,13 @@ impl Store {
             },
             durable,
         )
+    }
+
+    /// Disconnects since process start. A scan samples this before and after
+    /// its reads; a disconnect-and-restore still changes it.
+    pub fn spend_reorg_generation(&self) -> u64 {
+        self.spend_reorg_gen
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// `Some` even generation, or `None` while [`Self::hold_utxo_view`] is held.
@@ -2274,44 +2707,15 @@ impl Store {
     ///
     /// The returned token is the word this note stored. A later note bumps
     /// the generation in the high 32 bits, so a clear of this token does not
-    /// drop the later one. The low 32 bits are `height + 1`.
+    /// drop the later one. The low 32 bits are `height + 1`. `u32::MAX` has
+    /// no successor in those bits, so that height leaves the word unchanged.
     pub fn note_spend_annotate_pending(&self, height: u32) -> u64 {
-        use std::sync::atomic::Ordering;
-        let v = u64::from(height).saturating_add(1);
-        self.spend_annotate_from
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let cur_h = cur & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (cur >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = (gen << 32) | new_h;
-                (next != cur).then_some(next)
-            })
-            .map_or(0, |prev| {
-                let cur_h = prev & 0xffff_ffff;
-                let new_h = if cur_h == 0 { v } else { cur_h.min(v) };
-                let mut gen = (prev >> 32).wrapping_add(1);
-                if gen == 0 {
-                    gen = 1;
-                }
-                let next = (gen << 32) | new_h;
-                if next == prev {
-                    prev
-                } else {
-                    next
-                }
-            })
+        note_annotate_pending(&self.spend_annotate_from, height)
     }
 
     /// Lowest height whose spend annotate did not finish in this process.
     pub fn spend_annotate_pending(&self) -> Option<u32> {
-        let v = self.spend_annotate_token() & 0xffff_ffff;
-        match v {
-            0 => None,
-            h => Some(h.saturating_sub(1) as u32),
-        }
+        pending_height(&self.spend_annotate_from)
     }
 
     /// Full in-process pending word, including the generation.
@@ -2367,11 +2771,10 @@ impl Store {
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
         after_first_read(self);
         let Some(height) = self.spend_snapshot_height() else {
-            let tip = self.confirmed.tip_height().map(|h| h.0).unwrap_or(0);
-            self.publish_open_spend_pages(tip, |meta| self.spend_slot_still_live(meta))?;
+            self.publish_open_spend_pages(None, |meta| self.spend_slot_still_live(meta))?;
             return Ok(());
         };
-        self.sync_spend_checkpoint(height, gen, during_sync)
+        self.sync_spend_checkpoint(height, gen, during_sync, None)
     }
 
     /// Appends above `height` do not bump the disconnect generation, so a
@@ -2385,7 +2788,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         let gen = self.spend_reorg_gen.load(Ordering::Acquire);
-        self.sync_spend_checkpoint(height, gen, between)
+        self.sync_spend_checkpoint(height, gen, between, Some(height))
     }
 
     #[doc(hidden)]
@@ -2394,11 +2797,12 @@ impl Store {
         height: u32,
         gen: u64,
         during_sync: impl FnOnce(&Self),
+        seal_limit: Option<u32>,
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(height, |meta| self.spend_slot_still_live(meta))?;
+        self.publish_open_spend_pages(seal_limit, |meta| self.spend_slot_still_live(meta))?;
         during_sync(self);
         if self.spend_reorg_gen.load(Ordering::Acquire) != gen {
             return Ok(());
@@ -2448,8 +2852,9 @@ impl Store {
     /// annotated until its write finishes, so the checkpoint must not publish
     /// the old snapshot over it. The generation bump is what the in-flight
     /// checkpoint observes, including when this datadir has no marker file yet.
-    /// The spend delta is left alone: its checkpoint is the commit's only
-    /// writer, and readers already require a best-chain spender.
+    /// This does not write the spend delta. The caller lowers the newest
+    /// ring tip after it releases the utxo view, and the next checkpoint
+    /// drops committed spends above the chain.
     pub fn clamp_spend_durable(&self) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         self.spend_reorg_gen.fetch_add(1, Ordering::AcqRel);
@@ -2483,6 +2888,23 @@ impl Store {
         crate::spend_durable::SpendDurable::new(annotated, durable).store(self.path())
     }
 
+    /// Full Class C **connect** barrier: Class A `sync_data`, the pre-tip
+    /// tables, then `confirmed[]` last, then the soft
+    /// [`crate::integrity::TIP_SEAL_NAME`].
+    ///
+    /// The barrier is complete-or-fail: a failed table leaves the page-guard
+    /// mark in place, and reopen restores the group from its images. Publishing
+    /// `confirmed` last means a kill cannot advance the tip ahead of the
+    /// pre-tip tables. Open then repairs a missing strong bit from the fence
+    /// ([`Self::restore_strong_from_fence`]) and clears a bit the fence does
+    /// not name; a missing fence bit is not permanent. The tip seal lets open
+    /// clamp an incomplete extension that never finished this barrier.
+    ///
+    /// IBD lookup moves each batch body from the body queue into `loadq`
+    /// before this barrier starts. A kill before the barrier completes loses
+    /// every uncommitted in-memory body, including `loadq` and the
+    /// process-local body queue; restart re-downloads them.
+    ///
     /// The tip this call sealed, `None` for an empty chain. After a failed
     /// Class A write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {
@@ -2501,6 +2923,20 @@ impl Store {
         }
         self.publish_tip_seal()?;
         Ok(self.confirmed.tip_height())
+    }
+
+    /// Every table [`Self::flush_class_c_tip`] images is a RAM image: a
+    /// commit writes none of them to disk before that barrier. An fd-only
+    /// table (body over the RAM cap) writes its pages at commit.
+    pub fn class_c_in_ram(&self) -> bool {
+        [
+            &self.strong_tx.table,
+            &self.header_txs.first,
+            &self.header_txs.count,
+            &self.confirmed.arr,
+        ]
+        .iter()
+        .all(|t| !t.is_fd_only())
     }
 
     /// Flush only `confirmed[]` (tip length / tip header map).
@@ -2552,7 +2988,8 @@ impl Store {
     /// 3. MS_ASYNC writeback of the Class A bodies and `spent.ovf`.
     /// 4. One dense snapshot of the open `tx.head` tail. Not [`Self::flush`],
     ///    which fsyncs every Class A body. Without it open rebuilds that tail
-    ///    from `txid.body`, so its error is logged and not returned.
+    ///    from `txid.body`. Its error is still returned, so the stop is not
+    ///    reported clean.
     pub fn flush_for_shutdown(&self, seal_tip: bool) -> Result<(), StoreError> {
         let t0 = std::time::Instant::now();
         let mut first = None;
@@ -2580,14 +3017,7 @@ impl Store {
         }
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
-        // Open rebuilds the tail from `txid.body`, so a failure is only logged.
-        match self.txs.flush_head() {
-            Ok(()) => rbitcoin_log::info!(
-                "store: shutdown flush — tx.head snapshot done elapsed={:?}",
-                t0.elapsed()
-            ),
-            Err(e) => rbitcoin_log::warn!("store: shutdown flush — tx.head snapshot failed: {e}"),
-        }
+        step("tx.head snapshot", self.txs.flush_head());
         first.map_or(Ok(()), Err)
     }
 }

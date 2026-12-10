@@ -18,6 +18,10 @@ use std::time::Instant;
 
 #[doc(hidden)]
 pub const EXTRA_COMPACT_CAP: usize = 100;
+/// Serialized-byte cap for the extra-compact pool. A body larger than this
+/// is not inserted, and it does not evict the bodies already held.
+#[doc(hidden)]
+pub const EXTRA_COMPACT_BYTES: usize = 4_000_000;
 #[doc(hidden)]
 pub const RECENT_INVALID_CAP: usize = 4_096;
 
@@ -166,6 +170,7 @@ pub fn relay_floor(
 pub struct AcceptResult {
     pub txid: Txid,
     pub fee_sat: u64,
+    pub modified_fee_sat: u64,
     /// Sigop-adjusted weight; `vsize = ceil(weight / 4)` is Core's `m_vsize`.
     pub weight: u64,
     pub slot: u32,
@@ -369,7 +374,6 @@ pub fn check_transaction(tx: &Transaction, waive: bool) -> Result<(), AcceptErro
         tx,
         tx.base_size(),
     ))?;
-    // One input cannot repeat an outpoint.
     if tx.input.len() >= 2 {
         let mut seen = BTreeSet::new();
         if !tx.input.iter().all(|inp| seen.insert(inp.previous_output)) {
@@ -447,12 +451,6 @@ fn check_coin_locks(
     Ok(())
 }
 
-/// Run consensus script verification for every input (mempool / tip height assumed
-/// post-all-softforks: BIP16/65/66/112 active).
-///
-/// Always uses the shared `rbtc-scripts` detached path (same family as IBD
-/// confirm) so the caller stack — peer session or tokio — never runs the
-/// interpreter.
 #[doc(hidden)]
 pub fn tx_has_witness(tx: &Transaction) -> bool {
     tx.input.iter().any(|i| !i.witness.is_empty())
@@ -541,6 +539,12 @@ pub fn first_missing_outpoint(
         .find(|op| missing.contains(&op.txid) && extra(op))
 }
 
+/// Run consensus script verification for every input (mempool / tip height assumed
+/// post-all-softforks: BIP16/65/66/112 active).
+///
+/// Always uses the shared `rbtc-scripts` detached path (same family as IBD
+/// confirm) so the caller stack — peer session or tokio — never runs the
+/// interpreter.
 #[doc(hidden)]
 pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
@@ -590,25 +594,44 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
-    /// Set when a failed replacement puts an already-admitted conflict back,
-    /// and for a tx a reorg puts back from a disconnected block. The weight
-    /// trim after its insert spares it when it is the worst chunk alone, so a
-    /// conflict is not lost to admissions that ran while it was out, and a
-    /// reorged parent is still in when its child arrives (#1923). The reorg
-    /// trims once after every tx. A new admit leaves this off and is trimmed
-    /// unprotected, as in Core.
-    pub restoring: bool,
-    /// Warn-and-apply faults. Logged only after [`ActiveMempool::finish_commit`]
+    /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
+    /// Warn-and-apply structural fault (finality, BIP68, or maturity) from the
+    /// latest tip check. Cleared or replaced by [`Self::recheck_structural`].
+    trust_structural: Option<String>,
     /// This tx was already marked and is being put back. The new slot keeps
     /// the byte even when this admit itself does not warn.
     pub keep_mark: bool,
+    /// Trusted-session flag captured at prepare for [`Self::recheck_structural`].
+    waive: bool,
     /// Whether a second child of a version-3 parent may evict the first
     /// (BIP 431 sibling eviction). Off unless the admit turns it on.
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+}
+
+impl PreparedAdmit {
+    /// Re-run finality, BIP68, and coinbase maturity checks against `tip`
+    /// after `chain_coins` have been refreshed.
+    pub fn recheck_structural(
+        &mut self,
+        tx: &Transaction,
+        tip: ChainTipCtx,
+    ) -> Result<(), AcceptError> {
+        match check_mempool_structural(tx, &self.chain_coins, tip) {
+            Ok(()) => {
+                self.trust_structural = None;
+                Ok(())
+            }
+            Err(err) if trust_keeps_structural(self.waive, &err) => {
+                self.trust_structural = Some(err.mempool_reject_reason());
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// The members of a multi-tx `testmempoolaccept` so far that passed every
@@ -788,6 +811,8 @@ pub struct ActiveMempool {
     pub recent_invalid: HashSet<Txid>,
     /// Recent rejects / RBF replacements for compact fill and 1p1c.
     pub extra_compact: VecDeque<(Txid, Transaction)>,
+    /// Sum of each body's BIP144 length (`Transaction::total_size`).
+    pub extra_compact_bytes: usize,
     /// Ids removed by the latest `finish_commit` when that commit returns
     /// `Err` (the success path carries them on [`AcceptResult::evicted`]).
     pub last_evicted: Vec<Txid>,
@@ -1016,6 +1041,7 @@ impl ActiveMempool {
             rolling_updated_ms: unix_ms(),
             recent_invalid: HashSet::new(),
             extra_compact: VecDeque::new(),
+            extra_compact_bytes: 0,
             last_evicted: Vec::new(),
             undone_replacements: Vec::new(),
             undone_accept_secs: std::collections::HashMap::new(),
@@ -1167,8 +1193,8 @@ impl ActiveMempool {
         // The store adopts its packed images before the last fallible steps
         // (reopen and meta). Rebuild from the slots it now reports on either
         // outcome; an earlier failure reloads the unchanged image. Returning
-        // with the old graph and packed store is what let a later removal
-        // mark the wrong slot.
+        // with the old graph and packed store would let a later removal mark
+        // the wrong slot.
         let loaded = self.store.load_live_txs()?;
         let live = loaded.len() as u32;
         // The same entries in new slots: each keeps the sequence its insert took.
@@ -1525,7 +1551,7 @@ impl ActiveMempool {
         let sigop_cost = block_fit_sigop_cost(tx, &prevouts, self.graph.block_reserved_sigops())?;
 
         let fee_sat = checked_fee_sat(tx, input_value)?;
-        let admit_fee = (i128::from(fee_sat).saturating_add(i128::from(fee_delta))).max(0) as u64;
+        let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
 
         let floor = self.mempool_min_fee_sat_kvb();
         let min_relay = min_relay.unwrap_or(floor);
@@ -1543,9 +1569,9 @@ impl ActiveMempool {
                 "min relay fee"
             }));
         }
-        let trust_warn = trust_structural
+        let trust_structural = trust_structural
             .as_ref()
-            .map(|err| vec![err.mempool_reject_reason()]);
+            .map(AcceptError::mempool_reject_reason);
 
         let prep = PreparedAdmit {
             txid,
@@ -1558,9 +1584,10 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
-            restoring: false,
-            trust_warn,
+            trust_warn: None,
+            trust_structural,
             keep_mark: false,
+            waive,
             sibling_eviction,
             tested,
         };
@@ -1582,6 +1609,7 @@ impl ActiveMempool {
         tested: &TestedMembers,
     ) -> Result<AdmitInputs, AcceptError> {
         let t_utxo = Instant::now();
+        utxos.note_spender(tx);
         let mut prevouts: Vec<TxOut> = Vec::with_capacity(tx.input.len());
         let mut chain_coins: Vec<Option<Coin>> = Vec::with_capacity(tx.input.len());
         let mut missing_parents: BTreeSet<Txid> = BTreeSet::new();
@@ -1900,7 +1928,7 @@ impl ActiveMempool {
             self.abandon_commit(txid, began, admitted, kept_conflicts);
             return Err(AcceptError::Policy("mempool full"));
         }
-        if prep.trust_warn.is_some() || prep.keep_mark {
+        if prep.trust_structural.is_some() || prep.trust_warn.is_some() || prep.keep_mark {
             self.trust_kept.insert(txid);
             self.store.set_slot_trust_kept(slot, true);
         }
@@ -1909,6 +1937,9 @@ impl ActiveMempool {
             !evicted.contains(&txid),
             "a successful admit is not in its own eviction set"
         );
+        if let Some(reason) = &prep.trust_structural {
+            rbitcoin_log::warn!("trust-peer: applied tx {txid}: {reason}");
+        }
         if let Some(reasons) = &prep.trust_warn {
             for reason in reasons {
                 rbitcoin_log::warn!("trust-peer: applied tx {txid}: {reason}");
@@ -1923,6 +1954,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid,
             fee_sat,
+            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight: adj_weight,
             slot,
             began,
@@ -1978,6 +2010,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid: prep.txid,
             fee_sat,
+            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
             weight,
             slot: 0,
             // Nothing was admitted, so no row belongs to this result.
@@ -2164,8 +2197,7 @@ impl ActiveMempool {
         let fee_sat = prep.fee_sat;
         let weight =
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
-        let admit_fee =
-            (i128::from(fee_sat).saturating_add(i128::from(prep.fee_delta))).max(0) as u64;
+        let admit_fee = policy::modified_fee_sat(fee_sat, prep.fee_delta);
         let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {
@@ -2960,7 +2992,8 @@ impl ActiveMempool {
         Ok((n, gone))
     }
 
-    /// Like `remove_for_block`, then promote orphans of confirmed parents via `utxos`.
+    /// Remove the block's confirmed txs, then promote orphans of confirmed
+    /// parents via `utxos`.
     pub fn remove_for_block_with_utxo(
         &mut self,
         block_txids: &[Txid],
@@ -3076,12 +3109,32 @@ impl ActiveMempool {
         if tx.is_coinbase() {
             return;
         }
+        // BIP144 encoding length. `total_size` is that length and does not
+        // allocate the encoding. The cap below counts the same bytes.
+        let size = tx.total_size();
+        if size > EXTRA_COMPACT_BYTES {
+            return;
+        }
         let txid = tx.compute_txid();
-        self.extra_compact.retain(|(id, _)| *id != txid);
-        if self.extra_compact.len() >= EXTRA_COMPACT_CAP {
-            self.extra_compact.pop_front();
+        let mut dropped = 0usize;
+        self.extra_compact.retain(|(id, old)| {
+            if *id != txid {
+                return true;
+            }
+            dropped = dropped.saturating_add(old.total_size());
+            false
+        });
+        self.extra_compact_bytes = self.extra_compact_bytes.saturating_sub(dropped);
+        while self.extra_compact.len() >= EXTRA_COMPACT_CAP
+            || self.extra_compact_bytes.saturating_add(size) > EXTRA_COMPACT_BYTES
+        {
+            let Some((_, old)) = self.extra_compact.pop_front() else {
+                break;
+            };
+            self.extra_compact_bytes = self.extra_compact_bytes.saturating_sub(old.total_size());
         }
         self.extra_compact.push_back((txid, tx.clone()));
+        self.extra_compact_bytes = self.extra_compact_bytes.saturating_add(size);
     }
 
     #[doc(hidden)]
@@ -3321,6 +3374,12 @@ pub fn pure_rbfr_pays(new_fee: u64, new_weight: u64, direct_fee: u64, direct_wei
     if new_v == 0 || old_v == 0 {
         return false;
     }
+    // A 0-fee parent compares as `0 >= 0` and would replace any other 0-fee
+    // direct conflict, deleting that conflict's children. Non-zero rates
+    // keep `>=`, including an exact 1.25× boundary.
+    if new_fee == 0 {
+        return false;
+    }
     u128::from(new_fee) * u128::from(RBFR_RATIO_DEN) * u128::from(old_v)
         >= u128::from(direct_fee) * u128::from(RBFR_RATIO_NUM) * u128::from(new_v)
 }
@@ -3338,8 +3397,7 @@ pub fn rbf_allows_replacement(
         || pure_rbfr_pays(new_fee, new_weight, direct_fee, direct_weight)
 }
 
-/// Bump sentence. The floor is assigned either way.
-#[cfg_attr(false, mutants::skip)]
+/// Whether this eviction logs a bump. The floor is assigned either way.
 fn rolling_min_bumped(next: u64, prev: u64) -> bool {
     next > prev
 }

@@ -18,10 +18,12 @@
 //! a page). Each key hops the live slots and `Release`-stores its empty slot.
 //! Readers see that slot before the next key in the batch.
 //!
-//! **Snapshot:** [`AddressHead::write_snapshot`] writes the dense image once,
-//! `fsync`s it with footer generation 0, then stores `generation` and `fsync`s
-//! again. A clean shutdown is that write. A crash leaves no trusted image;
-//! the open tail is rebuilt from `txid.body`.
+//! **Snapshot:** [`AddressHead::write_snapshot`] writes the dense image once
+//! to a sibling temp, `fsync`s it with footer generation 0, then stores
+//! `generation`, `fsync`s again, and renames it over the previous image. A
+//! clean shutdown is that write. A crash or a failed write leaves the
+//! previous image, which open trusts only when its generation is the meta
+//! count; otherwise the open tail is rebuilt from `txid.body`.
 //!
 //! **Concurrency:** at most **one** thread may insert into a given head segment
 //! (archive writer in IBD; single tip accept path after). Multi-writer races are
@@ -35,7 +37,8 @@
 //! [`PAGE_SLOTS`] (2¹⁰) slots; within the page, **double hashing** with the next
 //! key bits (`h1` / odd `h2`). Depth is capped at [`MAX_PROBE`] (= page size).
 //! Lookup and insert hop the private slots. Foreign occupants with the same fingerprint (or none yet):
-//! body mismatch ⇒ continue. Keyless slots cannot Robin-Hood. First insert at depth > [`PROBE_DEPTH_WARN`] requests online
+//! body mismatch ⇒ continue. Keyless slots cannot Robin-Hood. An insert past
+//! [`PROBE_DEPTH_WARN`] logs one warning.
 //!
 //! **Segment default:** BITS=**25** → **128 MiB** @ 4 B relative create ids per
 //! segment (`2^15` pages × 4 KiB). Capacity ends at [`HEAD_LOAD_START`] (0.80);
@@ -45,8 +48,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, TRAILING_FOOTER_LEN};
 use crate::hashhead::HeadScale;
-use rbitcoin_primitives::{le_u16, le_u64, Fk, TableKind};
-use std::cell::RefCell;
+use rbitcoin_primitives::{le_u16, le_u64, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -70,8 +72,8 @@ pub const PROBE_REGION_BYTES: usize = (PAGE_SLOTS as usize) * (ENTRY_BYTES as us
 #[doc(hidden)]
 pub static PROBE_INSERT_DEPTH_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Depth threshold above which inserts count as “deep” for ops visibility and
-/// trigger an early online resize request (first event only).
+/// Depth threshold above which inserts count as “deep” for ops visibility.
+/// The first such insert logs one warning.
 pub const PROBE_DEPTH_WARN: u32 = 128;
 
 /// Segment address width (2^25 slots × 4 B = 128 MiB). Fixed per segment; roll to grow.
@@ -165,14 +167,15 @@ pub fn fingerprint(mixed: &[u8; 32], bits: u32) -> u32 {
     (w % u64::from(mask)) as u32 + 1
 }
 
-/// Slot word `rel | fp << bits`, or `None` when `rel` does not fit in `bits`:
-/// a wider rel would fold into the fingerprint and its own probe would skip it.
+/// Slot word with `rel` in the low `bits` and `fp` above them, or `None`
+/// when `rel` does not fit in `bits`: a wider rel would fold into the
+/// fingerprint and its own probe would skip it.
 #[inline]
 fn tag_entry(rel: u64, fp: u32, bits: u32) -> Option<u32> {
-    if rel >> bits != 0 {
+    if rel >= (1u64 << bits) {
         return None;
     }
-    Some((rel | (u64::from(fp) << bits)) as u32)
+    Some(DisjointBits::place_above(rel, u64::from(fp), bits) as u32)
 }
 
 /// First 8 bytes of txid as big-endian u64 (bit stream for page / h1).
@@ -222,7 +225,7 @@ pub fn h2_in_page(txid: &[u8; 32], bits: u32) -> u64 {
 
 /// Global slot at probe depth `d`: page from high bits, double-hash within page.
 ///
-/// `slot = (page << 10) | ((h1 + d·h2) mod 1024)` when `bits > 10`.
+/// `slot = page * 1024 + ((h1 + d·h2) mod 1024)` when `bits > 10`.
 #[inline]
 pub fn probe_index(txid: &[u8; 32], d: u32, bits: u32) -> u64 {
     debug_assert!((MIN_BITS..=MAX_BITS).contains(&bits));
@@ -234,7 +237,7 @@ pub fn probe_index(txid: &[u8; 32], d: u32, bits: u32) -> u64 {
     }
     let page = page_index(txid, bits);
     let local = h1.wrapping_add(u64::from(d).wrapping_mul(h2)) & (PAGE_SLOTS - 1);
-    (page << PAGE_SLOT_BITS) | local
+    DisjointBits::place_above(local, page, PAGE_SLOT_BITS)
 }
 
 /// Number of slots in the probe page for this table width.
@@ -381,12 +384,14 @@ pub fn page_base_for_txid(txid: &[u8; 32], bits: u32) -> u64 {
     }
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
-    static TEST_TX_HEAD_BITS: RefCell<Option<String>> = const { RefCell::new(None) };
+    static TEST_TX_HEAD_BITS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with a per-thread `tx.head` width string. Other threads keep the
 /// scale default. There is no process env for this.
+#[cfg(debug_assertions)]
 pub fn with_tx_head_bits<R>(raw: &str, f: impl FnOnce() -> R) -> R {
     TEST_TX_HEAD_BITS.with(|c| {
         let prev = c.replace(Some(raw.to_owned()));
@@ -395,8 +400,10 @@ pub fn with_tx_head_bits<R>(raw: &str, f: impl FnOnce() -> R) -> R {
     })
 }
 
-struct BitsRestore<'a>(&'a RefCell<Option<String>>, Option<String>);
+#[cfg(debug_assertions)]
+struct BitsRestore<'a>(&'a std::cell::RefCell<Option<String>>, Option<String>);
 
+#[cfg(debug_assertions)]
 impl Drop for BitsRestore<'_> {
     fn drop(&mut self) {
         *self.0.borrow_mut() = self.1.take();
@@ -405,24 +412,32 @@ impl Drop for BitsRestore<'_> {
 
 /// Resolve address width for new creates.
 ///
-/// A thread override ([`with_tx_head_bits`]) wins when it parses inside
-/// [`MIN_BITS`]..=[`MAX_BITS`]. Anything else uses the scale default.
+/// In debug builds a thread override (`with_tx_head_bits`) wins when it
+/// parses inside [`MIN_BITS`]..=[`MAX_BITS`]. Anything else uses the scale
+/// default.
 pub fn bits_for_scale(scale: HeadScale) -> u32 {
-    let from_thread = TEST_TX_HEAD_BITS.with(|c| c.borrow().clone());
-    if let Some(s) = from_thread.as_deref() {
-        if let Ok(n) = s.parse::<u32>() {
-            if (MIN_BITS..=MAX_BITS).contains(&n) {
-                return n;
-            }
-            rbitcoin_log::warn!(
-                "store: tx head bits {s:?} out of {MIN_BITS}..={MAX_BITS}, using scale default"
-            );
-        }
+    #[cfg(debug_assertions)]
+    if let Some(n) = thread_head_bits() {
+        return n;
     }
     match scale {
         HeadScale::Tiny => TINY_BITS,
         HeadScale::Mainnet => MAINNET_BITS,
     }
+}
+
+/// The [`with_tx_head_bits`] width on this thread, when it is in range.
+#[cfg(debug_assertions)]
+fn thread_head_bits() -> Option<u32> {
+    let from_thread = TEST_TX_HEAD_BITS.with(|c| c.borrow().clone())?;
+    let n = from_thread.parse::<u32>().ok()?;
+    if (MIN_BITS..=MAX_BITS).contains(&n) {
+        return Some(n);
+    }
+    rbitcoin_log::warn!(
+        "store: tx head bits {from_thread:?} out of {MIN_BITS}..={MAX_BITS}, using scale default"
+    );
+    None
 }
 
 pub fn default_layout(scale: HeadScale) -> HeadLayout {
@@ -549,6 +564,37 @@ impl SnapshotImage {
     }
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static SNAPSHOT_FULL: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Every [`AddressHead::write_snapshot`] to `path` on this thread fails with
+/// ENOSPC where it reserves the image, until [`clear_snapshot_full`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_snapshot_full(path: &Path) {
+    SNAPSHOT_FULL.with(|armed| armed.borrow_mut().insert(path.to_path_buf()));
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn clear_snapshot_full(path: &Path) {
+    SNAPSHOT_FULL.with(|armed| armed.borrow_mut().remove(path));
+}
+
+#[cfg(debug_assertions)]
+fn refuse_if_snapshot_full(path: &Path) -> Result<(), StoreError> {
+    if SNAPSHOT_FULL.with(|armed| armed.borrow().contains(path)) {
+        return Err(StoreError::io(
+            path,
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ));
+    }
+    Ok(())
+}
+
 /// Fixed-width keyless txid → dense create_fk table.
 ///
 /// The slot array is anonymous memory. A slot is `rel | fp << bits`. The
@@ -607,15 +653,40 @@ impl AddressHead {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Write the dense slot image, then commit `generation` in the footer.
+    /// Write the dense slot image to a sibling temp, commit `generation` in
+    /// its footer, then rename it over `path`.
     ///
     /// The image is synced while the footer generation is still 0. A crash
     /// before the second sync leaves generation 0, which segment open does
-    /// not trust. `generation` is the segment key count.
+    /// not trust. `generation` is the segment key count. A failed write
+    /// (a full disk) removes the temp and leaves the previous image at
+    /// `path`, so no stub takes its place.
     #[doc(hidden)]
     pub fn write_snapshot(&self, path: &Path, generation: u64) -> Result<(), StoreError> {
-        let _ = std::fs::remove_file(path);
-        let mut file = TableFile::create_trailing_header(path, TableKind::HashHead)?;
+        let tmp = crate::file::tmp_sidecar_path(path);
+        let _ = std::fs::remove_file(&tmp);
+        let written =
+            TableFile::create_trailing_header(&tmp, TableKind::HashHead).and_then(|file| {
+                #[cfg(debug_assertions)]
+                refuse_if_snapshot_full(path)?;
+                self.write_image(file, generation)
+            });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return written;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(StoreError::io(path, e));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+        }
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn write_image(&self, mut file: TableFile, generation: u64) -> Result<(), StoreError> {
         let body = self.layout.body_bytes();
         let need = body + TRAILING_FOOTER_LEN as u64;
         file.ensure_capacity(need)?;
@@ -636,9 +707,7 @@ impl AddressHead {
         }
         file.flush()?;
         file.set_trailing_ext(encode_layout_ext(self.layout, generation))?;
-        file.flush()?;
-        self.dirty.store(false, Ordering::Release);
-        Ok(())
+        file.flush()
     }
 
     #[inline]

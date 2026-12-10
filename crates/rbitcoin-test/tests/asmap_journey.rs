@@ -88,7 +88,7 @@ async fn wait_peers(rpc: SocketAddr, n: usize) -> Value {
 }
 
 fn node_bin() -> PathBuf {
-    // Cargo 1.95 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.
+    // Cargo 1.99 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_journey-node"));
     assert!(
         bin.is_file(),

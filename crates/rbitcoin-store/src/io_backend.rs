@@ -4,7 +4,7 @@
 //! - `RBITCOIN_IO=uring|pool|iocp|pread` — all bulk read/write paths
 //!   (default: uring if available). Unknown tokens fall through to the default.
 //!
-//! Per-path env overrides are **removed** — one global `RBITCOIN_IO` only.
+//! One global `RBITCOIN_IO` only: no per-path overrides.
 //!
 //! Class A **tx.body** payload is always pread/pwrite/uring — never mmap.
 

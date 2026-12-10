@@ -15,18 +15,19 @@ The **default** fee estimate this node advertises answers:
 
 `estimatesmartfee` and Electrum `blockchain.estimatefee` treat target 1 as 2,
 as Core's `estimateSmartFee` does, while flow is not warm (fullness α < 1,
-below), and `estimatesmartfee` then reports `blocks` 2. Until α = 1 the
-1-block quote still blends in the cold 99.9% history, which a quiet network
-such as signet keeps far above target 2. At α = 1 target 1 is the warm
-1-block quote. Electrum target 0 stays the 1-block quote. `estimaterawfee`
-and Esplora `/fee-estimates` key `1` keep the 1-block quote below.
+below). `estimatesmartfee` then reports `blocks` 2. Until α = 1 the 1-block
+quote still blends in the cold 99.9% history, which a quiet network such as
+signet keeps far above target 2. At α = 1 target 1 is the warm 1-block quote.
+Electrum target 0 stays the 1-block quote. `estimaterawfee` and Esplora
+`/fee-estimates` key `1` keep the 1-block quote below.
 
 The published rate blends a cold quote and a warm quote by flow fullness α.
 α = 0 is history, raised by the live frontier when the pool reaches that
 depth. α = 1 is the warm quote: the 1-block target is live stock and capped
 admit-EMA at 99.9% confidence, conditional on the next block arriving within
-10 minutes, and history answers only when flow has nothing to say. Targets
-from 2 blocks blend the flow rate with the historical rate as
+10 minutes, and history answers only when flow has nothing to say.
+
+Targets from 2 blocks blend the flow rate with the historical rate as
 `w·R_flow + (1-w)·R_hist`, `w(N)=exp(-(N-1)/6)`, so neither is a floor for
 the other (`w(2)≈0.85`). In between, the quote is `(1-α)·cold + α·warm`.
 A missing warm side leaves the cold quote. Flow with no history answers
@@ -43,7 +44,14 @@ Fee APIs **do not** walk the live mempool graph on every Electrum/Esplora reques
 | Refresh | Singleflight: at most one recompute; **one** `mining_chunks_best_first` under a short hub read lock, then pure math off-lock for all depths. |
 | Request | Loads a published `Arc` snapshot (≤ **~1 s** stale when dirty/max-age). Histogram and frontier use the **same** published chunk list. |
 
-This avoids fee-estimates holding the hub lock for multi-second full-pool linearizes (which previously blocked accepts and vice versa). Estimates may lag a short bound after fee spikes. A request floors each rate at the live admission floor (`mempoolminfee`: the configured min relay, or a full pool's rolling minimum), read under a short hub read lock when it answers, so a raised floor applies at once, even while a refresh runs. Confirm-memory clips **N=1** only.
+This avoids fee estimates holding the hub lock for multi-second full-pool
+linearizes, which previously blocked accepts and vice versa. Estimates may lag
+a short bound after fee spikes.
+
+A request floors each rate at the live admission floor (`mempoolminfee`: the
+configured min relay, or a full pool's rolling minimum). It reads that floor
+under a short hub read lock when it answers, so a raised floor applies at once,
+even while a refresh runs. Confirm-memory clips **N=1** only.
 
 ## Engine v2 (shipped)
 
@@ -78,22 +86,30 @@ This avoids fee-estimates holding the hub lock for multi-second full-pool linear
 block every 10 minutes leaves in the 150 s half-life (~1.44e6 WU). It starts
 at 0, so time in IBD does not age it, and it falls back toward 0 when admits
 stop. The scalar adds each admit's weight. It does not use the per-bucket
-time-gap update, so one transaction after a long pause does not mark the
-meter full. A catch-up faster than one block per 10 minutes fills α sooner.
-The meter is not persisted. A target whose history is not ready
-has no rate. The refresh evaluates eleven depths (1, 2, 3, 4, 5, 6, 10, 20,
-144, 504, 1008) and no others. If **no** depth has a rate, APIs return
-insufficient (RPC / Electrum `-1`; Esplora leaves the target out and, when no
-target has a rate, answers **503** on mainnet and **200** `{}` on every other
-network). If a nearer depth is defined and a later
-one is not, **hold the last defined rate** through the later computed depths
-so those depths do not drop out. A confirm target between two computed depths
-that both have rates is the straight line between those rates in block count,
-in whole sat/kvB (nearest, halves away from zero, kept between the two rates).
-A target past the last defined depth holds that rate. A target before every
-defined depth stays insufficient. Esplora `/fee-estimates` answers each integer
-from 1 through 25, plus 144, 504, and 1008, when that target has a rate. The
-node logs when the flow-fullness decile changes and how many targets' history is ready.
+time-gap update, so one transaction after a long pause does not mark the meter
+full. A catch-up faster than one block per 10 minutes fills α sooner. The meter
+is not persisted.
+
+A target whose history is not ready has no historical rate. Flow with no
+history still answers at α = 1, and a missing side of the warm blend drops
+out. The refresh evaluates eleven depths (1, 2, 3, 4, 5, 6, 10, 20, 144,
+504, 1008) and no others.
+
+If **no** depth has a rate, APIs return insufficient (RPC / Electrum `-1`;
+Esplora leaves the target out and, when no target has a rate, answers **503**
+on mainnet and **200** `{}` on every other network). If a nearer depth is
+defined and a later one is not, **hold the last defined rate** through the later
+computed depths so those depths do not drop out.
+
+A confirm target between two computed depths that both have rates is the
+straight line between those rates in block count, in whole sat/kvB (nearest,
+halves away from zero, kept between the two rates). A target past the last
+defined depth holds that rate. A target before every defined depth stays
+insufficient.
+
+Esplora `/fee-estimates` answers each integer from 1 through 25, plus 144, 504,
+and 1008, when that target has a rate. The node logs when the flow-fullness
+decile changes and how many targets' history is ready.
 
 ### Parameters (code constants, not env)
 
@@ -124,60 +140,69 @@ ring (**N=1 p90 clip**). Process-local.
 `R_hist` reads the **chain**, not this pool. Each block's hurdle is the
 vsize-weighted p10 of individual confirmed transaction feerates, from its
 stored `txstat` rows alone; rates below min relay (out-of-band or zero-fee
-inclusions) are dropped first. A block with no hurdle left (coinbase-only, or
-every tx below min relay) is not an observation: windows count only blocks
-that carried transactions, so an N-block confidence is conditional on those
-blocks carrying transactions. On mainnet such blocks are ~0.1% and almost
-always isolated; counting them as misses made the 99.9% 1-block target
-unanswerable about half the time.
+inclusions) are dropped first.
+
+A block with no hurdle left (coinbase-only, or every tx below min relay) is not
+an observation: windows count only blocks that carried transactions, so an
+N-block confidence is conditional on those blocks carrying transactions. On
+mainnet such blocks are ~0.1% and almost always isolated; counting them as
+misses made the 99.9% 1-block target unanswerable about half the time.
 
 **Analog windows.** For target N, each window of N hurdle blocks pairs the
 median hurdle of the `L = clamp(N/4, 3, 144)` blocks before it with the lowest
-hurdle inside it (a tx at that rate would have beaten some block's p10). An
-estimate keeps the windows whose lookback median is within ×1.25 of the
+hurdle inside it (a tx at that rate would have beaten some block's p10).
+
+An estimate keeps the windows whose lookback median is within ×1.25 of the
 current lookback median (at least the 200 nearest) and takes the 95% quantile
 of their lowest hurdles (99.9% at N=1). When that percentile falls between two
 adjacent hurdles, the rate is the log-rate interpolation, rounded to the
-nearest sat/kvB. A repeated hurdle stays that hurdle. Targets 4 through 10
-publish the same rate when most blocks share one: a longer window's minimum
-moves only after a cheaper hurdle is common. Windows that started inside a spike
-stop steering a calm market, and a spike in progress finds the windows that
-started inside past spikes. A target answers once it holds 2000 windows: at
-least 2000 + L + N − 1 hurdle blocks.
+nearest sat/kvB. A repeated hurdle stays that hurdle.
+
+Targets 4 through 10 publish the same rate when most blocks share one: a longer
+window's minimum moves only after a cheaper hurdle is common. Windows that
+started inside a spike stop steering a calm market, and a spike in progress
+finds the windows that started inside past spikes. A target answers once it
+holds 2000 windows: at least 2000 + L + N − 1 hurdle blocks.
 
 On a mainnet backtest over ~2.9 years of `txstat` (every 36 blocks, each
 estimate from the 1 GiB before it, scored against the next N hurdle blocks),
 analog windows covered 99.1–99.5% at 2–144 blocks and 99.91% at 1 block
 (99.9% target), at a median 2.0–3.3× the realized hurdle (7.1× at 1 block).
 Those far-target multiples are the previous 99% quantile.
+
 Flat quantiles over the same history covered 98.5–99.8% at 9–20× (46× at 1
 block), because a spike kept steering estimates for months. Long targets
-(504/1008) cover ~97.7%; their windows overlap so heavily that about a
-hundred are independent. These are empirical predictions from overlapping
-windows, not formal statistical guarantees.
+(504/1008) cover ~97.7%; their windows overlap so heavily that about a hundred
+are independent. These are empirical predictions from overlapping windows, not
+formal statistical guarantees.
 
 **Budget and preload.** History is keyed by height and bounded by 1 GiB of
 `txstat.body` cells (8 B per tx, coinbase included): ~31k mainnet blocks at a
 2026 tip. When relay turns on, the node restores the history file, then scans
-backward from the tip until the budget is met, reading no `spent.body` data or
-transaction bodies and no height it already holds (~12 s per GiB cold on the
-agent VM). A connect at `h` replaces any branch above it. Analog windows are
-kept in step as blocks are added or dropped at either end; an insert between
-held heights rebuilds them once before the next estimate, and estimates are
-recomputed only after the history changes. RAM: ~5.5 MiB of windows at 11
-targets; CPU: ~2 ms per new block for all targets.
+backward from the tip until the budget is met. It reads no `spent.body` data or
+transaction bodies, and no height it already holds (~12 s per GiB cold on the
+agent VM).
+
+A connect at `h` replaces any branch above it. Analog windows are kept in step
+as blocks are added or dropped at either end; an insert between held heights
+rebuilds them once before the next estimate, and estimates are recomputed only
+after the history changes. RAM: ~5.5 MiB of windows at 11 targets; CPU: ~2 ms
+per new block for all targets.
 
 **History file.** `mempool/fee_history` is a snapshot (height, hurdle, cells
 per height, plus the newest 144 block hashes), rewritten after each preload
 and every 144 connects (~500 KiB, one fsync). `mempool/fee_history.log` is a
 journal of 52-byte records (height, cells, hurdle, block hash, check) appended
-per connect without fsync. On load the journal replays onto the snapshot only
-if it extends that snapshot, stops at a torn record, and everything above the
-newest stored hash still on the best chain is dropped (a reorg while down).
+per connect without fsync.
+
+On load the journal replays onto the snapshot only if it extends that snapshot,
+stops at a torn record, and everything above the newest stored hash still on
+the best chain is dropped (a reorg while down).
+
 The file is a cache of `txstat`: a damaged, foreign, or other-version file is
 dropped with a log line and those heights are read from the chain again. The
-preload log line reports heights from the file, heights read, skips,
-failures, ready targets, and elapsed time.
+preload log line reports heights from the file, heights read, skips, failures,
+ready targets, and elapsed time.
 
 ### Histogram / relayfee
 

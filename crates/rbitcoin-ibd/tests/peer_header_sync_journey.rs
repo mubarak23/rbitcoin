@@ -56,6 +56,7 @@ fn slot_at(id: usize, ip: Ipv4Addr, height: u32) -> (PeerSlot, mpsc::UnboundedRe
     let (requested, solicited_bytes, solicited_ms) = solicit_track();
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),
@@ -577,7 +578,7 @@ fn getheaders_locator_stops_at_eight_hashes() {
 
 #[test]
 fn successor_at_the_walk_tip_is_what_gets_asked() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("next-h");
     let (s0, mut rx) = slot(0, 50_000);
     let mut st = IbdWorkState::new(vec![s0], None, None);
     let parent = BlockHash::from_byte_array([0x11; 32]);
@@ -590,7 +591,6 @@ fn successor_at_the_walk_tip_is_what_gets_asked() {
         took_getheaders(&mut rx),
         "the ask is a getheaders, not a skipped successor"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1263,4 +1263,466 @@ fn a_local_challenge_still_retires_a_short_reply() {
         "the challenged peer is retired"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unsolicited_or_single_peer_empty_headers_do_not_exit_ibd() {
+    use crate::Mine;
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    use rbitcoin_ibd::ibd::header_walk::expire_header_ask;
+
+    let (dir, hub) = hub_pair("empty-headers-gate");
+    let hub = Arc::new(hub);
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    hub.mine(2, op_true.clone(), vec![]).unwrap();
+    let tip = hub.tip_height().unwrap();
+    let tip_hash = hub.tip_hash().unwrap();
+
+    let (mut honest, mut honest_rx) = slot(0, 500);
+    honest.first_data_ms = 80;
+    honest.connected_ms = 1;
+    let (mut attacker, mut attacker_rx) = slot(1, 500);
+    attacker.first_data_ms = 2;
+    attacker.connected_ms = 1;
+    let mut st = IbdWorkState::new(vec![honest, attacker], Some(tip_hash), Some(tip));
+
+    let ask_empty =
+        |st: &mut IbdWorkState, peer_id: usize, rx: &mut mpsc::UnboundedReceiver<PeerCmd>| {
+            if st.header_walk.walk.peer != Some(peer_id) {
+                assert!(send_getheaders(st, &hub).unwrap());
+            }
+            assert!(took_getheaders(rx));
+            apply_headers_event(st, &hub, peer_id, vec![]);
+        };
+
+    for _ in 0..4 {
+        apply_headers_event(&mut st, &hub, 1, vec![]);
+    }
+    assert!(
+        !st.headers_done,
+        "unsolicited empty headers must not latch headers_done"
+    );
+    assert_eq!(st.empty_header_streak, 0);
+    assert!(
+        !ibd_caught_up(&st, tip),
+        "unsolicited empty headers must not exit IBD while peers advertise higher heights"
+    );
+
+    ask_empty(&mut st, 1, &mut attacker_rx);
+    assert!(!st.headers_done);
+    assert!(!ibd_caught_up(&st, tip));
+    // Resume after streak 1 opened a walk ask on the honest peer; expire it
+    // once so the attacker's block-inv challenges take the walk lane instead.
+    assert_eq!(st.header_walk.walk.peer, Some(0));
+    assert!(took_getheaders(&mut honest_rx));
+    assert_eq!(expire_header_ask(&mut st), Some(0));
+
+    for _ in 0..3 {
+        note_block_inv(&mut st, 1);
+        ask_empty(&mut st, 1, &mut attacker_rx);
+        assert!(
+            !st.headers_done,
+            "repeated solicited empty replies from one peer must not latch while another peer is unconfirmed"
+        );
+        assert!(
+            !ibd_caught_up(&st, tip),
+            "one peer answering empty repeatedly must not exit IBD while honest peer is ahead"
+        );
+    }
+
+    ask_empty(&mut st, 0, &mut honest_rx);
+    assert!(
+        st.headers_done,
+        "distinct solicited peers all answering empty latches headers_done"
+    );
+    assert!(
+        ibd_caught_up(&st, tip),
+        "IBD completes once every distinct live peer confirms empty at the tip"
+    );
+
+    let time = hub.tip_header().unwrap().time + 1;
+    let next = rbitcoin_consensus::mine_regtest_paying(tip_hash, time, 3, op_true, vec![]);
+    note_block_inv(&mut st, 0);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert!(took_getheaders(&mut honest_rx));
+    apply_headers_event(&mut st, &hub, 0, vec![next.header]);
+    hub.accept_block(next).unwrap();
+    let tip = hub.tip_height().unwrap();
+    st.ordered.clear();
+    st.ordered_set.clear();
+    st.max_ready_height = tip;
+    assert!(!st.headers_done, "a new header clears the empty latch");
+
+    for _ in 0..2 {
+        if st.header_walk.walk.peer == Some(0) {
+            assert!(took_getheaders(&mut honest_rx));
+            assert_eq!(expire_header_ask(&mut st), Some(0));
+        }
+        note_block_inv(&mut st, 1);
+        ask_empty(&mut st, 1, &mut attacker_rx);
+    }
+    assert!(
+        !st.headers_done,
+        "empty-peer memory must reset after headers advance"
+    );
+    assert!(!ibd_caught_up(&st, tip));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn late_probe_and_old_tip_empty_headers_do_not_retire_peer_above_floor() {
+    use crate::Mine;
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    use rbitcoin_ibd::ibd::header_walk::{expire_header_ask, headers_complete};
+
+    let (dir, hub) = hub_pair("empty-late-probe-old-tip");
+    let hub = Arc::new(hub);
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    hub.mine(2, op_true.clone(), vec![]).unwrap();
+    let tip = hub.tip_height().unwrap();
+    let tip_hash = hub.tip_hash().unwrap();
+
+    let (mut p0, mut rx0) = slot(0, 500);
+    p0.first_data_ms = 2;
+    p0.connected_ms = 1;
+    let (mut p1, mut rx1) = slot(1, 500);
+    p1.first_data_ms = 80;
+    p1.connected_ms = 1;
+    let (mut p2, mut rx2) = slot(2, 500);
+    p2.first_data_ms = 120;
+    p2.connected_ms = 1;
+    let mut st = IbdWorkState::new(vec![p0, p1, p2], Some(tip_hash), Some(tip));
+    plant_origin(&mut st, &hub);
+    assert!(st.header_walk.proven, "walk is above the work floor");
+
+    let ask_peer =
+        |st: &mut IbdWorkState, peer_id: usize, rx: &mut mpsc::UnboundedReceiver<PeerCmd>| {
+            if st.header_walk.walk.peer != Some(peer_id) {
+                assert!(send_getheaders(st, &hub).unwrap());
+            }
+            assert!(took_getheaders(rx));
+        };
+
+    // A probe to peer 1 expires, then its delayed empty reply arrives. It must
+    // not retire peer 1 or let headers_complete / ibd_caught_up exit IBD.
+    st.header_walk.probe = Some(1);
+    ask_peer(&mut st, 1, &mut rx1);
+    assert_eq!(st.header_walk.probe_open, Some(1));
+    assert_eq!(expire_header_ask(&mut st), None);
+    apply_headers_event(&mut st, &hub, 1, vec![]);
+    assert!(
+        !st.header_walk.walk_quiet.contains(&1),
+        "a delayed empty probe reply must not retire the peer from the walk"
+    );
+
+    // Peers 0 and 1 answer empty at tip 2 and retire; peer 2 is asked at tip 2
+    // and its ask expires.
+    ask_peer(&mut st, 0, &mut rx0);
+    apply_headers_event(&mut st, &hub, 0, vec![]);
+    ask_peer(&mut st, 1, &mut rx1);
+    apply_headers_event(&mut st, &hub, 1, vec![]);
+    assert!(st.header_walk.walk_quiet.contains(&0) && st.header_walk.walk_quiet.contains(&1));
+    assert!(!headers_complete(&st, tip) && !ibd_caught_up(&st, tip));
+
+    ask_peer(&mut st, 2, &mut rx2);
+    assert_eq!(expire_header_ask(&mut st), Some(2));
+
+    // Peer 0 advances the walk to tip 3 and retires at tip 3. Peer 2's delayed
+    // empty reply from tip 2 must not retire peer 2 at tip 3.
+    let time = hub.tip_header().unwrap().time + 1;
+    let b3 = rbitcoin_consensus::mine_regtest_paying(tip_hash, time, 3, op_true, vec![]);
+    let h3 = b3.header;
+    note_block_inv(&mut st, 0);
+    ask_peer(&mut st, 0, &mut rx0);
+    apply_headers_event(&mut st, &hub, 0, vec![h3]);
+    hub.accept_block(b3).unwrap();
+    let tip3 = hub.tip_height().unwrap();
+    st.ordered.clear();
+    st.ordered_set.clear();
+    st.max_ready_height = tip3;
+    assert_eq!(st.header_walk.tip_hash(), Some(h3.block_hash()));
+
+    ask_peer(&mut st, 0, &mut rx0);
+    apply_headers_event(&mut st, &hub, 0, vec![]);
+    assert!(st.header_walk.walk_quiet.contains(&0));
+    if st.header_walk.walk.peer == Some(2) {
+        assert!(took_getheaders(&mut rx2));
+    }
+
+    // Peer 2's delayed empty reply from old tip 2 arrives now. It must consume
+    // only the old tip-2 ask, leaving peer 2 unretired at tip 3 (and its open
+    // tip-3 ask, if sent, intact).
+    apply_headers_event(&mut st, &hub, 2, vec![]);
+    assert!(
+        !st.header_walk.walk_quiet.contains(&2),
+        "a delayed empty reply for an old walk tip must not retire the peer at the new tip"
+    );
+    assert!(!headers_complete(&st, tip3) && !ibd_caught_up(&st, tip3));
+
+    // Answering the tip-3 ask with empty now retires peer 2 and completes IBD.
+    if st.header_walk.walk.peer != Some(2) {
+        ask_peer(&mut st, 2, &mut rx2);
+    }
+    apply_headers_event(&mut st, &hub, 2, vec![]);
+    assert!(
+        st.header_walk.walk_quiet.contains(&2)
+            && headers_complete(&st, tip3)
+            && ibd_caught_up(&st, tip3)
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn three_quiet_peers_relatch_headers_done_after_reset() {
+    use crate::Mine;
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    use rbitcoin_ibd::ibd::header_walk::arm_header_ask;
+
+    let (dir, hub) = hub_pair("empty-three-peer-relatch");
+    let hub = Arc::new(hub);
+    let op_true = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    hub.mine(2, op_true, vec![]).unwrap();
+    let tip = hub.tip_height().unwrap();
+    let tip_hash = hub.tip_hash().unwrap();
+
+    let (mut p0, mut rx0) = slot(0, 500);
+    p0.first_data_ms = 2;
+    p0.connected_ms = 1;
+    let (mut p1, mut rx1) = slot(1, 500);
+    p1.first_data_ms = 20;
+    p1.connected_ms = 1;
+    let (mut p2, mut rx2) = slot(2, 500);
+    p2.first_data_ms = 40;
+    p2.connected_ms = 1;
+    let mut st = IbdWorkState::new(vec![p0, p1, p2], Some(tip_hash), Some(tip));
+
+    // Natural header cadence rotates across all three peers and latches
+    // headers_done once every peer confirms empty.
+    let mut asked_peers = Vec::new();
+    for _ in 0..3 {
+        if st.header_walk.walk.peer.is_none() {
+            assert!(send_getheaders(&mut st, &hub).unwrap());
+        }
+        let peer = st.header_walk.walk.peer.expect("walk ask open");
+        asked_peers.push(peer);
+        match peer {
+            0 => assert!(took_getheaders(&mut rx0)),
+            1 => assert!(took_getheaders(&mut rx1)),
+            2 => assert!(took_getheaders(&mut rx2)),
+            other => panic!("unexpected peer {other}"),
+        }
+        apply_headers_event(&mut st, &hub, peer, vec![]);
+    }
+    asked_peers.sort_unstable();
+    assert_eq!(asked_peers, vec![0, 1, 2]);
+    assert!(
+        st.headers_done,
+        "natural header cadence must rotate across all three peers and latch headers_done"
+    );
+    assert!(ibd_caught_up(&st, tip));
+
+    // When all three peers are already in walk_quiet (e.g. after a stall reset
+    // when headers_complete is false), re-asking must still rotate and re-latch.
+    st.header_walk.proven = false;
+    st.headers_done = false;
+    st.empty_header_streak = 0;
+    let mut reasked = Vec::new();
+    for _ in 0..3 {
+        if st.headers_done {
+            break;
+        }
+        if st.header_walk.walk.peer.is_none() {
+            assert!(arm_header_ask(&mut st, &hub).unwrap());
+        }
+        let peer = st.header_walk.walk.peer.expect("walk ask open");
+        reasked.push(peer);
+        match peer {
+            0 => assert!(took_getheaders(&mut rx0)),
+            1 => assert!(took_getheaders(&mut rx1)),
+            2 => assert!(took_getheaders(&mut rx2)),
+            other => panic!("unexpected peer {other}"),
+        }
+        apply_headers_event(&mut st, &hub, peer, vec![]);
+    }
+    assert!(
+        st.headers_done,
+        "headers_done must re-latch when all three peers are already in walk_quiet (asked={reasked:?})"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One live peer whose chain is genesis alone, and the walk installed at
+/// genesis. With no milestone anchor the walk is proven there on every
+/// network; IBD ends only when genesis meets the `-minimumchainwork` floor.
+struct GenesisWalk {
+    _dir: rbitcoin_query::testutil::TempDir,
+    hub: rbitcoin_net::chain::ChainHub,
+    st: IbdWorkState,
+    rx0: mpsc::UnboundedReceiver<PeerCmd>,
+}
+
+fn genesis_walk(
+    label: &str,
+    params: rbitcoin_consensus::ChainParams,
+    floor: Option<[u8; 32]>,
+    others: Vec<PeerSlot>,
+) -> GenesisWalk {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let hub = rbitcoin_net::chain::ChainHub::new(q, params, rbitcoin_consensus::Milestone::NONE);
+    hub.ensure_genesis().unwrap();
+    hub.set_minimum_chain_work(floor);
+    assert_eq!(hub.tip_height(), Some(0));
+    assert!(hub.milestone.anchor.is_none());
+    let (s0, rx0) = slot(0, 0);
+    let mut slots = vec![s0];
+    slots.extend(others);
+    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    plant_origin(&mut st, &hub);
+    assert!(st.header_walk.origin && st.header_walk.proven);
+    assert_eq!(st.header_walk.tip_height(), 0);
+    GenesisWalk {
+        _dir: dir,
+        hub,
+        st,
+        rx0,
+    }
+}
+
+/// The IBD loop's header poll on an empty path with no peer ahead.
+fn genesis_poll(w: &mut GenesisWalk) {
+    match header_poll(&w.st, poll_in(0, false, 0, 4096, 0)) {
+        HeaderPoll::Ask => {
+            send_getheaders(&mut w.st, &w.hub).unwrap();
+        }
+        HeaderPoll::LatchDone => w.st.headers_done = true,
+        HeaderPoll::Wait => {}
+    }
+}
+
+/// Peer 0 is asked for headers at genesis and answers empty, then the poll
+/// latches header sync.
+fn genesis_peer_answers_empty(w: &mut GenesisWalk) {
+    genesis_poll(w);
+    assert!(took_getheaders(&mut w.rx0), "peer 0 is asked at genesis");
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    genesis_poll(w);
+    assert!(w.st.headers_done);
+}
+
+#[test]
+fn genesis_peer_ends_ibd_on_regtest() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let mut w = genesis_walk(
+        "genesis-peer-regtest",
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::params::default_min_chain_work_be(
+            rbitcoin_primitives::Network::Regtest,
+        ),
+        Vec::new(),
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// A version `start_height` of 0 is a claim made at connect. The peer is
+/// still asked for headers at genesis, and until it answers, the poll does
+/// not latch header sync and IBD does not end.
+#[test]
+fn genesis_peer_is_asked_before_ibd_ends() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let mut w = genesis_walk(
+        "genesis-peer-asked",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        Vec::new(),
+    );
+    assert!(
+        matches!(
+            header_poll(&w.st, poll_in(0, false, 0, 4096, 0)),
+            HeaderPoll::Ask
+        ),
+        "an unanswered peer at genesis is asked, not latched"
+    );
+    assert!(send_getheaders(&mut w.st, &w.hub).unwrap());
+    assert!(took_getheaders(&mut w.rx0));
+    // The poll does not latch while a peer is unanswered. The flag is set by
+    // hand to check that the exit itself also waits for the answer.
+    w.st.headers_done = true;
+    assert!(
+        !ibd_caught_up(&w.st, 0),
+        "a peer that has not answered headers holds the genesis exit"
+    );
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// Testnet4 has a minimum-work floor and no milestone anchor, so the walk at
+/// genesis is proven, yet genesis is below the floor and IBD goes on.
+#[test]
+fn genesis_peer_below_the_testnet4_floor_holds_ibd() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let floor = rbitcoin_consensus::params::default_min_chain_work_be(
+        rbitcoin_primitives::Network::Testnet4,
+    );
+    assert!(floor.is_some());
+    let mut w = genesis_walk(
+        "genesis-peer-testnet4",
+        rbitcoin_consensus::ChainParams::testnet4(),
+        floor,
+        Vec::new(),
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert_eq!(w.st.min_chain_work, floor);
+    assert!(!ibd_caught_up(&w.st, 0));
+}
+
+/// A peer that advertised height 1 and disconnected before sending headers
+/// leaves `max_peer_height` at 1. The live peer at genesis still ends IBD.
+#[test]
+fn departed_taller_peer_does_not_hold_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (mut gone, _rx) = slot(1, 1);
+    gone.alive = false;
+    let mut w = genesis_walk(
+        "genesis-peer-departed",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![gone],
+    );
+    genesis_peer_answers_empty(&mut w);
+    assert_eq!(w.st.max_peer_height, 1);
+    assert!(ibd_caught_up(&w.st, 0));
+}
+
+/// A live peer taller than genesis is asked first. Once it answers empty,
+/// the peer at genesis is asked too, and only then does IBD end.
+#[test]
+fn every_live_peer_answers_before_the_genesis_exit() {
+    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
+    let (taller, mut rx1) = slot(1, 1);
+    let mut w = genesis_walk(
+        "genesis-peer-taller",
+        rbitcoin_consensus::ChainParams::regtest(),
+        None,
+        vec![taller],
+    );
+    genesis_poll(&mut w);
+    assert!(took_getheaders(&mut rx1), "the taller peer is asked first");
+    // Set by hand, as above, to check the exit itself; the poll asks on.
+    w.st.headers_done = true;
+    assert!(!ibd_caught_up(&w.st, 0));
+    apply_headers_event(&mut w.st, &w.hub, 1, vec![]);
+    assert!(
+        !ibd_caught_up(&w.st, 0),
+        "the peer at genesis has not answered yet"
+    );
+    w.st.headers_done = false;
+    genesis_poll(&mut w);
+    assert!(took_getheaders(&mut w.rx0), "then the peer at genesis");
+    apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
+    genesis_poll(&mut w);
+    assert!(w.st.headers_done);
+    assert!(ibd_caught_up(&w.st, 0));
 }

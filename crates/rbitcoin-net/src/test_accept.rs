@@ -20,6 +20,7 @@ pub struct TestAcceptRow {
 pub enum TestAcceptVerdict {
     Allowed {
         fee_sat: u64,
+        modified_fee_sat: u64,
         weight: u64,
         vsize_bip141: u64,
     },
@@ -64,6 +65,7 @@ impl TestAcceptRow {
             tx,
             TestAcceptVerdict::Allowed {
                 fee_sat: r.fee_sat,
+                modified_fee_sat: r.modified_fee_sat,
                 weight: r.weight,
                 vsize_bip141: tx.vsize() as u64,
             },

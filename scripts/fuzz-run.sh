@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly libFuzzer. rust-toolchain.toml pins 1.95; cargo-fuzz needs nightly.
+# Nightly libFuzzer. rust-toolchain.toml pins 1.99; cargo-fuzz needs nightly.
 # Callers inherit RUSTUP_TOOLCHAIN if already set; default is nightly.
 set -euo pipefail
 

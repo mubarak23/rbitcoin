@@ -230,14 +230,34 @@ async fn multi_page_is_one_newest_window_per_script() {
     let app = app_with_join(Arc::clone(&q), Arc::clone(&cache), true);
     let body = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
 
+    #[cfg(debug_assertions)]
+    let _ = q.store().txs.sample_reset_body_decodes();
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
     assert_eq!(row_txids(&rows), page1);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.store().txs.sample_reset_body_decodes(),
+        25,
+        "page 1 must reconstruct only the 25 surviving confirmed txs"
+    );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
     assert_eq!(row_txids(&rows), page2);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.store().txs.sample_reset_body_decodes(),
+        25,
+        "page 2 must reconstruct only the 25 surviving confirmed txs"
+    );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
     assert_eq!(row_txids(&rows), page3);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        q.store().txs.sample_reset_body_decodes(),
+        10,
+        "page 3 must reconstruct only the 10 surviving confirmed txs"
+    );
 
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
     assert_eq!(row_txids(&rows), page1);
@@ -247,6 +267,105 @@ async fn multi_page_is_one_newest_window_per_script() {
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
     assert_eq!(row_txids(&rows), page3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shared confirmed batch transactions across many scripts are deduplicated
+/// before wire reconstruction: each unique surviving tx is rebuilt once.
+#[tokio::test]
+async fn multi_shared_confirmed_tx_rebuilds_once() {
+    let spks: Vec<bitcoin::ScriptBuf> = (1u8..=20).map(|k| regtest_p2wpkh_sk(k).1).collect();
+    let shs: Vec<String> = spks
+        .iter()
+        .map(|spk| hex_encode(script_hash(spk.as_bytes())))
+        .collect();
+    let batch_pay = |mark: u8, first_val: u64, other_val: u64| {
+        let mut txid = [0u8; 32];
+        txid[0] = mark;
+        txid[31] = 0xbb;
+        let outputs: Vec<OutputRecord> = spks
+            .iter()
+            .enumerate()
+            .map(|(i, spk)| {
+                let value = if i == 0 { first_val } else { other_val };
+                OutputRecord::unspent(value, spk.to_bytes())
+            })
+            .collect();
+        TxApply {
+            tx: TxRecord {
+                txid,
+                version: 2,
+                locktime: 0,
+                input_count: 1,
+                output_count: outputs.len() as u32,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![],
+            }],
+            outputs,
+        }
+    };
+    let (dir, q) = temp_query("multi-shared-confirmed");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let old_tx = batch_pay(0x11, 111_000, 222_000);
+    let old_id = block_hash_hex(&old_tx.tx.txid);
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    let prev = q.connect_block(Height(1), &h1, &[cb1, old_tx]).unwrap();
+    let new_tx = batch_pay(0x22, 333_000, 444_000);
+    let new_id = block_hash_hex(&new_tx.tx.txid);
+    let (h2, cb2) = coinbase(2, prev, Some(h1.hash));
+    q.connect_block(Height(2), &h2, &[cb2, new_tx]).unwrap();
+
+    let q = Arc::new(q);
+    let app = app_with_join(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let body = serde_json::to_vec(&shs).unwrap();
+
+    #[cfg(debug_assertions)]
+    {
+        let _ = q.store().txs.sample_reset_body_decodes();
+        let _ = q.store().txs.sample_reset_outputs_decoded();
+    }
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            q.store().txs.sample_reset_body_decodes(),
+            2,
+            "20 scripts sharing 2 txs must reconstruct each tx once"
+        );
+        assert_eq!(
+            q.store().txs.sample_reset_outputs_decoded(),
+            40,
+            "20 outputs x 2 txs decoded once each"
+        );
+    }
+
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(&new_id)).await;
+    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            q.store().txs.sample_reset_body_decodes(),
+            1,
+            "cursor page must reconstruct only the surviving tx once"
+        );
+        assert_eq!(q.store().txs.sample_reset_outputs_decoded(), 20);
+    }
+
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 333_000);
+    assert_eq!(rows[1]["value"], 111_000);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
+    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 111_000);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

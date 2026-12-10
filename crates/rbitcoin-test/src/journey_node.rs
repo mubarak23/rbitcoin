@@ -7,7 +7,7 @@
 use serde_json::json;
 use std::io::BufRead;
 use std::net::SocketAddr;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -55,15 +55,33 @@ impl JourneyNode {
         self.stderr.lock().unwrap().clone()
     }
 
-    /// RPC `stop`, then [`Self::wait_exit`].
+    /// Request RPC `stop` within `wall`, then [`Self::wait_exit`] for up to `wall`.
     pub async fn stop(self, rpc: SocketAddr, wall: Duration) -> String {
-        let _ = crate::jsonrpc::try_jsonrpc(rpc, "stop", json!([])).await;
+        let _ =
+            tokio::time::timeout(wall, crate::jsonrpc::try_jsonrpc(rpc, "stop", json!([]))).await;
         self.wait_exit(wall).await
     }
 
     /// Wait up to `wall` for a successful exit and return the whole log.
     /// Past `wall` the child is killed and the test panics.
-    pub async fn wait_exit(mut self, wall: Duration) -> String {
+    pub async fn wait_exit(self, wall: Duration) -> String {
+        let (status, log) = self.wait_status(wall).await;
+        assert!(status.success(), "rbitcoin-node exit {status}\n{log}");
+        log
+    }
+
+    /// Wait up to `wall` for a failed exit and return the whole log.
+    /// Past `wall` the child is killed and the test panics.
+    pub async fn wait_failure(self, wall: Duration) -> String {
+        let (status, log) = self.wait_status(wall).await;
+        assert!(
+            !status.success(),
+            "rbitcoin-node unexpectedly succeeded\n{log}"
+        );
+        log
+    }
+
+    async fn wait_status(mut self, wall: Duration) -> (ExitStatus, String) {
         let deadline = Instant::now() + wall;
         let status = loop {
             if let Some(status) = self.child.try_wait().expect("try_wait node") {
@@ -81,9 +99,7 @@ impl JourneyNode {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         self.join_reader();
-        let log = self.log();
-        assert!(status.success(), "rbitcoin-node exit {status}\n{log}");
-        log
+        (status, self.log())
     }
 
     fn join_reader(&mut self) {

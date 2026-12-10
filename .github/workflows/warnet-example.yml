@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           docker run --rm -v "$PWD":/src -w /src \
             -e CARGO_TARGET_DIR=/src/target/docker \
-            rust:1.95.0-bookworm \
+            rust:1.99.1-bookworm \
             cargo build -p rbitcoin-node
           ./scripts/core-functional/init-submodule.sh
           ./scripts/core-functional/warnet/Dockerfile.test.sh

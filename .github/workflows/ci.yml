@@ -20,19 +20,25 @@ env:
   # strips incremental artifacts before persist; it also sets this so rustc
   # does not write throwaway dep-graphs.
   CARGO_INCREMENTAL: "0"
+  # The one cargo-llvm-cov pin. The test job's rust-cache key reads it, so a
+  # version change rebuilds and saves the dependency cache instead of
+  # restoring one built by the old version (scripts/workflow-cache-save.test.sh).
+  # Not CARGO_*: rust-cache hashes those into every job's key.
+  LLVM_COV_TOOL: cargo-llvm-cov@0.9.2
 
 # rustc comes from rust-toolchain.toml (the nix-shell / crane baseline), so
 # fmt/clippy do not drift with GitHub Actions “stable”. The runner image's
 # rustup auto-installs that toolchain and its components on first cargo.
 #
-# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
+# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
 # test, windows, macos, and macos-test each have their own runner.
 # coverage waits for qc and test. pread-release, toolchains, and
 # nixos-module-eval wait for qc only. They read no suite artifact.
 # Balance: qc stays shorter than test, so it never holds that wait. The
 # release-profile check and rustdoc run in pread-release, and the fuzz-run
-# dry-run contract in toolchains: both finish well before coverage, the longest
-# job after the wait. Move a step out of qc before adding a runner.
+# dry-run contract plus the forward clippy/doc/doctest in toolchains:
+# both finish well before coverage, the longest job after the wait. Move a
+# step out of qc before adding a runner.
 # The module eval runs beside pread-release and toolchains. It does not gate coverage.
 # It is not a Protected status check until the ruleset names nixos-module-eval.
 # pread-release runs the Linux libc backend (`RBITCOIN_IO=pread`) for store and query.
@@ -65,7 +71,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       # Not in taiki-e TOOLS.md; install-action falls back to cargo-binstall
       # (GitHub Release prebuilt). Do not cargo install.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: ast-grep@0.45.1
       - name: ast-grep fixture self-test
@@ -103,7 +109,7 @@ jobs:
         run: ./scripts/unused-pub.sh
       # Prebuilt cargo-deny — do not cargo install. Pin the action commit.
       # 0.18.x cannot parse rustsec CVSS 4.0 advisories (2026).
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check
@@ -126,6 +132,12 @@ jobs:
         run: ./scripts/core-functional/release_pin.test.sh
       - name: fetch-bitcoind self-test
         run: ./scripts/core-functional/fetch-bitcoind.test.sh
+      - name: consensus-spec bitcoind pin self-test
+        run: ./scripts/consensus-spec/pin.test.sh
+      - name: consensus-spec run.sh self-test
+        run: ./scripts/consensus-spec/run.test.sh
+      - name: consensus-spec interop process cleanup
+        run: python3 -I scripts/consensus-spec/interop_node_test.py
       - name: init-submodule self-test
         run: ./scripts/core-functional/init-submodule.test.sh
       - name: miri-run self-test
@@ -146,16 +158,24 @@ jobs:
         run: ./scripts/mutants-queue.test.sh
       - name: workflow concurrency self-test
         run: ./scripts/workflow-concurrency.test.sh
+      - name: workflow cache save self-test
+        run: ./scripts/workflow-cache-save.test.sh
       - name: tmpfs test runner self-test
         run: ./scripts/tmpfs-test-runner.test.sh
+      - name: test-times self-test
+        run: ./scripts/test-times.test.sh
       - name: macos ramdisk self-test
         run: ./scripts/macos-test-ramdisk.test.sh
       - name: overlay-functional runner self-test
         run: ./scripts/overlay-functional/run.sh.test.sh
       - name: journeys manifest
         run: ./scripts/journeys-manifest.test.sh
+      - name: default compile graph
+        run: ./scripts/check_default_targets.test.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-clippy
           workspaces: ". -> target/dev"
       - name: cargo clippy
@@ -168,10 +188,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Keep uninstrumented artifacts out of the coverage tree (and vice versa).
-      CARGO_TARGET_DIR: target/dev
-      # Test binaries get a private TMPDIR on /dev/shm (TESTING.md).
+      # The suite runs only through coverage.sh, which builds in target/cov.
+      CARGO_TARGET_DIR: target/cov
+      # Test binaries get a private TMPDIR on a 1 GiB tmpfs (TESTING.md). A
+      # test that outgrows it fails here instead of on a small machine.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/scripts/tmpfs-test-runner.sh
+      RBTC_TEST_TMPFS: /mnt/rbtc-test-tmpfs
+      RBTC_TEST_TMPFS_REQUIRED: "1"
+      # The mount is this job's alone; 1024 free would sit on its edge.
+      RBTC_TEST_TMPFS_MIN_MB: "512"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,38 +207,69 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
+      # The suite runs once, instrumented, so target/cov is the only tree
+      # this job builds. The key is the one the coverage job used when it
+      # re-ran the tests. The cargo-llvm-cov version decides how
+      # dependencies build, so it is part of the key. With shared-key set,
+      # rust-cache ignores `key`; env-vars hashes the variable instead.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ci-test
-          workspaces: ". -> target/dev"
-      # The suite runs once, instrumented. This is the same cache the
-      # coverage job used when it re-ran the tests.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-coverage
+          env-vars: LLVM_COV_TOOL
           workspaces: ". -> target/cov"
-      - name: tmpfs headroom
-        run: df -h /dev/shm && free -m
+      - name: capped test tmpfs
+        run: |
+          sudo mkdir -p "$RBTC_TEST_TMPFS"
+          sudo mount -t tmpfs -o size=1G,mode=1777 tmpfs "$RBTC_TEST_TMPFS"
+      # Hosted runners come in more than one CPU model, and suite wall moves
+      # with it. Log which one this run got.
+      - name: runner headroom
+        run: |
+          df -h /dev/shm "$RBTC_TEST_TMPFS" && free -m
+          lscpu | grep -E '^(Model name|CPU\(s\)):' || true
       - name: rustup llvm-tools-preview
         run: |
           rustup toolchain install --no-self-update
           rustup component add llvm-tools-preview
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      # 0.7.0 and later instrument only workspace crates. 0.6.x also
+      # instrumented every dependency, and tests that hash (regtest mining)
+      # ran several times slower. The nix dev shell also carries 0.9.2.
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-llvm-cov@0.6.14,cargo-crap@0.4.3
-      # One workspace run. coverage.sh writes lcov, enforces the 92% floor,
-      # and the write probe classifies that same run. The coverage job
-      # checks the lcov again; it does not run the suite.
+          tool: ${{ env.LLVM_COV_TOOL }}
+      # One workspace run. coverage.sh writes lcov and stops before the
+      # gates, and the write probe classifies that same run. The coverage
+      # job runs the 92% floor and CRAP on that lcov; it does not run the
+      # suite. A red test is a failing test, a red coverage is a miss.
+      # The runner also times every test (RBTC_TEST_TIMES_DIR, TESTING.md).
       - name: workspace suite
         timeout-minutes: 15
         env:
+          RBTC_TEST_TIMES_DIR: ${{ runner.temp }}/test-times
           WRITE_PROBE_OUT: ${{ runner.temp }}/write-probe.log
           COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           COVERAGE_HTML: "0"
+          COVERAGE_SKIP_GATES: "1"
           COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe
         run: ./scripts/coverage.sh
       - name: write probe
         run: python3 scripts/write-probe-classify.py "${{ runner.temp }}/write-probe.log"
+      # Also after a red suite: the times show which test ran long.
+      - name: test times
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/test-times.py summarize "${{ runner.temp }}/test-times"
+          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY"
+      # Kept 90 days so `scripts/test-times.py diff` can compare master runs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times
+          path: test-times.tsv
+          if-no-files-found: ignore
+          retention-days: 90
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-lcov
@@ -239,6 +295,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-windows
           workspaces: ". -> target/dev"
       - name: store + node smoke
@@ -258,6 +316,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-macos-26
           workspaces: ". -> target/dev"
       - name: store + node smoke
@@ -293,6 +353,8 @@ jobs:
       # would not match that edit.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-macos-26-test
           prefix-key: v2-ws
           workspaces: ". -> target/dev"
@@ -329,6 +391,8 @@ jobs:
           enable_kvm: false
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
+          # Only master saves; other refs restore master's cache.
+          save: ${{ github.ref == 'refs/heads/master' }}
           primary-key: nixos-module-eval-${{ runner.os }}-${{ hashFiles('flake.lock') }}
           restore-prefixes-first-match: nixos-module-eval-${{ runner.os }}-
           gc-max-store-size-linux: 1G
@@ -353,6 +417,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-pread
           workspaces: ". -> target/dev"
       - name: cargo test store and query
@@ -386,7 +452,10 @@ jobs:
   # the fuzz runner's nightly contract. It reads no suite artifact, so it
   # waits for qc only, beside pread-release.
   # Product MSRV stays rust-toolchain.toml. This job checks the dialect still
-  # builds on the channel in rust-forward.toml.
+  # builds, lints, documents, and doctests on the channel in rust-forward.toml.
+  # Clippy is here because `cargo check` does not run it; doc and doctests
+  # cover the rustdoc lints and doc-code-block rules that check never sees.
+  # The forward workspace suite is nightly (forward-suite.yml), not per PR.
   toolchains:
     name: toolchains
     runs-on: ubuntu-latest
@@ -394,6 +463,7 @@ jobs:
     needs: [qc]
     env:
       CARGO_TARGET_DIR: target/forward
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -407,18 +477,26 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-forward.toml)
           test -n "$channel"
-          rustup toolchain install --profile minimal "$channel"
+          rustup toolchain install --profile minimal --component clippy "$channel"
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only master saves; other refs restore master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-rust-forward
           workspaces: ". -> target/forward"
       - name: cargo check
         run: cargo check --workspace --all-targets
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps
+      - name: cargo test --doc
+        run: cargo test --workspace --doc
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
-  # The test job already ran the suite and wrote lcov. This job checks
-  # that file. Required. A red test does not start it.
+  # The test job already ran the suite and wrote lcov. This job is the one
+  # place the gates run on that file. Required. A red test does not start it.
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -444,9 +522,9 @@ jobs:
       # Prebuilt binary — do not `cargo install` (compiles llvm-cov from crates.io).
       # The gate script still checks that cargo-llvm-cov exists. It does not
       # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-llvm-cov@0.6.14,cargo-crap@0.4.3
+          tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3
       - name: coverage (line gate)
         timeout-minutes: 15
         env:

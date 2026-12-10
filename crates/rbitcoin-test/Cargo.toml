@@ -24,7 +24,6 @@ rbitcoin-rpc = { workspace = true }
 rbitcoin-electrum = { workspace = true }
 rbitcoin-esplora = { workspace = true }
 rbitcoin-sv2 = { workspace = true }
-rbitcoin-cli = { workspace = true }
 rbitcoin-node = { workspace = true }
 rbitcoin-log = { workspace = true }
 bitcoin = { workspace = true }
@@ -35,10 +34,17 @@ template_distribution_sv2 = { workspace = true }
 
 [dev-dependencies]
 base64 = "0.23"
+rbitcoin-cli = { workspace = true }
 
 [[bin]]
 name = "journey-node"
 path = "src/bin/journey-node.rs"
+test = false
+
+# bitcoin-consensus-spec conformance harness (scripts/consensus-spec).
+[[bin]]
+name = "bcs-harness"
+path = "src/bin/bcs-harness.rs"
 test = false
 
 [[test]]

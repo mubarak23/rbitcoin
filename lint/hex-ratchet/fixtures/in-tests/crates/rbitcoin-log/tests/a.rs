@@ -1,1 +1,1 @@
-const X: u8 = 0x51;
+fn f(x: u64) -> u64 { x.wrapping_mul(0x9E37_79B9_7F4A_7C15) }

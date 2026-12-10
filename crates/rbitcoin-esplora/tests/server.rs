@@ -158,8 +158,9 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, bod
 
 /// A reader that accepts a little before each deadline keeps the no-progress
 /// timer moving but drains far below the minimum rate. The response is
-/// cancelled anyway.
-#[tokio::test]
+/// cancelled anyway. The pipe is in memory and every wait is a tokio timer,
+/// so the clock is paused and each 5 ms read pause is exact.
+#[tokio::test(start_paused = true)]
 async fn trickled_response_write_hits_the_minimum_drain_rate() {
     const BODY: usize = 16 * 1024;
     let (server, mut client) = tokio::io::duplex(128);
@@ -204,8 +205,9 @@ async fn trickled_response_write_hits_the_minimum_drain_rate() {
     );
 }
 
-/// The same trickle is served when it meets the configured minimum rate.
-#[tokio::test]
+/// The same trickle is served when it meets the configured minimum rate. The
+/// clock is paused as above.
+#[tokio::test(start_paused = true)]
 async fn trickled_response_write_survives_a_lower_minimum_rate() {
     const BODY: usize = 16 * 1024;
     let (server, mut client) = tokio::io::duplex(128);
@@ -758,6 +760,11 @@ async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, String, String) {
 }
 
 async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String) {
+    let (status, _hdrs, body) = http_post_raw(addr, path, body).await;
+    (status, body)
+}
+
+async fn http_post_raw(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -784,7 +791,7 @@ async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, String) {
         .unwrap_or("")
         .trim()
         .to_string();
-    (status, body)
+    (status, text, body)
 }
 
 #[test]
@@ -989,7 +996,10 @@ fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
         join_header_trusted: true,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     }
 }
@@ -1092,7 +1102,7 @@ async fn with_sh_join_last1_clone_visible_to_overlapping_get() {
     use rbitcoin_store::script_hash;
 
     let (_a1, spk1) = regtest_p2wpkh();
-    let (dir, q) = temp_query("join-last1-clone");
+    let (_dir, q) = temp_query("join-last1-clone");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
@@ -1137,7 +1147,6 @@ async fn with_sh_join_last1_clone_visible_to_overlapping_get() {
     let _ = release.send(());
     holder.join().expect("holder");
     overlap.join().expect("overlap");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1316,7 +1325,10 @@ fn app_with_join(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>, trusted: bool) -> 
         join_header_trusted: trusted,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     Router::new()
@@ -1458,7 +1470,7 @@ async fn tcp_internal_stats_path_is_404_without_sh_index() {
 
 #[tokio::test]
 async fn address_without_sh_index_is_503_disabled() {
-    let (dir, q) = temp_query("esplora-sh-off");
+    let (_dir, q) = temp_query("esplora-sh-off");
     q.set_sh_index_enabled(false);
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1471,7 +1483,10 @@ async fn address_without_sh_index_is_503_disabled() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     let app = Router::new()
@@ -1501,12 +1516,11 @@ async fn address_without_sh_index_is_503_disabled() {
     let (st, body) = http_post(addr, "/scripthashes/txs", b"[]").await;
     assert_eq!(st, 503, "{body}");
     assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn http_503_chain_view_moved_omits_tip_header() {
-    let (dir, q) = temp_query("http-503-moved");
+    let (_dir, q) = temp_query("http-503-moved");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let state = AppState {
@@ -1518,7 +1532,10 @@ async fn http_503_chain_view_moved_omits_tip_header() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     async fn die_tip(State(st): State<AppState>) -> &'static str {
@@ -1547,23 +1564,21 @@ async fn http_503_chain_view_moved_omits_tip_header() {
         header_value(&raw, HDR_CHAIN_TIP).is_none(),
         "503 must not stamp a fork tip"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pin_or_reject_without_asof_on_an_empty_chain() {
-    let (dir, q) = temp_query("pin-empty");
+    let (_dir, q) = temp_query("pin-empty");
     match pin_or_reject(&q, rbitcoin_query::ChainViewKind::Tip, None) {
         Ok(None) => {}
         Ok(Some(_)) => panic!("empty chain pinned a view"),
         Err(r) => panic!("status {}", r.status()),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn asof_of_a_moved_view_is_404() {
-    let (dir, q) = temp_query("asof-moved");
+    let (_dir, q) = temp_query("asof-moved");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     let hash = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
@@ -1576,7 +1591,10 @@ async fn asof_of_a_moved_view_is_404() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     async fn pin_then_move(State(st): State<AppState>, AsOf(asof): AsOf) -> Response {
@@ -1606,7 +1624,6 @@ async fn asof_of_a_moved_view_is_404() {
     .await;
     assert_eq!(st, 404, "{body}");
     assert!(!body.contains("chain view moved"), "{body}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The bulk outspends reply carries the view its slots were read on, so the
@@ -1614,7 +1631,7 @@ async fn asof_of_a_moved_view_is_404() {
 /// built.
 #[test]
 fn bulk_outspends_reply_carries_its_view() {
-    let (dir, q) = temp_query("outspends-view");
+    let (_dir, q) = temp_query("outspends-view");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let q = Arc::new(q);
@@ -1626,7 +1643,6 @@ fn bulk_outspends_reply_carries_its_view() {
         resp.extensions().get::<rbitcoin_query::ChainView>(),
         Some(&tip)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1648,7 +1664,10 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
         join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     let at = Bytes::new();
@@ -1701,8 +1720,18 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     );
     codes(
         "post_tx_package",
-        handlers::post_tx_package(State(state(0, true)), at.clone()).await,
-        handlers::post_tx_package(State(state(0, true)), over.clone()).await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            at.clone(),
+        )
+        .await,
+        handlers::post_tx_package(
+            State(state(0, true)),
+            AxumQuery(handlers::PackageQuery::default()),
+            over.clone(),
+        )
+        .await,
     );
     #[cfg(unix)]
     {
@@ -1741,7 +1770,6 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
         handlers::post_block_height_outs(State(state(slots.len(), false)), AsOf(None), slots).await;
     assert_ne!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1807,11 +1835,11 @@ fn asof_query_is_gated_to_documented_routes() {
     assert!(parse_hash32("zz".repeat(32).as_str()).is_err());
 }
 
-/// No-hub Esplora: empty mempool, flat fee estimates, POST /tx is 503.
+/// No-hub Esplora: empty mempool, no fee estimates, POST /tx is 503.
 /// Live `esplora_broadcast` always has a hub.
 #[tokio::test]
 async fn remaining_routes_fixture() {
-    let (dir, q) = temp_query("remain");
+    let (_dir, q) = temp_query("remain");
     let (header, ta) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &header, &[ta]).unwrap();
     let q = Arc::new(q);
@@ -1870,7 +1898,6 @@ async fn remaining_routes_fixture() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Reconstruct meters + no-hub empty mempool lists (HTTP JSON/raw/status ride
@@ -1882,7 +1909,7 @@ async fn block_raw_summary_status_and_mempool_routes() {
     use bitcoin::hashes::Hash;
     use bitcoin::{Block, MerkleBlock};
 
-    let (dir, q) = temp_query("p0-block");
+    let (_dir, q) = temp_query("p0-block");
     let mut prev = Fk::NULL;
     let mut parent_hash: Option<[u8; 32]> = None;
     let mut hashes = Vec::new();
@@ -2006,7 +2033,6 @@ async fn block_raw_summary_status_and_mempool_routes() {
     assert_eq!(st_json["block_height"], 0);
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Regtest P2WPKH address + scriptPubKey.
@@ -2034,7 +2060,7 @@ fn display_txid(txid: bitcoin::Txid) -> String {
 /// electrs: a start index at or past the last tx is 404, not an empty page.
 #[tokio::test]
 async fn block_txs_past_end_is_not_found() {
-    let (dir, q) = temp_query("txs-range");
+    let (_dir, q) = temp_query("txs-range");
     let (header, ta) = coinbase(0, Fk::NULL, None);
     let hash = header.hash;
     q.connect_block(Height(0), &header, &[ta]).unwrap();
@@ -2051,7 +2077,6 @@ async fn block_txs_past_end_is_not_found() {
     let (st, body) = http_get(handle.local_addr, &format!("/block/{h}/txs/1")).await;
     assert_eq!(st, 400, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Spend of `prev:vout` with the given outputs; `wit` adds a witness stack.
@@ -2106,7 +2131,7 @@ async fn assert_block_routes_not_found(addr: SocketAddr, hash: &str, reason: &st
 /// the same archive eligibility as `/txids`, including current-process reorgs.
 #[tokio::test]
 async fn block_txs_summary_rows_and_misses() {
-    let (dir, q) = temp_query("blk-txs-summary");
+    let (_dir, q) = temp_query("blk-txs-summary");
     let mut prev = Fk::NULL;
     let mut parent_hash = None;
     let mut cbs = Vec::new();
@@ -2237,23 +2262,28 @@ async fn block_txs_summary_rows_and_misses() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 struct ScriptHold {
     gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl ScriptHold {
     fn all() -> Self {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let n = rbitcoin_consensus::script_pool::worker_spawn_count();
         assert!(n >= 1, "script pool did not start");
-        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let hold = Self {
+            gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            _serial: serial,
+        };
         let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let parked = Arc::new((Mutex::new(()), std::sync::Condvar::new()));
         for _ in 0..n {
             let entered = Arc::clone(&entered);
-            let gate = Arc::clone(&gate);
+            let gate = Arc::clone(&hold.gate);
             let parked = Arc::clone(&parked);
             rbitcoin_consensus::script_pool::spawn_detached(move || {
                 {
@@ -2277,7 +2307,7 @@ impl ScriptHold {
             let (next, _timeout) = cv.wait_timeout(g, left).unwrap_or_else(|p| p.into_inner());
             g = next;
         }
-        Self { gate }
+        hold
     }
 }
 
@@ -2289,25 +2319,18 @@ impl Drop for ScriptHold {
     }
 }
 
-/// A template at 4 KiB keeps `cache-control: no-store` and does not encode
-/// until a script worker is free.
+/// A heavy JSON reply at 4 KiB does not encode until a script worker is free.
 #[test]
-fn heavy_template_encode_waits_for_a_script_worker() {
+fn heavy_json_reply_encode_waits_for_a_script_worker() {
     use std::future::Future;
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread;
 
     let chars = rbitcoin_electrum::JSON_CPU_MIN - 2;
-    let body = Arc::new(Value::String("a".repeat(chars)));
+    let body = Value::String("a".repeat(chars));
     assert!(rbitcoin_electrum::json_is_cpu_heavy(&body));
     let hold = ScriptHold::all();
-    let resp = handlers::gbt_json(&body);
-    let cc = resp
-        .headers()
-        .get(axum::http::header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert_eq!(cc, "no-store");
+    let resp = json_reply_here(body.clone());
 
     struct Unpark(thread::Thread);
     impl Wake for Unpark {
@@ -2320,7 +2343,7 @@ fn heavy_template_encode_waits_for_a_script_worker() {
     let mut pending = Box::pin(ensure_json(resp));
     assert!(
         matches!(pending.as_mut().poll(&mut cx), Poll::Pending),
-        "a template at 4 KiB encoded while script workers were held"
+        "a heavy reply at 4 KiB encoded while script workers were held"
     );
     drop(hold);
     let start = Instant::now();
@@ -2337,14 +2360,14 @@ fn heavy_template_encode_waits_for_a_script_worker() {
     let mut body_fut = Box::pin(axum::body::to_bytes(ready.into_body(), usize::MAX));
     let bytes = loop {
         match body_fut.as_mut().poll(&mut cx) {
-            Poll::Ready(bytes) => break bytes.expect("template body"),
+            Poll::Ready(bytes) => break bytes.expect("heavy json body"),
             Poll::Pending => {
                 assert!(start.elapsed() < Duration::from_secs(2));
                 thread::park_timeout(Duration::from_millis(10));
             }
         }
     };
-    assert_eq!(bytes.as_ref(), serde_json::to_vec(body.as_ref()).unwrap());
+    assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
 }
 
 fn queued_join() -> InflightJoin {
@@ -2391,7 +2414,7 @@ fn a_waiter_that_locks_first_wakes_when_the_flag_is_stored() {
 /// Releasing it lets the handler finish. The route uses `spawn_join`.
 #[tokio::test]
 async fn esplora_blocks_waits_on_the_store_budget() {
-    let (dir, q) = temp_query("esplora-budget");
+    let (_dir, q) = temp_query("esplora-budget");
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
@@ -2416,7 +2439,6 @@ async fn esplora_blocks_waits_on_the_store_budget() {
         .expect("join");
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Esplora reads count against Esplora's ceiling of the store budget. With
@@ -2426,7 +2448,7 @@ async fn esplora_blocks_waits_on_the_store_budget() {
 /// permit is free.
 #[tokio::test]
 async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
-    let (dir, q) = temp_query("esplora-share");
+    let (_dir, q) = temp_query("esplora-share");
     q.set_api_read_budget(2);
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
@@ -2455,7 +2477,6 @@ async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
         .expect("join");
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core `getblocktemplate` reuse: on the same tip, a template at least 5 s
@@ -2468,7 +2489,6 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
     let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[cb0]).unwrap();
-    let tip = q.header_at_height(Height(0)).unwrap().unwrap().1.hash;
     let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q)).unwrap();
     let calls = Arc::new(AtomicU64::new(0));
     let calls_fn = Arc::clone(&calls);
@@ -2484,28 +2504,29 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
             Ok(json!({"height": 1}))
         }))),
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
-    let updates = mp.template_updates();
-    mp.note_template_update();
-    *st.gbt_cache.lock().unwrap() = Some(GbtCache {
-        at: std::time::Instant::now() - Duration::from_secs(6),
-        tip,
-        updates,
-        body: Arc::new(json!({"height": 1})),
-    });
+    let gbt_cache = Arc::clone(&st.gbt_cache);
     let app = Router::new()
         .route("/block-template", get(handlers::block_template))
         .with_state(st);
     let (status, body) = oneshot_http(&app, get_with_client("/block-template", "c1")).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    mp.note_template_update();
+    gbt_cache.lock().unwrap().as_mut().expect("seeded cache").at =
+        std::time::Instant::now() - Duration::from_secs(6);
+    let (status, body) = oneshot_http(&app, get_with_client("/block-template", "c1")).await;
+    assert_eq!(status, 200, "{body}");
     assert_eq!(
         calls.load(Ordering::Relaxed),
-        1,
+        2,
         "a 6 s old template after a pool change"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The 15s cache mutex is not held while `template_prev` waits on connect.
@@ -2551,7 +2572,10 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
             Ok(json!({"height": 1}))
         }))),
         gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(tokio::sync::Mutex::new(())),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
     };
     let cache = Arc::clone(&st.gbt_cache);
@@ -2573,7 +2597,422 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
     assert_eq!(response.status(), 200);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     holder.join().unwrap();
-    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+/// A heavy (`>= 4 KiB`) `/block-template` encodes on `rbtc-scripts-*` once on
+/// the miss and caches the encoded bytes so subsequent cache hits do not wait
+/// on script workers or re-serialize per request.
+#[tokio::test]
+async fn block_template_caches_encoded_bytes_without_reencoding_on_hit() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-bytes-hit").expect("dir");
+    let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let pad = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN);
+    let pad_first = pad.clone();
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_fn = Arc::clone(&calls);
+    let st = AppState {
+        query: q,
+        network: Network::Regtest,
+        mempool: None,
+        max_body: 1 << 20,
+        sh_join: Arc::new(Mutex::new(JoinCache::default())),
+        join_header_trusted: false,
+        block_template: Some(BlockTemplateFn(Arc::new(move || {
+            calls_fn.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({"height": 1, "pad": pad_first}))
+        }))),
+        gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
+        send_stall: Duration::from_secs(120),
+    };
+
+    let hold = ScriptHold::all();
+    let first = {
+        let st = st.clone();
+        tokio::spawn(async move { handlers::block_template(State(st)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !first.is_finished(),
+        "first heavy /block-template encoded while script workers were held"
+    );
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first /block-template finishes")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body1 = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+
+    let hold_again = ScriptHold::all();
+    let hit = tokio::time::timeout(
+        Duration::from_millis(300),
+        handlers::block_template(State(st.clone())),
+    )
+    .await
+    .expect(
+        "cached /block-template hit must serve pre-encoded bytes without waiting on script workers",
+    );
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert_eq!(
+        hit.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body2 = axum::body::to_bytes(hit.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body2, body1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(hold_again);
+
+    block_template_reserves_budget_before_encoding(&st.query, &pad).await;
+    block_template_timeout_shares_503_with_concurrent_waiters(&st.query, &pad).await;
+    block_template_cancel_during_run_cpu_keeps_holds(&st.query, &pad).await;
+    block_template_publish_unpinned_when_waiter_queued(&st.query, &pad).await;
+    block_template_cache_age_starts_at_selection(&st.query, &pad).await;
+}
+
+fn gbt_test_state(
+    q: &Arc<Query>,
+    budget: usize,
+    wait: Duration,
+    f: impl Fn() -> Result<serde_json::Value, String> + Send + Sync + 'static,
+) -> AppState {
+    AppState {
+        query: Arc::clone(q),
+        network: Network::Regtest,
+        mempool: None,
+        max_body: 1 << 20,
+        sh_join: Arc::new(Mutex::new(JoinCache::default())),
+        join_header_trusted: false,
+        block_template: Some(BlockTemplateFn(Arc::new(f))),
+        gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::with_wait(budget, wait),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
+        send_stall: Duration::from_secs(120),
+    }
+}
+
+async fn block_template_reserves_budget_before_encoding(q: &Arc<Query>, pad: &str) {
+    let val = json!({"height": 1, "pad": pad});
+    let exact = serde_json::to_vec(&val).unwrap().len();
+    assert_eq!(handlers::json_encoded_len_bound(&val), exact);
+    let pad_owned = pad.to_string();
+    let st = gbt_test_state(q, exact, Duration::from_millis(60), move || {
+        Ok(json!({"height": 1, "pad": pad_owned}))
+    });
+    let blocker = st.reply_bytes.try_take(exact).expect("fill budget");
+    let hold = ScriptHold::all();
+    let resp = tokio::time::timeout(
+        Duration::from_millis(500),
+        handlers::block_template(State(st.clone())),
+    )
+    .await
+    .expect("503 on exhausted budget must not wait for script workers to encode");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), b"reply budget exceeded");
+    drop(hold);
+    drop(blocker);
+    assert_eq!(st.reply_bytes.available(), exact);
+}
+
+async fn block_template_timeout_shares_503_with_concurrent_waiters(q: &Arc<Query>, pad: &str) {
+    const WAIT: Duration = Duration::from_secs(10);
+    let val = json!({"height": 1, "pad": pad});
+    let exact = serde_json::to_vec(&val).unwrap().len();
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_fn = Arc::clone(&calls);
+    let pad_owned = pad.to_string();
+    tokio::time::pause();
+    let _resume = ResumeTime;
+    let st = gbt_test_state(q, exact, WAIT, move || {
+        calls_fn.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"height": 1, "pad": pad_owned}))
+    });
+    let blocker = st.reply_bytes.try_take(exact).expect("fill budget");
+    let started = tokio::time::Instant::now();
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let st = st.clone();
+            tokio::spawn(async move { handlers::block_template(State(st)).await })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let ready = st.reply_bytes.wait_count() == 1 && st.gbt_build.followers_joined() == 2;
+        #[cfg(not(debug_assertions))]
+        let ready = calls.load(Ordering::SeqCst) == 1;
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "gbt waiters did not coalesce");
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+    for w in waiters {
+        let resp = w.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"reply budget exceeded");
+    }
+    assert!(
+        started.elapsed() < WAIT + Duration::from_secs(5),
+        "concurrent gbt misses must share one budget timeout"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "shared refusal must not repeat template selection"
+    );
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(st.reply_bytes.wait_count(), 1);
+        assert_eq!(st.gbt_build.followers_joined(), 2);
+    }
+
+    // Later callers retry with a fresh build once budget frees, and hits stay cached.
+    drop(blocker);
+    let ok = handlers::block_template(State(st.clone())).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    drop(ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let hit = handlers::block_template(State(st.clone())).await;
+    assert_eq!(hit.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+async fn block_template_cancel_during_run_cpu_keeps_holds(q: &Arc<Query>, pad: &str) {
+    let val = json!({"height": 1, "pad": pad});
+    let exact = serde_json::to_vec(&val).unwrap().len();
+    let budget = exact * 2;
+    let pad_owned = pad.to_string();
+    let st = gbt_test_state(q, budget, Duration::from_secs(5), move || {
+        Ok(json!({"height": 1, "pad": pad_owned}))
+    });
+    let hold = ScriptHold::all();
+    let task = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::block_template(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() == budget {
+        assert!(Instant::now() < deadline, "gbt never took budget");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        st.reply_bytes.available(),
+        budget - exact,
+        "cancelling heavy /block-template mid-run_cpu must keep ReplyBytes held"
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        st.gbt_build.in_flight(),
+        "cancelling heavy /block-template mid-run_cpu must keep gbt_build held"
+    );
+    drop(hold);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let released = st.reply_bytes.available() == budget && !st.gbt_build.in_flight();
+        #[cfg(not(debug_assertions))]
+        let released = st.reply_bytes.available() == budget;
+        if released {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached /block-template encode never released holds"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn block_template_publish_unpinned_when_waiter_queued(q: &Arc<Query>, pad: &str) {
+    let val = json!({"height": 1, "pad": pad});
+    let exact = serde_json::to_vec(&val).unwrap().len();
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_fn = Arc::clone(&calls);
+    let pad_owned = pad.to_string();
+    let st = gbt_test_state(q, exact, Duration::from_secs(5), move || {
+        calls_fn.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"height": 1, "pad": pad_owned}))
+    });
+    let hold = ScriptHold::all();
+    let build = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::block_template(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "gbt never took full budget");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let follower = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::block_template(State(st)).await }
+    });
+    let waiter = tokio::spawn({
+        let rb = st.reply_bytes.clone();
+        async move { rb.body(vec![0u8; 64]).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let ready = st.reply_bytes.wait_count() == 1 && st.gbt_build.followers_joined() == 1;
+        #[cfg(not(debug_assertions))]
+        let ready = true;
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "waiter/follower never queued");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    #[cfg(not(debug_assertions))]
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), build)
+        .await
+        .expect("gbt finishes")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let follower_resp = tokio::time::timeout(Duration::from_secs(5), follower)
+        .await
+        .expect("joined follower receives leader's reply directly even when published unpinned")
+        .unwrap();
+    assert_eq!(follower_resp.status(), StatusCode::OK);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "joined follower must not rebuild an unpinned template"
+    );
+    drop(follower_resp);
+    let body = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("queued waiter must wake once gbt responses drop")
+        .unwrap();
+    assert!(
+        body.is_some(),
+        "gbt cache published while waiter was queued must stay unpinned"
+    );
+}
+
+async fn block_template_cache_age_starts_at_selection(q: &Arc<Query>, pad: &str) {
+    let pad_owned = pad.to_string();
+    let selected = Arc::new(AtomicU64::new(0));
+    let selected_fn = Arc::clone(&selected);
+    let st = gbt_test_state(q, ESPLORA_REPLY_BYTES, Duration::from_secs(5), move || {
+        let v = json!({"height": 1, "pad": pad_owned});
+        selected_fn.fetch_add(1, Ordering::SeqCst);
+        Ok(v)
+    });
+    let hold = ScriptHold::all();
+    let build = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::block_template(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while selected.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "selection never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let before_publish = Instant::now();
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), build)
+        .await
+        .expect("gbt finishes")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cached_at = st
+        .gbt_cache
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("gbt cached")
+        .at;
+    assert!(
+        cached_at < before_publish,
+        "GbtCache.at must record selection completion, not post-encode publication"
+    );
+}
+
+#[test]
+fn json_encoded_len_bound_never_underestimates_and_matches_templates() {
+    let samples = [
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(0u64),
+        json!(1u64),
+        json!(u64::MAX),
+        json!(-1i64),
+        json!(i64::MIN),
+        json!(0.0f64),
+        json!(-1.7976931348623157e308f64),
+        json!(""),
+        json!("plain ascii hex 0123456789abcdef"),
+        json!("quote\"backslash\\ctrl\n\t\u{0000}\u{001f}utf8-é-🚀"),
+        json!([]),
+        json!([1, "two", null, true, false, -42, 3.5]),
+        json!({}),
+        json!({"a\"b": "\u{0001}", "nested": [1, {"k": "v"}]}),
+    ];
+    for v in &samples {
+        let actual = serde_json::to_vec(v).unwrap().len();
+        let bound = handlers::json_encoded_len_bound(v);
+        assert!(bound >= actual, "bound {bound} < actual {actual} for {v:?}");
+    }
+    let gbt = json!({
+        "version": 536870912,
+        "previousblockhash": "0".repeat(64),
+        "transactions": [
+            {"data": "aa".repeat(120), "txid": "1".repeat(64), "hash": "2".repeat(64), "depends": [], "fee": 1200, "sigops": 4, "weight": 888}
+        ],
+        "coinbasevalue": 5000001200u64,
+        "bits": "207fffff",
+        "height": 101,
+        "mintime": 1700000000u64,
+        "curtime": 1700000600u64,
+        "mutable": ["time", "transactions", "prevblock"]
+    });
+    assert_eq!(
+        handlers::json_encoded_len_bound(&gbt),
+        serde_json::to_vec(&gbt).unwrap().len(),
+        "typical GBT JSON bound must match encoded byte length exactly"
+    );
 }
 
 /// A POST keeps its upload permit until it is answered, not just while
@@ -2718,14 +3157,13 @@ async fn body_read_before_admission_keeps_the_size_limit() {
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
         MAX + 1
     );
+    // Unread request bytes at close make the kernel send RST, and the client
+    // reads ECONNRESET instead of the answer. So the client sends no byte
+    // the server stops before: no declared body, and a chunk that ends at
+    // the byte past the limit.
     let reply = post_raw(addr, &declared, b"").await;
-    assert!(
-        reply.starts_with("HTTP/1.1 413"),
-        "declared, unsent: {reply}"
-    );
-    let reply = post_raw(addr, &declared, &[b'0'; MAX + 1]).await;
-    assert!(reply.starts_with("HTTP/1.1 413"), "declared, sent: {reply}");
-    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", MAX + 1, "0".repeat(MAX + 1));
+    assert!(reply.starts_with("HTTP/1.1 413"), "declared: {reply}");
+    let chunk = format!("{:x}\r\n{}", MAX + 1, "0".repeat(MAX + 1));
     let reply = post_raw(
         addr,
         "POST /tx HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -2744,6 +3182,1317 @@ async fn body_read_before_admission_keeps_the_size_limit() {
     handle.shutdown().await;
 }
 
+fn spend_mempool_cb(cb: bitcoin::Txid, fee: u64, tag: u8) -> bitcoin::Transaction {
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint { txid: cb, vout: 0 },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - fee),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
+        }],
+    }
+}
+
+fn regtest_mempool_pad(
+    label: &str,
+    n_cb: u32,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    Arc<Query>,
+    Arc<rbitcoin_net::MempoolHub>,
+    Vec<bitcoin::Txid>,
+) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    rbitcoin_query::accept_and_connect_block(
+        &q,
+        &params,
+        Height::GENESIS,
+        &genesis,
+        rbitcoin_consensus::Milestone::NONE,
+    )
+    .unwrap();
+    let (_tip, _time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        100 + n_cb,
+        n_cb,
+    );
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    (dir, q, hub, cbs)
+}
+
+/// `GET /mempool/txids` returns the exact live txid array without calling
+/// `list_live_meta`, updates when `mempool_sequence` advances (admit, replace,
+/// block removal), and returns `[]` once the pool empties.
+#[tokio::test]
+async fn mempool_txids_serves_live_set_without_list_live_meta_and_tracks_sequence() {
+    let (dir, q, hub, cbs) = regtest_mempool_pad("mempool-txids-seq", 3);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+
+    let (st, raw, body) = http_get_raw(addr, "/mempool/txids").await;
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        raw.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{raw}"
+    );
+    assert_eq!(body, "[]");
+
+    let tx0 = spend_mempool_cb(cbs[0], 1_000, 1);
+    let tx1 = spend_mempool_cb(cbs[1], 1_000, 2);
+    let tx2 = spend_mempool_cb(cbs[2], 1_000, 3);
+    hub.admit(&tx0).expect("admit tx0");
+    hub.admit(&tx1).expect("admit tx1");
+    let id0 = tx0.compute_txid().to_string();
+    let id1 = tx1.compute_txid().to_string();
+    let id2 = tx2.compute_txid().to_string();
+
+    hub.meter_list_live_meta.store(0, Ordering::Relaxed);
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        tasks.push(tokio::spawn(async move {
+            http_get(addr, "/mempool/txids").await
+        }));
+    }
+    let expect_two: std::collections::HashSet<String> = [id0.clone(), id1.clone()].into();
+    for t in tasks {
+        let (st, body) = t.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let got: Vec<String> = serde_json::from_str(&body).unwrap();
+        assert_eq!(got.len(), 2, "{body}");
+        let set: std::collections::HashSet<String> = got.into_iter().collect();
+        assert_eq!(set, expect_two, "{body}");
+    }
+    assert_eq!(
+        hub.meter_list_live_meta.load(Ordering::Relaxed),
+        0,
+        "/mempool/txids must not scan live fee/weight metadata via list_live_meta"
+    );
+
+    hub.admit(&tx2).expect("admit tx2");
+    let (st, body) = http_get(addr, "/mempool/txids").await;
+    assert_eq!(st, 200, "{body}");
+    let got: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(&body)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        got,
+        [id0.clone(), id1.clone(), id2.clone()].into(),
+        "new tx advances mempool_sequence and invalidates cached txids"
+    );
+
+    let tx0_rbf = spend_mempool_cb(cbs[0], 5_000, 4);
+    hub.admit(&tx0_rbf).expect("rbf tx0");
+    let id0_rbf = tx0_rbf.compute_txid().to_string();
+    let (st, body) = http_get(addr, "/mempool/txids").await;
+    assert_eq!(st, 200, "{body}");
+    let got: std::collections::HashSet<String> = serde_json::from_str::<Vec<String>>(&body)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        got,
+        [id0_rbf.clone(), id1.clone(), id2.clone()].into(),
+        "RBF replacement advances mempool_sequence"
+    );
+
+    hub.remove_for_block(&[
+        tx0_rbf.compute_txid(),
+        tx1.compute_txid(),
+        tx2.compute_txid(),
+    ]);
+    let (st, body) = http_get(addr, "/mempool/txids").await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, "[]", "emptying the mempool clears cached txids");
+
+    handle.shutdown().await;
+
+    mempool_txids_singleflight_and_budget_scenarios(&q, &hub, &cbs).await;
+    mempool_txids_heavy_encode_uses_script_workers_once(&q, &hub, &cbs).await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn mempool_txids_state(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    budget: usize,
+    wait: Duration,
+) -> AppState {
+    AppState {
+        query: Arc::clone(q),
+        network: Network::Regtest,
+        mempool: Some(Arc::clone(hub)),
+        max_body: 1 << 20,
+        sh_join: Arc::new(Mutex::new(JoinCache::default())),
+        join_header_trusted: false,
+        block_template: None,
+        gbt_cache: Arc::new(Mutex::new(None)),
+        gbt_build: Arc::new(GbtFlight::default()),
+        reply_bytes: ReplyBytes::with_wait(budget, wait),
+        mempool_txids_cache: Arc::new(Mutex::new(None)),
+        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
+        send_stall: Duration::from_secs(120),
+    }
+}
+
+async fn mempool_txids_singleflight_and_budget_scenarios(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    cbs: &[bitcoin::Txid],
+) {
+    let tx0 = spend_mempool_cb(cbs[0], 1_000, 10);
+    let tx1 = spend_mempool_cb(cbs[1], 1_000, 11);
+    let tx2 = spend_mempool_cb(cbs[2], 1_000, 12);
+    hub.admit(&tx0).expect("admit tx0");
+    hub.admit(&tx1).expect("admit tx1");
+    let two_len = handlers::encoded_txids_len(2);
+    assert_eq!(two_len, 135);
+    assert_eq!(handlers::encoded_txids_len(3), 202);
+
+    mempool_txids_singleflight_coalesces(q, hub, two_len).await;
+    mempool_txids_timeout_broadcasts_503(q, hub).await;
+    mempool_txids_newer_seq_follower_retries_after_refusal(q, hub, &tx1).await;
+    #[cfg(debug_assertions)]
+    mempool_txids_follower_recovers_after_leader_abort(q, hub).await;
+    mempool_txids_growth_past_permit_checks_budget_before_collect(q, hub, &tx2).await;
+    reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(q, hub).await;
+    mempool_txids_slow_reader_caps_churn_and_shares_oversized(q, hub, &tx0, &tx1, &tx2).await;
+    mempool_txids_older_sequence_preserves_newer_cache(q, hub, &tx0, &tx1).await;
+}
+
+async fn reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+) {
+    const BUDGET: usize = 200;
+    let gbt_fn = BlockTemplateFn(Arc::new(|| Ok(json!({"height": 1, "pad": "x".repeat(80)}))));
+    let mut st = mempool_txids_state(q, hub, BUDGET, Duration::from_secs(5));
+    st.block_template = Some(gbt_fn.clone());
+
+    // Populate /mempool/txids (135 B) and finish reading it so the cache is idle.
+    let resp = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    assert_eq!(st.reply_bytes.available(), BUDGET - 135);
+
+    // /block-template (~102 B) needs more than the remaining 65 B; unpinning
+    // the idle /mempool/txids cache frees its share immediately.
+    let gbt = handlers::block_template(State(st.clone())).await;
+    assert_eq!(gbt.status(), StatusCode::OK);
+    drop(gbt);
+    assert!(st.reply_bytes.available() < 135);
+
+    // Next /mempool/txids unpins the idle /block-template cache and stays active.
+    let active_txids = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(active_txids.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.available(), BUDGET - 135);
+    #[cfg(debug_assertions)]
+    let builds_before = st.mempool_txids_flight.builds();
+
+    // /block-template unpins /mempool/txids's strong pin, then waits because
+    // `active_txids` still owns the bytes.
+    let gbt_wait = {
+        let st = st.clone();
+        tokio::spawn(async move { handlers::block_template(State(st)).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "gbt never waited on ReplyBytes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // While unpinned and active, another /mempool/txids at the same sequence
+    // still hits the Weak fallback without rebuilding or waiting.
+    let weak_hit = tokio::time::timeout(
+        Duration::from_millis(300),
+        handlers::mempool_txids(State(st.clone())),
+    )
+    .await
+    .expect("weak cache hit must not wait");
+    assert_eq!(weak_hit.status(), StatusCode::OK);
+    #[cfg(debug_assertions)]
+    assert_eq!(st.mempool_txids_flight.builds(), builds_before);
+
+    drop(active_txids);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !gbt_wait.is_finished(),
+        "gbt woke while weak_hit still held the shared snapshot"
+    );
+    drop(weak_hit);
+    let gbt = tokio::time::timeout(Duration::from_secs(5), gbt_wait)
+        .await
+        .expect("gbt wakes once last active reader drops")
+        .unwrap();
+    assert_eq!(gbt.status(), StatusCode::OK);
+    drop(gbt);
+
+    // /block-template answers 503 when ReplyBytes stays spent past its wait.
+    let mut st_full = mempool_txids_state(q, hub, BUDGET, Duration::from_millis(60));
+    st_full.block_template = Some(gbt_fn);
+    let blocker = st_full.reply_bytes.try_take(150).expect("hold budget");
+    let refused = handlers::block_template(State(st_full.clone())).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), b"reply budget exceeded");
+    drop(blocker);
+    assert_eq!(st_full.reply_bytes.available(), BUDGET);
+}
+
+async fn mempool_txids_singleflight_coalesces(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    two_len: usize,
+) {
+    const BUDGET: usize = 200;
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
+    let st = mempool_txids_state(q, hub, BUDGET, Duration::from_secs(5));
+    let blocker = st.reply_bytes.try_take(100).expect("hold budget");
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let st = st.clone();
+            tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "leader never waited on budget");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            hub.meter_live_txids_collect.load(Ordering::Relaxed),
+            0,
+            "no txid collection before reply budget is granted"
+        );
+        assert_eq!(
+            st.mempool_txids_flight.builds(),
+            0,
+            "no mempool scan before reply budget is granted"
+        );
+    }
+    drop(blocker);
+    let mut responses = Vec::new();
+    for t in tasks {
+        let resp = tokio::time::timeout(Duration::from_secs(5), t)
+            .await
+            .expect("coalesced response")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        responses.push(resp);
+    }
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        st.mempool_txids_flight.builds(),
+        1,
+        "concurrent misses share one build"
+    );
+    assert_eq!(
+        st.reply_bytes.available(),
+        BUDGET - two_len,
+        "four live responses plus cache charge one backing buffer"
+    );
+    for resp in responses {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), two_len);
+    }
+}
+
+struct ResumeTime;
+
+impl Drop for ResumeTime {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+
+async fn mempool_txids_timeout_broadcasts_503(q: &Arc<Query>, hub: &Arc<rbitcoin_net::MempoolHub>) {
+    const BUDGET: usize = 200;
+    const WAIT: Duration = Duration::from_secs(10);
+    tokio::time::pause();
+    let _resume = ResumeTime;
+    let st_timeout = mempool_txids_state(q, hub, BUDGET, WAIT);
+    let blocker = st_timeout.reply_bytes.try_take(100).expect("hold budget");
+    let started = tokio::time::Instant::now();
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let st = st_timeout.clone();
+            tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let ready = st_timeout.reply_bytes.wait_count() == 1
+            && st_timeout.mempool_txids_flight.followers_joined() == 2;
+        #[cfg(not(debug_assertions))]
+        let ready = st_timeout.reply_bytes.available() == 0;
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "waiters did not coalesce");
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+    for w in waiters {
+        let resp = w.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"reply budget exceeded");
+    }
+    assert!(
+        started.elapsed() < WAIT + Duration::from_secs(5),
+        "waiters must share one budget timeout instead of timing out serially"
+    );
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(st_timeout.reply_bytes.wait_count(), 1);
+        assert_eq!(st_timeout.mempool_txids_flight.followers_joined(), 2);
+        assert_eq!(st_timeout.mempool_txids_flight.builds(), 0);
+    }
+    drop(blocker);
+    assert_eq!(st_timeout.reply_bytes.available(), BUDGET);
+}
+
+async fn mempool_txids_newer_seq_follower_retries_after_refusal(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx1: &bitcoin::Transaction,
+) {
+    const BUDGET: usize = 200;
+    const WAIT: Duration = Duration::from_secs(10);
+    tokio::time::pause();
+    let _resume = ResumeTime;
+    let st = mempool_txids_state(q, hub, BUDGET, WAIT);
+    let blocker = st.reply_bytes.try_take(100).expect("hold 100");
+    let leader = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let queued = st.reply_bytes.wait_count() == 1;
+        #[cfg(not(debug_assertions))]
+        let queued = st.reply_bytes.available() == 0;
+        if queued {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never queued for 135 B");
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    // Pool shrinks from 2 txs (135 B) to 1 tx (68 B <= 100 B free).
+    hub.remove_for_block(&[tx1.compute_txid()]);
+    let follower = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let joined = st.mempool_txids_flight.followers_joined() == 1;
+        #[cfg(not(debug_assertions))]
+        let joined = true;
+        if joined {
+            break;
+        }
+        assert!(Instant::now() < deadline, "follower never joined flight");
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(WAIT + Duration::from_millis(1)).await;
+    let leader_resp = leader.await.unwrap();
+    assert_eq!(leader_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let follower_resp = follower.await.unwrap();
+    assert_eq!(
+        follower_resp.status(),
+        StatusCode::OK,
+        "follower with newer sequence whose smaller reply fits must retry after refusal"
+    );
+    let body = axum::body::to_bytes(follower_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), handlers::encoded_txids_len(1));
+    drop(body);
+    drop(blocker);
+    hub.admit(tx1).expect("restore tx1");
+}
+
+#[cfg(debug_assertions)]
+async fn mempool_txids_follower_recovers_after_leader_abort(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+) {
+    const BUDGET: usize = 200;
+    let st_cancel = mempool_txids_state(q, hub, BUDGET, Duration::from_secs(5));
+    let blocker = st_cancel.reply_bytes.try_take(100).expect("hold budget");
+    let leader = {
+        let st = st_cancel.clone();
+        tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st_cancel.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "leader never queued");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let follower = {
+        let st = st_cancel.clone();
+        tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st_cancel.mempool_txids_flight.followers_joined() < 1 {
+        assert!(Instant::now() < deadline, "follower never joined flight");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    leader.abort();
+    let _ = leader.await;
+    drop(blocker);
+    let resp = tokio::time::timeout(Duration::from_secs(5), follower)
+        .await
+        .expect("follower recovers after leader abort")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+}
+
+async fn mempool_txids_growth_refusal_waits_for_second_acquisition(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx2: &bitcoin::Transaction,
+) {
+    // Pool has 2 txs (135 B). Leader queues for 135 B, pool grows to 3 txs (202 B)
+    // before the 135 B permit is granted, then try_live_txids_and_sequence rejects
+    // and adjust queues a second wait (for 200 B) that times out with 503 and
+    // zero txid collections.
+    const TIGHT: usize = 200;
+    const WAIT: Duration = Duration::from_secs(10);
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
+    tokio::time::pause();
+    let _resume = ResumeTime;
+    let st = mempool_txids_state(q, hub, TIGHT, WAIT);
+    let blocker_keep = st.reply_bytes.try_take(65).expect("hold 65");
+    let blocker_drop = st.reply_bytes.try_take(35).expect("hold 35");
+    let leader = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let first_wait = st.reply_bytes.wait_count() == 1;
+        #[cfg(not(debug_assertions))]
+        let first_wait = st.reply_bytes.available() == 0;
+        if first_wait {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never waited for 135 B");
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    // Consume half the single budget deadline during wait 1, then admit tx2 and
+    // release blocker_drop; adjust enters wait 2 and must time out after only
+    // the remaining half of that same deadline.
+    tokio::time::advance(WAIT / 2).await;
+    hub.admit(tx2).expect("admit tx2 during budget wait");
+    drop(blocker_drop);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let second_wait = st.reply_bytes.wait_count() == 2;
+        #[cfg(not(debug_assertions))]
+        let second_wait = st.reply_bytes.available() == 0;
+        if second_wait {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "adjust never entered second budget wait after pool growth"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(WAIT / 2 + Duration::from_millis(1)).await;
+    let resp = leader.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(st.reply_bytes.wait_count(), 2);
+        assert_eq!(
+            hub.meter_live_txids_collect.load(Ordering::Relaxed),
+            0,
+            "growth refusal must not collect txid vector before budget adjustment"
+        );
+        assert_eq!(st.mempool_txids_flight.builds(), 0);
+    }
+    drop(blocker_keep);
+    assert_eq!(st.reply_bytes.available(), TIGHT);
+}
+
+async fn mempool_txids_growth_past_permit_checks_budget_before_collect(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx2: &bitcoin::Transaction,
+) {
+    mempool_txids_growth_refusal_waits_for_second_acquisition(q, hub, tx2).await;
+
+    // When room exists, growing the permit after try_live_txids_and_sequence
+    // rejects retries the scan and serves the grown 3-tx snapshot.
+    hub.remove_for_block(&[tx2.compute_txid()]);
+    #[cfg(debug_assertions)]
+    hub.meter_live_txids_collect.store(0, Ordering::Relaxed);
+    const ROOMY: usize = 300;
+    let st_grow = mempool_txids_state(q, hub, ROOMY, Duration::from_secs(5));
+    let blocker = st_grow.reply_bytes.try_take(200).expect("hold 200");
+    let leader = tokio::spawn({
+        let st = st_grow.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st_grow.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "leader never waited for 135 B");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    hub.admit(tx2).expect("admit tx2 before permit release");
+    drop(blocker);
+    let resp = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("grown response")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        hub.meter_live_txids_collect.load(Ordering::Relaxed),
+        1,
+        "successful growth retry must collect txid vector exactly once"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), handlers::encoded_txids_len(3));
+    drop(body);
+    hub.remove_for_block(&[tx2.compute_txid()]);
+}
+
+async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx0: &bitcoin::Transaction,
+    tx1: &bitcoin::Transaction,
+    tx2: &bitcoin::Transaction,
+) {
+    const BUDGET: usize = 200;
+    let two_len = handlers::encoded_txids_len(2);
+    let st_slow = mempool_txids_state(q, hub, BUDGET, Duration::from_millis(120));
+    let app = Router::new()
+        .route("/mempool/txids", get(handlers::mempool_txids))
+        .with_state(st_slow.clone());
+    let (server_io, mut slow_client) = tokio::io::duplex(64);
+    let slow_task = tokio::spawn(serve_http_connection(
+        server_io,
+        app.clone(),
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        16 * 1024,
+    ));
+    slow_client
+        .write_all(b"GET /mempool/txids HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st_slow.reply_bytes.available() != BUDGET - two_len {
+        assert!(
+            Instant::now() < deadline,
+            "slow reader never took snapshot share (avail={})",
+            st_slow.reply_bytes.available()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (status, same_seq_body) = oneshot_http(
+        &app,
+        axum::http::Request::get("/mempool/txids")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "same-seq hit shares slow reader's snapshot");
+    assert_eq!(same_seq_body.len(), two_len);
+    #[cfg(debug_assertions)]
+    assert_eq!(st_slow.mempool_txids_flight.builds(), 1);
+
+    // Advance mempool_sequence while the slow reader still holds the old snapshot.
+    hub.admit(tx2).expect("admit tx2 for churn");
+    #[cfg(debug_assertions)]
+    let collects_before = hub.meter_live_txids_collect.load(Ordering::Relaxed);
+    let (status, churn_body) = oneshot_http(
+        &app,
+        axum::http::Request::get("/mempool/txids")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "churn must not stack a second snapshot past ReplyBytes: {churn_body}"
+    );
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            hub.meter_live_txids_collect.load(Ordering::Relaxed),
+            collects_before,
+            "refused churn request must not collect txid vector"
+        );
+        assert_eq!(
+            st_slow.mempool_txids_flight.builds(),
+            1,
+            "refused churn request must not scan or allocate"
+        );
+    }
+
+    // Closing the stalled reader returns its snapshot's share to ReplyBytes.
+    drop(slow_client);
+    tokio::time::timeout(Duration::from_secs(5), slow_task)
+        .await
+        .expect("slow reader task exits")
+        .unwrap();
+    assert_eq!(st_slow.reply_bytes.available(), BUDGET);
+
+    mempool_txids_oversized_and_empty_cache_release(&st_slow, hub, tx0, tx1, tx2, BUDGET).await;
+}
+
+async fn mempool_txids_oversized_and_empty_cache_release(
+    st: &AppState,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx0: &bitcoin::Transaction,
+    tx1: &bitcoin::Transaction,
+    tx2: &bitcoin::Transaction,
+    budget: usize,
+) {
+    let three_len = handlers::encoded_txids_len(3);
+    // The 3-tx snapshot (202 B > 200 B budget) takes the whole budget and still
+    // serves 200 OK; a concurrent same-seq hit also succeeds while held.
+    let held_oversized = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(held_oversized.status(), StatusCode::OK);
+    assert_eq!(st.reply_bytes.available(), 0);
+    let concurrent_oversized = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(
+        concurrent_oversized.status(),
+        StatusCode::OK,
+        "same-seq hit on oversized snapshot shares backing buffer at 0 extra cost"
+    );
+    let bytes = axum::body::to_bytes(concurrent_oversized.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), three_len);
+    drop(bytes);
+    drop(held_oversized);
+
+    // Emptying the mempool clears the stale cached snapshot and returns all bytes.
+    hub.remove_for_block(&[tx0.compute_txid(), tx1.compute_txid(), tx2.compute_txid()]);
+    let empty = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(empty.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), b"[]");
+    assert_eq!(
+        st.reply_bytes.available(),
+        budget,
+        "empty mempool drops stale cached snapshot and returns its budget"
+    );
+}
+
+async fn mempool_txids_older_sequence_preserves_newer_cache(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    tx0: &bitcoin::Transaction,
+    tx1: &bitcoin::Transaction,
+) {
+    hub.admit(tx0).expect("admit tx0");
+    hub.admit(tx1).expect("admit tx1");
+    let st = mempool_txids_state(q, hub, 4096, Duration::from_secs(5));
+    let first = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    drop(first);
+    let newer_seq = {
+        let mut g = st.mempool_txids_cache.lock().unwrap();
+        let entry = g.as_mut().expect("cache populated");
+        entry.seq += 10;
+        entry.seq
+    };
+
+    // An older empty-pool sequence must not evict the newer cache entry.
+    hub.remove_for_block(&[tx0.compute_txid(), tx1.compute_txid()]);
+    let empty = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(
+        st.mempool_txids_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.seq),
+        Some(newer_seq),
+        "older empty-pool sample must not evict a newer cached sequence"
+    );
+
+    // An older non-empty build must not overwrite the newer cache entry.
+    hub.admit(tx0).expect("re-admit tx0");
+    let rebuilt = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(rebuilt.status(), StatusCode::OK);
+    drop(rebuilt);
+    assert_eq!(
+        st.mempool_txids_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.seq),
+        Some(newer_seq),
+        "older build must not overwrite a newer cached sequence"
+    );
+    hub.remove_for_block(&[tx0.compute_txid()]);
+}
+
+async fn mempool_txids_heavy_encode_uses_script_workers_once(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    cbs: &[bitcoin::Txid],
+) {
+    use bitcoin::hashes::Hash;
+    const N: usize = 64;
+    let fan = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: cbs[0],
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: (0..N)
+            .map(|_| bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(100_000),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            })
+            .collect(),
+    };
+    let fan_txid = fan.compute_txid();
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let tip_h = q.tip_height().unwrap().0;
+    let rec = q.get_header(q.tip_header_fk().unwrap().unwrap()).unwrap();
+    let time = rec.timestamp + 600;
+    let h = tip_h + 1;
+    let bits = rbitcoin_query::expected_next_bits(q, &params, Height(h), time).unwrap();
+    let blk = rbitcoin_consensus::mine_regtest_paying_bits(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        time,
+        h,
+        bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        vec![fan],
+        bits,
+    );
+    rbitcoin_query::accept_and_connect_block(
+        q,
+        &params,
+        Height(h),
+        &blk,
+        rbitcoin_consensus::Milestone::NONE,
+    )
+    .unwrap();
+    let mut ids = Vec::with_capacity(N);
+    for vout in 0..N as u32 {
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: fan_txid,
+                    vout,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(99_000),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            }],
+        };
+        ids.push(tx.compute_txid());
+        hub.admit(&tx).expect("admit fan spend");
+    }
+    assert!(
+        handlers::encoded_txids_len(N) >= rbitcoin_electrum::JSON_CPU_MIN,
+        "fixture must exceed JSON_CPU_MIN"
+    );
+
+    let st = mempool_txids_state(q, hub, ESPLORA_REPLY_BYTES, Duration::from_secs(5));
+    let hold = ScriptHold::all();
+    let build = {
+        let st = st.clone();
+        tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !build.is_finished(),
+        "heavy /mempool/txids encoded while script workers were held"
+    );
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), build)
+        .await
+        .expect("heavy /mempool/txids finishes after workers free")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), handlers::encoded_txids_len(N));
+
+    let hold_again = ScriptHold::all();
+    let hit = tokio::time::timeout(
+        Duration::from_millis(500),
+        handlers::mempool_txids(State(st.clone())),
+    )
+    .await
+    .expect("cached /mempool/txids hit must not wait for script workers");
+    assert_eq!(hit.status(), StatusCode::OK);
+    let hit_body = axum::body::to_bytes(hit.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(hit_body, body);
+    drop(hold_again);
+    #[cfg(debug_assertions)]
+    assert_eq!(st.mempool_txids_flight.builds(), 1);
+
+    let heavy_len = handlers::encoded_txids_len(N);
+    #[cfg(debug_assertions)]
+    mempool_txids_cancel_during_run_cpu_keeps_holds(q, hub, heavy_len).await;
+    mempool_txids_publish_unpinned_when_waiter_queued(q, hub, heavy_len).await;
+    mempool_txids_follower_rejects_stale_leader_sequence(q, hub, heavy_len, ids[0]).await;
+    mempool_txids_empty_pool_blocks_stale_leader_repin(q, hub, &ids[1..]).await;
+}
+
+async fn mempool_txids_empty_pool_blocks_stale_leader_repin(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    remaining: &[bitcoin::Txid],
+) {
+    let budget = handlers::encoded_txids_len(remaining.len()) * 2;
+    let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
+    let hold = ScriptHold::all();
+    let leader = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let scanned = st.mempool_txids_flight.builds() == 1;
+        #[cfg(not(debug_assertions))]
+        let scanned = st.reply_bytes.available() < budget;
+        if scanned {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never reached run_cpu");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Pool empties while the leader is parked in run_cpu; a newer empty-pool
+    // response records S+1 so the leader must not repin its stale S snapshot.
+    hub.remove_for_block(remaining);
+    let empty = handlers::mempool_txids(State(st.clone())).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty_body = axum::body::to_bytes(empty.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(empty_body.as_ref(), b"[]");
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader finishes its own response")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    assert_eq!(
+        st.reply_bytes.available(),
+        budget,
+        "stale leader must not repin snapshot after a newer empty-pool response"
+    );
+    assert!(
+        st.mempool_txids_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.body.is_none()),
+        "cache high-water mark must stay empty after stale leader completes"
+    );
+}
+
+#[cfg(debug_assertions)]
+async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    heavy_len: usize,
+) {
+    let budget = heavy_len * 2;
+    let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
+    let hold = ScriptHold::all();
+    let leader = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.mempool_txids_flight.builds() < 1 {
+        assert!(Instant::now() < deadline, "leader never reached run_cpu");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    leader.abort();
+    let _ = leader.await;
+    assert_eq!(
+        st.reply_bytes.available(),
+        budget - heavy_len,
+        "cancelling leader mid-run_cpu must keep ReplyBytes held until worker exits"
+    );
+    assert!(
+        st.mempool_txids_flight.in_flight(),
+        "cancelling leader mid-run_cpu must keep singleflight slot held until worker exits"
+    );
+    drop(hold);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() != budget || st.mempool_txids_flight.in_flight() {
+        assert!(Instant::now() < deadline, "detached job never freed holds");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn mempool_txids_publish_unpinned_when_waiter_queued(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    heavy_len: usize,
+) {
+    let st = mempool_txids_state(q, hub, heavy_len, Duration::from_secs(5));
+    let hold = ScriptHold::all();
+    let build = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.reply_bytes.available() > 0 {
+        assert!(Instant::now() < deadline, "builder never took full budget");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waiter = tokio::spawn({
+        let rb = st.reply_bytes.clone();
+        async move { rb.body(vec![0u8; 64]).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let queued = st.reply_bytes.wait_count() == 1;
+        #[cfg(not(debug_assertions))]
+        let queued = true;
+        if queued {
+            break;
+        }
+        assert!(Instant::now() < deadline, "waiter never queued");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    #[cfg(not(debug_assertions))]
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(hold);
+    let resp = tokio::time::timeout(Duration::from_secs(5), build)
+        .await
+        .expect("builder finishes")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let body = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("queued waiter must wake once builder's response drops")
+        .unwrap();
+    assert!(
+        body.is_some(),
+        "cache published while waiter was queued must stay unpinned"
+    );
+}
+
+async fn mempool_txids_follower_rejects_stale_leader_sequence(
+    q: &Arc<Query>,
+    hub: &Arc<rbitcoin_net::MempoolHub>,
+    heavy_len: usize,
+    drop_txid: bitcoin::Txid,
+) {
+    let budget = heavy_len * 4;
+    let st = mempool_txids_state(q, hub, budget, Duration::from_secs(5));
+    let hold = ScriptHold::all();
+    let leader = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let scanning_done = st.mempool_txids_flight.builds() == 1;
+        #[cfg(not(debug_assertions))]
+        let scanning_done = st.reply_bytes.available() == budget - heavy_len;
+        if scanning_done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "leader never reached run_cpu");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    #[cfg(not(debug_assertions))]
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    hub.remove_for_block(&[drop_txid]);
+    let follower = tokio::spawn({
+        let st = st.clone();
+        async move { handlers::mempool_txids(State(st)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(debug_assertions)]
+        let joined = st.mempool_txids_flight.followers_joined() == 1;
+        #[cfg(not(debug_assertions))]
+        let joined = true;
+        if joined {
+            break;
+        }
+        assert!(Instant::now() < deadline, "follower never joined flight");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    #[cfg(not(debug_assertions))]
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(hold);
+    let leader_resp = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader finishes")
+        .unwrap();
+    let follower_resp = tokio::time::timeout(Duration::from_secs(5), follower)
+        .await
+        .expect("follower retries for newer seq")
+        .unwrap();
+    assert_eq!(leader_resp.status(), StatusCode::OK);
+    assert_eq!(follower_resp.status(), StatusCode::OK);
+    let leader_bytes = axum::body::to_bytes(leader_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let follower_bytes = axum::body::to_bytes(follower_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(leader_bytes.len(), heavy_len);
+    assert_eq!(follower_bytes.len(), handlers::encoded_txids_len(63));
+}
+
+/// Hyper drops the body once it has queued the last slice, while that slice can
+/// still sit in its write queue on a slow connection. The budget covers the
+/// reply's memory, so it comes back only when the body and every slice drop.
+#[tokio::test]
+async fn esplora_multi_slice_reply_keeps_its_bytes_while_any_slice_lives() {
+    use hyper::body::Body as _;
+    let len = 2 * ESPLORA_REPLY_CHUNK + 137;
+    let budget = ReplyBytes::new(4 * ESPLORA_REPLY_CHUNK);
+    let total = budget.available();
+    let reply: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let mut body = budget.body(reply.clone()).await.expect("budget free");
+    assert_eq!(total - budget.available(), len);
+    assert_eq!(body.size_hint().exact(), Some(len as u64));
+    let mut slices = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let chunk = frame.expect("infallible").into_data().expect("data frame");
+        assert!(chunk.len() <= ESPLORA_REPLY_CHUNK);
+        slices.push(chunk);
+    }
+    assert!(slices.len() >= 3);
+    assert!(body.is_end_stream());
+    drop(body);
+    assert_eq!(
+        total - budget.available(),
+        len,
+        "dropping the body returned bytes while slices still live"
+    );
+    let last = slices.pop().expect("last slice");
+    let mut assembled = Vec::with_capacity(len);
+    for slice in slices {
+        assembled.extend_from_slice(&slice);
+    }
+    assert_eq!(
+        total - budget.available(),
+        len,
+        "dropping earlier slices returned bytes while the last slice still lives"
+    );
+    assembled.extend_from_slice(&last);
+    assert_eq!(assembled, reply);
+    drop(last);
+    assert_eq!(budget.available(), total);
+}
+
+/// A reply whose share stays held past the wait is dropped and returns any
+/// partial permits it had reserved.
+#[tokio::test(start_paused = true)]
+async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
+    let budget = ReplyBytes::with_wait(16, Duration::from_secs(30));
+    let held = budget.body(vec![0; 4]).await.expect("budget free");
+    assert!(budget.body(vec![0; 32]).await.is_none(), "waited forever");
+    assert_eq!(budget.available(), 12);
+    drop(held);
+    assert_eq!(budget.available(), 16);
+
+    // Equal, shrink, immediate grow, and drop-before-wait grow.
+    let p = budget.try_take(8).expect("8");
+    let p = budget.adjust(p, 8, || {}).await.expect("equal");
+    assert_eq!(budget.available(), 8);
+    let p = budget.adjust(p, 5, || {}).await.expect("shrink");
+    assert_eq!(budget.available(), 11);
+    let p = budget.adjust(p, 10, || {}).await.expect("grow immediate");
+    assert_eq!(budget.available(), 6);
+    // Drop-before-wait: hold 10 of 16, another waiter holds 6 -> wanting 14
+    // must drop the 10 before waiting so it does not hold-and-wait deadlock.
+    let other = budget.try_take(6).expect("6");
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let budget_c = budget.clone();
+    let grow = tokio::spawn(async move {
+        let rb = budget_c.clone();
+        budget_c
+            .adjust(p, 14, move || {
+                let _ = seen_tx.send(rb.available());
+            })
+            .await
+    });
+    let seen_free = seen_rx.await.expect("on_pressure ran");
+    assert!(
+        !grow.is_finished(),
+        "grow must stay pending while other holds 6 permits"
+    );
+    assert_eq!(
+        seen_free, 10,
+        "adjust must drop its original 10 permits before calling on_pressure and waiting"
+    );
+    drop(other);
+    let p = grow.await.unwrap().expect("grow after other drops");
+    assert_eq!(budget.available(), 2);
+    drop(p);
+    assert_eq!(budget.available(), 16);
+}
+
 include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
+
+/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
+#[test]
+fn package_maxfeerate_keeps_sat_per_kvb_precision() {
+    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_package_maxfeerate(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
+/// `POST /txs/test` reads `maxfeerate` as bitcoind `testmempoolaccept` does,
+/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000. A value
+/// bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400.
+#[test]
+fn txs_test_maxfeerate_keeps_sat_per_kvb_precision() {
+    let parse = |s: Option<&str>| {
+        handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
+            maxfeerate: s.map(str::to_string),
+        })
+    };
+    let ok = |s: Option<&str>| parse(s).ok();
+    let status = |s: &str| parse(Some(s)).err().map(|r| r.status());
+    assert_eq!(ok(Some("0.000015")), Some(1500));
+    assert_eq!(ok(Some("0.00001501")), Some(1501));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.99999999")), Some(99_999_999));
+    assert_eq!(ok(Some("0.1")), Some(10_000_000));
+    assert_eq!(ok(None), Some(10_000_000));
+    assert_eq!(ok(Some("")), Some(10_000_000));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}
+
+/// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
+/// at satoshi precision: a fraction of a satoshi is refused, not rounded.
+#[test]
+fn package_maxburnamount_keeps_satoshi_precision() {
+    let ok = |s: Option<&str>| handlers::parse_maxburnamount_btc(s.map(str::to_string)).ok();
+    let status = |s: &str| {
+        handlers::parse_maxburnamount_btc(Some(s.to_string()))
+            .err()
+            .map(|r| r.status())
+    };
+    assert_eq!(ok(None), Some(0));
+    assert_eq!(ok(Some("")), Some(0));
+    assert_eq!(ok(Some("0")), Some(0));
+    assert_eq!(ok(Some("0.00000001")), Some(1));
+    assert_eq!(ok(Some("0.5")), Some(50_000_000));
+    assert_eq!(status("0.000000006"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
+    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+}

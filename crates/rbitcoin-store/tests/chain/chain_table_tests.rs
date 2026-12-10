@@ -1,12 +1,7 @@
+use crate::testutil::tmp;
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::chain::*;
 use rbitcoin_store::error::StoreError;
-
-fn tmp() -> std::path::PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("chain");
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 /// `get_range` samples first and count together. A paired update or a clear
 /// returns the previous pair, the new pair, or no body. Never a new first
@@ -15,7 +10,7 @@ fn tmp() -> std::path::PathBuf {
 fn get_range_during_put_and_clear_is_one_pair() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    let dir = tmp();
+    let dir = tmp("chain");
     let ht = Arc::new(HeaderTxsTable::create(&dir).unwrap());
     let write = rbitcoin_store::ClassCWrite::for_test();
     ht.put_range(&write, Fk(1), Fk(10), 4).unwrap();
@@ -52,13 +47,17 @@ fn get_range_during_put_and_clear_is_one_pair() {
 #[allow(clippy::cognitive_complexity)] // one fixture, many chain surface arms
 #[test]
 fn confirmed_tx_height_header_txs_surface() {
-    let dir = tmp();
+    let dir = tmp("chain");
     let c = ConfirmedTable::create(&dir).unwrap();
     assert!(c.tip_height().is_none());
     c.set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
         .unwrap();
     c.set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
         .unwrap();
+    assert!(
+        c.l2_resident_bytes() > 1,
+        "confirmed L2 image is more than a stub"
+    );
     assert_eq!(c.tip_height(), Some(Height(1)));
     assert_eq!(c.get(Height(0)).unwrap(), Some(Fk(1)));
     c.set_many(&rbitcoin_store::ClassCWrite::for_test(), &[])
@@ -108,6 +107,10 @@ fn confirmed_tx_height_header_txs_surface() {
     assert!(ht.get_range(Fk(1)).unwrap().is_none());
     ht.put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(100), 3)
         .unwrap();
+    assert!(
+        ht.l2_resident_bytes() > 1,
+        "header_txs L2 image is more than a stub"
+    );
     assert_eq!(ht.get_range(Fk(1)).unwrap(), Some((Fk(100), 3)));
     assert_eq!(
         ht.get_list(Fk(1)).unwrap().unwrap(),
@@ -213,7 +216,7 @@ fn confirmed_tx_height_header_txs_surface() {
 
 #[test]
 fn header_txs_contains_tx_range_edges() {
-    let dir = tmp();
+    let dir = tmp("chain");
     let ht = HeaderTxsTable::create(&dir).unwrap();
     assert!(!ht.contains_tx(Fk(1), Fk::NULL).unwrap());
     assert!(!ht.contains_tx(Fk(1), Fk(1)).unwrap(), "no body");

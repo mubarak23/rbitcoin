@@ -212,11 +212,17 @@ pub enum DialFailKind {
     Network,
     /// No BIP324 v2 — `INCOMPATIBLE`.
     Incompatible,
+    /// Refused by the manual ban list: a policy outcome, not a
+    /// transport failure. It sets no failure flag, cooldown, or
+    /// strike, so the address is dialable again the moment the ban
+    /// is lifted.
+    Banned,
 }
 
 #[doc(hidden)]
 pub fn classify_dial_err(e: &NetError) -> DialFailKind {
     match e {
+        NetError::Protocol("banned") => DialFailKind::Banned,
         NetError::V1Peer | NetError::Bip324(_) => DialFailKind::Incompatible,
         NetError::Protocol(s)
             if s.contains("v2") || s.contains("verack") || s.contains("version") =>
@@ -260,14 +266,13 @@ fn ibd_conn_type(connect: &[NetAddr], addr: NetAddr) -> PeerConnType {
 /// Core holds manual connections to no netgroup rule. The rest are ranked
 /// book picks, at most one per netgroup, never in the group of an
 /// `occupied` (live) addr or of a `connect` target in this batch.
-/// `overlay_live` says an onion or I2P slot is alive, so a one-peer batch
-/// stays on clearnet.
+/// `represented` carries the live full-relay/manual destination identities.
 pub async fn dial_batch(
     book: &AddrMan,
     count: usize,
     mut already: HashSet<rbitcoin_net::NetAddr>,
     occupied: &[SocketAddr],
-    overlay_live: bool,
+    represented: &[NetAddr],
     magic: Magic,
     local_addr: SocketAddr,
     tip_h: Option<u32>,
@@ -297,21 +302,45 @@ pub async fn dial_batch(
     let mut candidates: Vec<NetAddr> = connect
         .iter()
         .copied()
-        .filter(|a| book.is_dialable(*a) && !already.contains(a))
+        .filter(|a| {
+            book.is_dialable(*a)
+                && !already.contains(a)
+                // A banned `--connect` target would be refused by
+                // `spawn_peer` on every pass and crowd out the book
+                // candidates; skip it here. The dial-time check stays
+                // for bans added after selection.
+                && !perms.as_ref().is_some_and(|p| p.net_banned(*a))
+        })
         .take(count)
         .collect();
     let mut book_ex = already.clone();
     book_ex.extend(candidates.iter().copied());
+    // Banned book rows are excluded before selection, not refused at
+    // dial time: a refused pick still spends its netgroup — and the
+    // batch's overlay slot — on every pass while its rank is
+    // unchanged, crowding out rows the dial would accept.
+    if let Some(p) = &perms {
+        let mut bans = p.bans.lock().unwrap_or_else(|e| e.into_inner());
+        if !bans.is_empty() {
+            let now = p.now_secs();
+            book_ex.extend(
+                book.dial_order()
+                    .iter()
+                    .copied()
+                    .filter(|a| bans.is_banned_net(*a, now)),
+            );
+        }
+    }
     let mut taken = occupied.to_vec();
     taken.extend(candidates.iter().filter_map(|a| a.socket_addr()));
     candidates.extend(book.take_dial_candidates_net(
         count - candidates.len(),
         &book_ex,
         &taken,
-        overlay_live,
+        represented,
     ));
     out.attempted = candidates.clone();
-    let mut handles = Vec::new();
+    let mut handles = tokio::task::JoinSet::new();
     for addr in candidates {
         if cancelled() {
             break;
@@ -330,7 +359,7 @@ pub async fn dial_batch(
         let dialer = dialer.clone();
         let to = dialer.connect_timeout(addr, connect_timeout);
         let dial_perms = perms.clone();
-        handles.push(tokio::spawn(async move {
+        handles.spawn(async move {
             let fut = spawn_peer(
                 id, addr, magic, local_addr, tip_h, sinks, dialer, dial_perms, conn_type,
             );
@@ -347,14 +376,19 @@ pub async fn dial_batch(
                     format!("connect timeout ({to:?})"),
                 )),
             }
-        }));
+        });
     }
-    for h in handles {
+    while !handles.is_empty() {
         if cancelled() {
-            h.abort();
-            continue;
+            handles.abort_all();
+            while handles.join_next().await.is_some() {}
+            break;
         }
-        match h.await {
+        let result = tokio::select! {
+            result = handles.join_next() => result.expect("dial tasks remain"),
+            () = tokio::time::sleep(Duration::from_millis(50)), if cancel.is_some() => continue,
+        };
+        match result {
             Ok(Ok(slot)) => out.slots.push(slot),
             Ok(Err((id, addr, kind, reason))) => {
                 warn!("ibd: peer[{id}] {addr} failed: {reason}");
@@ -386,6 +420,8 @@ pub fn redial_want(alive: usize, target: usize) -> usize {
 ///
 /// A network failure (EOF, timeout) takes the same strike cooldown as a
 /// stall kick. Incompatible peers stay last-resort without that ban.
+/// A ban refusal leaves no attempt timestamp, failure flag, cooldown,
+/// or strike: the address keeps its standing.
 /// A later successful connect clears the cooldown, but keeps its strike history.
 pub fn apply_dial_result(
     book: &mut AddrMan,
@@ -395,6 +431,16 @@ pub fn apply_dial_result(
     now: Instant,
 ) {
     for &addr in &result.attempted {
+        // A ban refusal is not an attempt outcome either: the recent-
+        // attempt window must not keep the address out of selection
+        // once the ban is lifted.
+        if result
+            .failed
+            .iter()
+            .any(|&(a, k)| a == addr && k == DialFailKind::Banned)
+        {
+            continue;
+        }
         book.note_attempt_addr(addr);
     }
     for s in &result.slots {
@@ -402,6 +448,11 @@ pub fn apply_dial_result(
         addr_cooldown.remove(&s.net);
     }
     for &(addr, kind) in &result.failed {
+        if kind == DialFailKind::Banned {
+            // A policy refusal says nothing about the transport: no
+            // failure flag, no cooldown, no strike.
+            continue;
+        }
         let incompatible = kind == DialFailKind::Incompatible;
         book.note_connect_failed_addr(addr, incompatible);
         if incompatible {
@@ -415,8 +466,8 @@ pub fn apply_dial_result(
 /// fail its last connect, and sits in a netgroup that no live slot and no
 /// `hub` session holds ([`alive_dial_addrs`], as the redial counts them).
 /// Relative-slow must not drop a peer when this is false: the only redials
-/// would be dead seeds, addresses already banned, or addresses the
-/// one-per-group rule will not dial.
+/// would be dead seeds, addresses the one-per-group rule will not dial,
+/// or addresses a manual ban would refuse.
 pub fn replacement_available(
     book: &AddrMan,
     slots: &[PeerSlot],
@@ -430,6 +481,12 @@ pub fn replacement_available(
     let groups = live_groups(book, occupied.into_iter().map(NetAddr::from_socket));
     book.dial_order().iter().copied().any(|addr| {
         if !book.is_dialable(addr) || live.contains(&addr) {
+            return false;
+        }
+        // A banned address is no replacement: its dial would be
+        // refused by policy, so it must not justify dropping a live
+        // peer.
+        if hub.is_some_and(|h| h.net_banned(addr)) {
             return false;
         }
         let cooling = cooldown.get(&addr).is_some_and(|until| *until > now);
@@ -460,11 +517,11 @@ pub fn request_headers_from(
     let Some(s) = slots.iter().find(|s| s.id == peer && s.alive) else {
         return Ok(false);
     };
-    let sent = s.cmd_tx.send(PeerCmd::GetHeaders { locator }).is_ok();
-    if sent {
-        s.headers_asks.note_ask(ibd_mono_ms());
+    if s.cmd_tx.is_closed() {
+        return Ok(false);
     }
-    Ok(sent)
+    s.headers_asks.note_ask(ibd_mono_ms());
+    Ok(s.cmd_tx.send(PeerCmd::GetHeaders { locator }).is_ok())
 }
 
 /// Locator for IBD getheaders: `refill`, then every other hash by descending
@@ -569,7 +626,12 @@ pub fn admit_cooldown_fallback(
     live: &HashSet<rbitcoin_net::NetAddr>,
 ) -> Option<rbitcoin_net::NetAddr> {
     if !book
-        .take_dial_candidates_net(1, exclude, occupied, live.iter().any(|a| a.is_overlay()))
+        .take_dial_candidates_net(
+            1,
+            exclude,
+            occupied,
+            &live.iter().copied().collect::<Vec<_>>(),
+        )
         .is_empty()
     {
         return None;
@@ -630,6 +692,43 @@ pub fn alive_dial_addrs(
         .chain(hub_nets)
         .filter_map(|n| n.socket_addr())
         .collect()
+}
+
+/// Whether a manual ban now names `net`, for the sync loop's
+/// dial-result install: a ban that landed while the dial was in
+/// flight keeps the slot out, instead of the slot taking header and
+/// block work until the next `drop_banned_slots` sweep. `spawn_peer`
+/// checks before the dial; this is the same check at publication,
+/// where the PeerHub session path re-reads the ban list too.
+pub fn dial_result_banned(perms: Option<&rbitcoin_net::peers::PeerHub>, net: NetAddr) -> bool {
+    perms.is_some_and(|p| p.net_banned(net))
+}
+
+/// Drop slots a manual ban now names; dropping a slot shuts its
+/// session down. Each banned slot's block requests are released
+/// first, the same as a disconnect, so its hashes reopen for densify
+/// instead of staying in `inflight` under a dead peer id. `ban_add`
+/// disconnects PeerHub sessions itself, but IBD slots live outside
+/// the hub, so the sync loop sweeps them with this on its cadence.
+pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
+    let Some(p) = st.perms.as_ref() else { return };
+    let banned: Vec<usize> = st
+        .slots
+        .iter()
+        .filter(|s| s.alive && p.net_banned(s.net))
+        .map(|s| s.id)
+        .collect();
+    if banned.is_empty() {
+        return;
+    }
+    for peer in &banned {
+        let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, *peer);
+        st.reopen_for_densify(&freed);
+        // The header lane must not keep naming a removed peer: while
+        // it does, no replacement getheaders is armed until it expires.
+        super::header_walk::clear_peer_ask(st, *peer);
+    }
+    st.slots.retain(|s| !banned.contains(&s.id));
 }
 
 pub fn expire_addr_cooldown(

@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 /// apply is the only call that moves the tip.
 #[test]
 fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
-    let (dir, mut hub) = tmp_hub();
-    let (kept, side) = confirm_past_1024(&hub, 1_500_080_000);
+    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_080_000);
     let path = [side];
     assert!(
         prepare_now(&hub, &path, REWIND_MAX_DEPTH)
@@ -60,8 +59,7 @@ fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
 /// place. A proved walk stays on 1,024 even when the read fails.
 #[test]
 fn unreadable_chain_work_keeps_the_unproved_lead() {
-    let (dir, hub) = tmp_hub();
-    let (_kept, _side) = confirm_past_1024(&hub, 1_500_120_000);
+    let (dir, hub, _kept, _side) = confirm_past_1024(1_500_120_000);
     hub.test_clear_chain_work_prefix();
     hub.query
         .store()
@@ -94,8 +92,7 @@ fn unreadable_chain_work_keeps_the_unproved_lead() {
 /// Once the confirmed tip meets the floor, 1,025 blocks is refused.
 #[test]
 fn proved_headers_still_rewind_a_tip_under_the_floor() {
-    let (dir, mut hub) = tmp_hub();
-    let (kept, side) = confirm_past_1024(&hub, 1_500_110_000);
+    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_110_000);
     let work = hub.chain_work().unwrap();
     // The refused rewind does not disconnect. It runs first on this chain.
     hub.milestone = floor_at(work);
@@ -138,14 +135,50 @@ fn proved_headers_still_rewind_a_tip_under_the_floor() {
     let _ = dir;
 }
 
-fn confirm_past_1024(hub: &ChainHub, time0: u32) -> (BlockHash, BlockHash) {
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    hub.confirm_empty_regtest(1_025).unwrap();
-    let prev = hub.tip_hash().unwrap();
-    let side = distinct_sib(mine(gen, time0.saturating_add(100), 1), prev);
+/// 1,025 empty blocks, confirmed once. Each test opens a private copy.
+struct Past1024 {
+    dir: rbitcoin_query::testutil::TempDir,
+    gen: BlockHash,
+    tip: BlockHash,
+}
+
+fn past_1024_seed() -> &'static Past1024 {
+    use std::sync::OnceLock;
+    static SEED: OnceLock<Past1024> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-reorg-1025");
+        hub.ensure_genesis().unwrap();
+        let gen = hub.tip_hash().unwrap();
+        hub.confirm_empty_regtest(1_025).unwrap();
+        let tip = hub.tip_hash().unwrap();
+        hub.query.flush().expect("flush 1,025 seed");
+        Past1024 { dir, gen, tip }
+    })
+}
+
+/// A copy of the 1,025-block chain, plus a stored height-1 sibling. Returns
+/// the hub, the confirmed tip and the sibling.
+fn confirm_past_1024(
+    time0: u32,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    BlockHash,
+    BlockHash,
+) {
+    let seed = past_1024_seed();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ibd-reorg").expect("1,025 copy");
+    rbitcoin_store::testutil::copy_store_tree(seed.dir.path(), dir.path());
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open 1,025 copy");
+    let hub = ChainHub::new(
+        q,
+        rbitcoin_consensus::ChainParams::regtest(),
+        rbitcoin_consensus::Milestone::NONE,
+    );
+    assert_eq!(hub.tip_hash(), Some(seed.tip));
+    let side = distinct_sib(mine(seed.gen, time0.saturating_add(100), 1), seed.tip);
     hub.ensure_header(&side.header).unwrap();
-    (prev, side.block_hash())
+    (dir, hub, seed.tip, side.block_hash())
 }
 
 fn floor_at(work: bitcoin::Work) -> rbitcoin_consensus::Milestone {
@@ -206,7 +239,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
 
 #[test]
 fn header_hashes_to_best_ancestor_walks_mid_path() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_060_100, 1);
@@ -235,7 +268,6 @@ fn header_hashes_to_best_ancestor_walks_mid_path() {
     assert!(header_hashes_to_best_ancestor(&hub, l1.block_hash())
         .unwrap()
         .is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -309,7 +341,7 @@ fn distinct_sib(mut b: Block, avoid: BlockHash) -> Block {
 /// tip+1. Name the connecting hashes (not a dead-tip child).
 #[test]
 fn heavier_disconnected_path_names_connecting_hashes() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_060_100, 1);
@@ -351,14 +383,13 @@ fn heavier_disconnected_path_names_connecting_hashes() {
         "path must be winner mids from LCA, not the loser tip+1"
     );
     assert!(!path.contains(&l3.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Work-path tip+1 / far header (no resume seed) still registers the
 /// connecting prefix — the live IBD hook, not BadPrev.
 #[test]
 fn consider_disconnected_from_work_path_without_resume_seed() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_062_100, 1);
@@ -399,7 +430,6 @@ fn consider_disconnected_from_work_path_without_resume_seed() {
         "winner is a linear extension after rewind; need={:?}",
         st.reorg.need_getdata()
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The walk's candidate forks below the confirmed tip, as after a retire
@@ -407,9 +437,10 @@ fn consider_disconnected_from_work_path_without_resume_seed() {
 /// is planted, so the path's next height names no fork. Its stored tip is
 /// where the rewind walks back from. A walk tip that is not stored is not,
 /// and once the path is planted a second pass does not rewind again.
+#[cfg(debug_assertions)]
 #[test]
 fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_063_100, 1);
@@ -452,10 +483,11 @@ fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
         assert_eq!(st.height_to_hash.get(&3), Some(&w3.block_hash()));
     }
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(debug_assertions)]
 struct ClearRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearRewindHook {
     fn drop(&mut self) {
         arm_after_header_rewind_prepare_for_test(None);
@@ -500,12 +532,13 @@ fn commit_deeper_fork_after_prepare() {
 
 /// The coordinator prepared a rewind to L1. The header thread then rewound
 /// to genesis and committed that fork. The prepared L1 commit must not run.
+#[cfg(debug_assertions)]
 #[test]
 fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearRewindHook;
     HOOK_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_064_100, 1);
@@ -554,10 +587,11 @@ fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
         "losing hashes from the prepared path stay off ordered"
     );
     assert_eq!(st.height_to_hash.get(&1), Some(&g1.block_hash()));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(debug_assertions)]
 struct ClearBeforeRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearBeforeRewindHook {
     fn drop(&mut self) {
         arm_before_header_rewind_prepare_for_test(None);
@@ -618,12 +652,13 @@ fn lower_confirmed_tip_after_select() {
 /// tip past the fork before the rewind could run, so the rewind would
 /// disconnect a confirmed chain that is now the heavier one. The tip must
 /// stay, and the fork waits for the next selection against the new tip.
+#[cfg(debug_assertions)]
 #[test]
 fn an_off_lock_rewind_selected_against_an_older_tip_is_skipped() {
     let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearBeforeRewindHook;
     BEFORE_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_900;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -666,18 +701,18 @@ fn an_off_lock_rewind_selected_against_an_older_tip_is_skipped() {
         vec![fork[4]],
         "the fork is retried against the tip that now exists"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The pass under `shared` selects and prepares in one call, but confirm does
 /// not take that lock. An extension that lands during its walk leaves the
 /// same stale selection, so the tip guard covers this path too.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_rewind_selected_against_an_older_tip_is_skipped() {
     let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearBeforeRewindHook;
     BEFORE_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_920;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -714,12 +749,12 @@ fn an_under_lock_rewind_selected_against_an_older_tip_is_skipped() {
         "the fork that lost to the new tip must not be planted"
     );
     assert_eq!(st.reorg.deferred, vec![fork[4]]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A concurrent rewind can lower the tip onto the fork's LCA while the
 /// selection walks, so the path reads as a plant. A plant is not a rewind:
 /// it never reaches the commit, so a busy commit cannot stall or commit it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_plant_selected_against_an_older_tip_is_skipped() {
     let _before = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
@@ -728,7 +763,7 @@ fn a_plant_selected_against_an_older_tip_is_skipped() {
     let _clear_after = ClearAfterRewindHook;
     BEFORE_RAN.store(false, Ordering::Release);
     AFTER_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_940;
     let chain = confirmed_chain(&hub, 3, t);
     let fork = side_headers(&hub, &chain, 1, 4, t + 1);
@@ -761,14 +796,14 @@ fn a_plant_selected_against_an_older_tip_is_skipped() {
         "the path is not planted against a tip it was not selected for"
     );
     assert_eq!(st.reorg.deferred, vec![fork[3]]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A child of the tip is a plant, not a rewrite of the path above it. The
 /// commit is free; apply still leaves it for confirm.
+#[cfg(debug_assertions)]
 #[test]
 fn a_plant_with_a_free_commit_is_not_committed() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let side = mine(gen, 1_500_099_950, 1);
@@ -789,7 +824,6 @@ fn a_plant_with_a_free_commit_is_not_committed() {
     );
     assert_eq!(hub.tip_height(), Some(0));
     assert!(!st.height_to_hash.contains_key(&1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The hooks that move the tip after prepare share one slot, so one test
@@ -800,7 +834,9 @@ static AFTER_BLOCKS: Mutex<Option<Vec<Block>>> = Mutex::new(None);
 static AFTER_HOLD_HUB: Mutex<Option<Arc<ChainHub>>> = Mutex::new(None);
 static AFTER_RAN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(debug_assertions)]
 struct ClearAfterRewindHook;
+#[cfg(debug_assertions)]
 impl Drop for ClearAfterRewindHook {
     fn drop(&mut self) {
         arm_after_header_rewind_prepare_for_test(None);
@@ -834,12 +870,13 @@ fn extend_tip_after_prepare() {
 /// state while the tip commit is down. Confirm can extend from the LCA in
 /// that gap. The commit must recheck the tip under the commit, or it clears
 /// the path and moves `lookup_taken_hi` back to an LCA the chain has left.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_commit_selected_against_an_older_tip_is_skipped() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearAfterRewindHook;
     AFTER_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_960;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -876,7 +913,6 @@ fn an_under_lock_commit_selected_against_an_older_tip_is_skipped() {
         "the path is not committed against a tip the selection did not measure"
     );
     assert_eq!(st.reorg.deferred, vec![fork[4]]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Stands in for a tip flush or confirm write that owns the commit when the
@@ -906,12 +942,13 @@ fn hold_commit_after_prepare() {
 /// the store tip at the LCA and the work state on the old path; the next pass
 /// plants where it should rewind, so `note_rewind` never runs. The state
 /// commit must wait for the commit and finish.
+#[cfg(debug_assertions)]
 #[test]
 fn an_under_lock_commit_survives_a_busy_tip_commit() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearAfterRewindHook;
     AFTER_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_980;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -936,17 +973,17 @@ fn an_under_lock_commit_survives_a_busy_tip_commit() {
         Some(0),
         "the state commit ran once the commit was free"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The off-lock caller has the same rule: once its prepare disconnected, a
 /// busy commit delays the state commit rather than dropping it.
+#[cfg(debug_assertions)]
 #[test]
 fn an_off_lock_commit_survives_a_busy_tip_commit() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearAfterRewindHook;
     AFTER_RAN.store(false, Ordering::Release);
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_100_020;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -973,7 +1010,6 @@ fn an_off_lock_commit_survives_a_busy_tip_commit() {
         Some(0),
         "the state commit ran once the commit was free"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A real block whose prev is not a stored header fails the live confirm
@@ -984,7 +1020,7 @@ fn unknown_prev_header_is_soft_reget_not_a_rewind() {
     use rbitcoin_ibd::ibd::confirm::ConfirmRejectClass;
     use rbitcoin_ibd::ibd::events::apply_confirm_reject;
 
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let tip = mine(gen, 1_500_080_100, 1);
@@ -1046,14 +1082,13 @@ fn unknown_prev_header_is_soft_reget_not_a_rewind() {
         !st.reorg.need_getdata().contains(&orphan.block_hash()),
         "BadPrev does not re-get the same hash"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Linear headers ahead of tip are a normal extension, not a fork search.
 /// (CI: two_node IBD hung at tip=1 after consider treated h=8 as disconnected.)
 #[test]
 fn linear_ahead_headers_are_not_a_disconnected_fork() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_500_070_100, 1);
@@ -1090,7 +1125,6 @@ fn linear_ahead_headers_are_not_a_disconnected_fork() {
         st.reorg.need_getdata()
     );
     assert!(st.reorg.need_getdata().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Early IBD: headers sit far above a low tip. The ancestor walk hits its
@@ -1101,7 +1135,7 @@ fn linear_ahead_headers_are_not_a_disconnected_fork() {
 /// branch without mining a mainnet-scale horizon.
 #[test]
 fn capped_walk_on_linear_headers_is_not_a_disconnected_fork() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_500_080_100, 1);
@@ -1121,7 +1155,6 @@ fn capped_walk_on_linear_headers_is_not_a_disconnected_fork() {
         path.is_none(),
         "capped walk whose join is header-only must not start connecting search; got {path:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Tip on a 2-block loser; a 3-header heavier fork from genesis is stored as
@@ -1146,7 +1179,7 @@ fn fork_three_under_a_two_block_tip(hub: &ChainHub, time0: u32) -> [BlockHash; 3
 /// `d + 1`. One header short, the fork is not selected.
 #[test]
 fn selection_walk_reaches_an_lca_one_past_its_depth() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let fork = fork_three_under_a_two_block_tip(&hub, 1_500_093_100);
     let none = std::collections::HashSet::new();
     let mut cap = || REWIND_MAX_DEPTH;
@@ -1159,7 +1192,6 @@ fn selection_walk_reaches_an_lca_one_past_its_depth() {
         select_heavier_path(&hub, &[fork[2]], &none, 3, &mut cap, Pick::First).unwrap(),
         Some((fork.to_vec(), REWIND_MAX_DEPTH))
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Each rewind cap in force has a selection walk that reaches its deepest
@@ -1186,7 +1218,7 @@ fn selection_walk_covers_every_rewind_cap() {
 /// that same cap disconnects to it.
 #[test]
 fn a_fork_deeper_than_the_cap_does_not_end_selection() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let t = 1_500_095_100;
@@ -1227,7 +1259,6 @@ fn a_fork_deeper_than_the_cap_does_not_end_selection() {
         .expect("the rewind takes the path selection returned");
     assert_eq!(prep.lca_h, 1);
     assert_eq!(hub.tip_height(), Some(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A selection under `shared` stops at its walk. A heavier fork past that
@@ -1235,7 +1266,7 @@ fn a_fork_deeper_than_the_cap_does_not_end_selection() {
 /// the explore tip that named it is cleared, as a missed exploration does.
 #[test]
 fn a_fork_past_the_under_lock_walk_is_selected_off_lock() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let fork = fork_three_under_a_two_block_tip(&hub, 1_500_096_100);
     let mut st =
         rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
@@ -1261,7 +1292,6 @@ fn a_fork_past_the_under_lock_walk_is_selected_off_lock() {
         st.reorg.deferred.is_empty(),
         "a deferred candidate is retried once"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A confirmed chain of `n` blocks above genesis, oldest first from genesis.
@@ -1320,7 +1350,7 @@ fn hand_off_both(
 /// The deeper fork has the most work and an older ancestor.
 #[test]
 fn a_heavier_fork_past_the_under_lock_walk_wins_the_off_lock_pass() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_100;
     let chain = confirmed_chain(&hub, 2, t);
     let shallow = side_headers(&hub, &chain, 1, 2, t + 2);
@@ -1328,7 +1358,6 @@ fn a_heavier_fork_past_the_under_lock_walk_wins_the_off_lock_pass() {
     let st = hand_off_both(&hub, shallow[1], deep[4]);
     assert_eq!(hub.tip_height(), Some(0));
     assert_eq!(st.height_to_hash.get(&5), Some(&deep[4]));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Both forks leave the same confirmed block. Committing the shallow one
@@ -1336,7 +1365,7 @@ fn a_heavier_fork_past_the_under_lock_walk_wins_the_off_lock_pass() {
 /// as a linear extension of it.
 #[test]
 fn forks_from_one_ancestor_rewind_to_the_heavier() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_300;
     let chain = confirmed_chain(&hub, 2, t);
     let shallow = side_headers(&hub, &chain, 1, 2, t + 2);
@@ -1344,7 +1373,6 @@ fn forks_from_one_ancestor_rewind_to_the_heavier() {
     let st = hand_off_both(&hub, shallow[1], deep[3]);
     assert_eq!(hub.tip_height(), Some(1));
     assert_eq!(st.height_to_hash.get(&5), Some(&deep[3]));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The deeper fork only ties the confirmed chain, so it is no rewind. It
@@ -1352,7 +1380,7 @@ fn forks_from_one_ancestor_rewind_to_the_heavier() {
 /// replace the shallow fork that way.
 #[test]
 fn a_fork_lighter_than_the_confirmed_chain_never_replaces_a_heavier_one() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_500;
     let chain = confirmed_chain(&hub, 4, t);
     let shallow = side_headers(&hub, &chain, 3, 2, t + 2);
@@ -1360,7 +1388,6 @@ fn a_fork_lighter_than_the_confirmed_chain_never_replaces_a_heavier_one() {
     let st = hand_off_both(&hub, shallow[1], deep[3]);
     assert_eq!(hub.tip_height(), Some(3));
     assert_eq!(st.height_to_hash.get(&5), Some(&shallow[1]));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A header batch names a third fork while two deferred forks wait for the
@@ -1368,7 +1395,7 @@ fn a_fork_lighter_than_the_confirmed_chain_never_replaces_a_heavier_one() {
 /// so it rewinds to the heaviest, not to the one it alone can see.
 #[test]
 fn the_header_thread_ranks_deferred_forks_too() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_700;
     let chain = confirmed_chain(&hub, 2, t);
     let named = side_headers(&hub, &chain, 1, 2, t + 2);
@@ -1384,7 +1411,6 @@ fn the_header_thread_ranks_deferred_forks_too() {
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert_eq!(st.height_to_hash.get(&5), Some(&deferred[3]));
     assert!(st.reorg.deferred.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A selected fork whose rewind cannot run while confirm holds the tip
@@ -1393,7 +1419,7 @@ fn the_header_thread_ranks_deferred_forks_too() {
 /// rewinds to it.
 #[test]
 fn a_fork_refused_by_a_busy_tip_commit_is_retried() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let fork = fork_three_under_a_two_block_tip(&hub, 1_500_098_100);
     let mut st =
         rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
@@ -1415,7 +1441,6 @@ fn a_fork_refused_by_a_busy_tip_commit_is_retried() {
         Some(0),
         "the next turn rewinds to the fork"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// One pass defers a full explore list and the competing tip+1 without
@@ -1467,7 +1492,7 @@ fn deferring_a_queued_hash_again_keeps_it() {
 /// for a far one.
 #[test]
 fn a_walk_tip_out_of_walk_reach_is_not_a_candidate() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let fork = fork_three_under_a_two_block_tip(&hub, 1_500_094_100);
     let mut st =
         rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
@@ -1485,12 +1510,11 @@ fn a_walk_tip_out_of_walk_reach_is_not_a_candidate() {
         .height -= 1;
     assert!(consider_disconnected_heavier(&shared, &hub).unwrap());
     assert_eq!(hub.tip_height(), Some(0), "rewound to the fork");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn connecting_search_skips_linear_tip_plus_one() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let mut prev = gen;
@@ -1528,12 +1552,11 @@ fn connecting_search_skips_linear_tip_plus_one() {
         st.reorg.need_getdata()
     );
     assert!(st.reorg.need_getdata().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn connecting_search_uses_recorded_prev_not_the_header_store() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let mut st =
         rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
@@ -1552,12 +1575,11 @@ fn connecting_search_uses_recorded_prev_not_the_header_store() {
         vec![child],
         "a recorded parent that is not the tip is a competing child"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn connecting_search_candidates_is_tip_plus_one_when_competing() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_091_100, 1);
@@ -1583,12 +1605,11 @@ fn connecting_search_candidates_is_tip_plus_one_when_competing() {
         vec![w3.block_hash()],
         "competing tip+1 is the only candidate; far header is the same fork"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn connecting_search_skips_when_tip_plus_one_is_own_child() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
     let l1 = mine(gen, 1_500_092_100, 1);
@@ -1619,7 +1640,6 @@ fn connecting_search_skips_when_tip_plus_one_is_own_child() {
         !consider_disconnected_heavier(&shared, &hub).unwrap(),
         "accepted miss: heavier fork only at max_ordered while tip+1 is our child"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1787,7 +1807,7 @@ fn reorg_pin_a_planted_queue_hides_the_walk_tip() {
 /// header's body, so a rewind onto it could never be completed.
 #[test]
 fn rewind_refuses_a_path_through_an_unservable_header() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let t = 1_500_099_940;
     let chain = confirmed_chain(&hub, 2, t);
     let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -1806,7 +1826,6 @@ fn rewind_refuses_a_path_through_an_unservable_header() {
         Some(2),
         "the confirmed tip is not disconnected for an unservable path"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A path hash refused after the snapshot is not committed, for both refusal
@@ -1826,7 +1845,7 @@ fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
     }
 
     for kind in [Refused::Unservable, Refused::Invalid] {
-        let (dir, hub) = tmp_hub();
+        let (_dir, hub) = tmp_hub();
         let t = 1_500_099_945;
         let chain = confirmed_chain(&hub, 2, t);
         let fork = side_headers(&hub, &chain, 0, 5, t + 1);
@@ -1865,6 +1884,5 @@ fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
             "{kind:?}: the refused path is not committed"
         );
         assert_eq!(st.reorg.deferred, vec![fork[4]], "{kind:?}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -202,7 +202,7 @@ peer**. Copying that would mean reintroducing a coins view.
   “Class A never leads tip.”
 - **satd MCP, TUI, policy DSL, Core `-prune`, AssumeUTXO, ZMQ.** Non-goals
   or later ([`quality.md`](./quality.md) Won't fix / [`COMPAT.md`](../COMPAT.md)).
-  `--prune-seqsigwit` drops witness bytes outside a 288-block window.
+  `--prune-seqsigwit` drops witness bytes outside its keep window (default 288).
   `txout` stays. AssumeUTXO is meaningless without a UTXO set.
 - **Hornet DSL as a second spec book.** [`consensus-tests.md`](./consensus-tests.md)
   is the owner.

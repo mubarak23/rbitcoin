@@ -156,13 +156,6 @@ pub fn annotate_script_err(
     }
 }
 
-/// Verify one input: native witness programs first, then legacy kind dispatch.
-///
-/// Layout (one classify, no dual typed/bare routes for the same program):
-/// 1. If `witness_active` and spk is a BIP141 program → typed/unknown-version path
-///    (malleation / wrong length / discourage / ACS). Never interpret as a bare script.
-/// 2. Else classify once → P2PKH / P2SH / bare. Pre-segwit (`!witness_active`),
-///    v0/v1 program templates fall through to the bare interpreter.
 #[inline]
 #[doc(hidden)]
 pub fn sighash_cache<'a, 't>(
@@ -172,6 +165,13 @@ pub fn sighash_cache<'a, 't>(
     cache.get_or_insert_with(|| bitcoin::sighash::SighashCache::new(tx))
 }
 
+/// Verify one input: native witness programs first, then legacy kind dispatch.
+///
+/// Layout (one classify, no dual typed/bare routes for the same program):
+/// 1. If `witness_active` and spk is a BIP141 program → typed/unknown-version path
+///    (malleation / wrong length / discourage / ACS). Never interpret as a bare script.
+/// 2. Else classify once → P2PKH / P2SH / bare. Pre-segwit (`!witness_active`),
+///    v0/v1 program templates fall through to the bare interpreter.
 #[allow(clippy::too_many_arguments)] // spent output is passed in; verify does not resolve it again
 pub fn verify_input<'a>(
     job: &ScriptCheckJob,

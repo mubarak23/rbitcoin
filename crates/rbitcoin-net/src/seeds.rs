@@ -40,9 +40,12 @@ pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {
     )
 }
 
-/// Service bits we advertise and ask DNS seeds for (`NETWORK|WITNESS|P2P_V2` = `0x809`).
+/// Service bits we advertise and ask DNS seeds for (`NETWORK`, `WITNESS`, and `P2P_V2` = `0x809`).
 pub fn required_seed_services() -> ServiceFlags {
-    ServiceFlags::NETWORK | ServiceFlags::WITNESS | ServiceFlags::P2P_V2
+    let mut flags = ServiceFlags::NETWORK;
+    flags.add(ServiceFlags::WITNESS);
+    flags.add(ServiceFlags::P2P_V2);
+    flags
 }
 
 /// DNS seed service-bit filter hostname (`x<hex>.<seed>`).
@@ -64,17 +67,17 @@ pub fn dns_seeds(network: Network) -> &'static [&'static str] {
             "seed.bitcoin.sprovoost.nl.",
             "dnsseed.emzy.de.",
             "seed.bitcoin.wiz.biz.",
-            "seed.mainnet.achownodes.xyz.",
+            "seed.mainnet.achownodes.org.",
         ],
         Network::Testnet => &[
             "testnet-seed.bitcoin.jonasschnelli.ch.",
             "seed.tbtc.petertodd.net.",
             "testnet-seed.bluematt.me.",
-            "seed.testnet.achownodes.xyz.",
+            "seed.testnet.achownodes.org.",
         ],
         Network::Signet => &[
             "seed.signet.bitcoin.sprovoost.nl.",
-            "seed.signet.achownodes.xyz.",
+            "seed.signet.achownodes.org.",
         ],
         Network::Testnet4 => &[
             "seed.testnet4.bitcoin.sprovoost.nl.",
@@ -452,6 +455,21 @@ pub struct AddrMan {
     added: AddrAdded,
 }
 
+/// Each caller supplies at most one eligible address per missing network,
+/// so address-book order and network population do not choose the winner.
+fn random_network_candidate(candidates: &[NetAddr]) -> Option<NetAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).expect("CSPRNG for missing outbound network");
+    let index = (u64::from_ne_bytes(random) % candidates.len() as u64) as usize;
+    Some(candidates[index])
+}
+
 impl AddrMan {
     pub fn new() -> Self {
         Self::default()
@@ -516,6 +534,14 @@ impl AddrMan {
         self.retain_dialable();
     }
 
+    /// Apply startup reachability before pruning any restored overlay rows.
+    pub fn set_reachable_networks(&mut self, nets: &[OnlyNet]) {
+        self.onion_reachable = nets.contains(&OnlyNet::Onion);
+        self.i2p_reachable = nets.contains(&OnlyNet::I2p);
+        self.cjdns_reachable = nets.contains(&OnlyNet::Cjdns);
+        self.retain_dialable();
+    }
+
     pub fn set_onion_reachable(&mut self, on: bool) {
         self.onion_reachable = on;
         self.retain_dialable();
@@ -532,7 +558,7 @@ impl AddrMan {
     }
 
     pub fn reachable(&self, net: OnlyNet) -> bool {
-        if !self.only_net.is_empty() && !self.only_net.contains(&net) {
+        if !net.allowed_by(&self.only_net) {
             return false;
         }
         match net {
@@ -545,7 +571,9 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn dialable(&self, addr: NetAddr) -> bool {
-        !matches!(addr, NetAddr::Name { .. }) && self.reachable(OnlyNet::of(addr))
+        !matches!(addr, NetAddr::Name { .. })
+            && !matches!(addr, NetAddr::I2p { port, .. } if port != 0)
+            && self.reachable(OnlyNet::of(addr))
     }
 
     #[doc(hidden)]
@@ -561,20 +589,15 @@ impl AddrMan {
         }
     }
 
-    /// Like [`Self::take_dial_candidates`] plus onion and I2P rows this process can dial.
-    ///
-    /// `overlay_live` says an outbound onion or I2P peer is already live. A
-    /// batch of two or more always keeps one slot for an eligible overlay row.
-    /// A one-peer batch takes that slot only when `overlay_live` is false, so
-    /// a lost onion peer is replaced by the next single redial. Onion and I2P
-    /// rows take no netgroup: Core's one-outbound-per-group rule leaves those
-    /// networks out.
+    /// Reachable dial candidates with independent fresh opportunities for
+    /// networks absent from full-relay/manual peers and pending dials.
+    /// Existing tiers, recent-attempt pacing and netgroup exclusions apply.
     pub fn take_dial_candidates_net(
         &self,
         max: usize,
         exclude: &HashSet<NetAddr>,
         occupied: &[SocketAddr],
-        overlay_live: bool,
+        represented: &[NetAddr],
     ) -> Vec<NetAddr> {
         let ip_ex: HashSet<SocketAddr> = exclude
             .iter()
@@ -584,7 +607,7 @@ impl AddrMan {
         // `ip_paced`: every eligible IP row was tried recently, so `ip` is
         // the one paced redial. Overlay rows must not take the slots the
         // other IP rows are due on later passes: this pass adds one at most.
-        let (ip, ip_paced) = self.pick_dial_candidates(max, &ip_ex, occupied);
+        let (ip, ip_paced) = self.pick_dial_candidates(self.len(), &ip_ex, occupied);
         let ip: Vec<NetAddr> = ip.into_iter().map(NetAddr::from_socket).collect();
         let now = Instant::now();
         let mut overlay: Vec<(u8, NetAddr)> = self
@@ -614,32 +637,93 @@ impl AddrMan {
                 overlay.retain(|(_, a)| !self.recently_attempted_addr(*a, now));
             }
         }
-        let mut out = ip;
-        // A full clearnet batch used to return before any onion or I2P row.
-        // Keep one slot for the best eligible overlay. A one-peer batch keeps
-        // it only while no overlay outbound is live. An overlay that was only
-        // kept as a fallback (every row attempted inside the recent window)
-        // does not displace a clearnet row.
-        let overlay_fresh = overlay
-            .iter()
-            .any(|(_, a)| !self.recently_attempted_addr(*a, now));
-        if overlay_fresh && out.len() >= max && (max >= 2 || !overlay_live) {
-            out.pop();
+        let room = if ip_paced { max.min(ip.len() + 1) } else { max };
+        let mut out: Vec<_> = ip.iter().copied().take(max).collect();
+        let pool: Vec<_> = ip
+            .into_iter()
+            .chain(overlay.into_iter().map(|(_, a)| a))
+            .collect();
+        let mut offered = Vec::new();
+        let mut offers = Vec::new();
+        for &addr in &pool {
+            let net = OnlyNet::of(addr);
+            if offered.contains(&net)
+                || self.flags_of(&addr).dial_tier() >= 2
+                || self.recently_attempted_addr(addr, now)
+            {
+                continue;
+            }
+            offered.push(net);
+            if represented.iter().any(|a| OnlyNet::of(*a) == net)
+                || (max != 1 && out.iter().any(|a| OnlyNet::of(*a) == net))
+            {
+                continue;
+            }
+            offers.push(addr);
         }
-        let room = if ip_paced {
-            max.min(out.len() + 1)
+        // A single free slot gets one network draw. Later offers must not
+        // replace it, or the last network in book order can starve the rest.
+        let offers = if max == 1 {
+            random_network_candidate(&offers).into_iter().collect()
         } else {
-            max
+            offers
         };
-        for (_, a) in overlay {
+        for addr in offers {
+            if out.len() >= room {
+                let victim = out.iter().rposition(|old| {
+                    let old_net = OnlyNet::of(*old);
+                    represented.iter().any(|a| OnlyNet::of(*a) == old_net)
+                        || out.iter().filter(|a| OnlyNet::of(**a) == old_net).count() > 1
+                        || (!ip_paced && self.flags_of(old).dial_tier() >= 2)
+                        || max == 1
+                });
+                let Some(victim) = victim else { continue };
+                out.remove(victim);
+            }
+            if out.len() < room {
+                out.push(addr);
+            }
+        }
+        for addr in pool {
             if out.len() >= room {
                 break;
             }
-            if !out.contains(&a) {
-                out.push(a);
+            if !out.contains(&addr) {
+                out.push(addr);
             }
         }
         out
+    }
+
+    /// One eligible missing-network probe, retaining ordinary candidate
+    /// rules but never bypassing cooldown or retrying incompatible peers.
+    pub fn missing_network_candidate(
+        &self,
+        exclude: &HashSet<NetAddr>,
+        occupied: &[SocketAddr],
+        represented: &[NetAddr],
+    ) -> Option<NetAddr> {
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        for net in OnlyNet::ALL {
+            if !self.reachable(net) || represented.iter().any(|a| OnlyNet::of(*a) == net) {
+                continue;
+            }
+            let mut excluded = exclude.clone();
+            excluded.extend(self.order.iter().copied().filter(|a| {
+                OnlyNet::of(*a) != net
+                    || self.recently_attempted_addr(*a, now)
+                    || self.flags_of(a).is_incompatible()
+                    || matches!(a, NetAddr::I2p { port, .. } if *port != 0)
+            }));
+            if let Some(addr) = self
+                .take_dial_candidates_net(1, &excluded, occupied, represented)
+                .first()
+            {
+                candidates.push(*addr);
+            }
+        }
+        random_network_candidate(&candidates)
     }
 
     #[doc(hidden)]
@@ -876,7 +960,10 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
-        if normalized || other_seen > self_seen {
+        if normalized {
+            self.seen.insert(addr, other_seen);
+            self.seen_replaced.remove(&addr);
+        } else if other_seen > self_seen {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
         }
@@ -1203,13 +1290,17 @@ impl AddrMan {
     /// [`Self::take_dial_candidates`], and whether the pick is the paced
     /// redial of a recently attempted row. The caller gets the decision, not
     /// a second reading of the clock.
-    fn pick_dial_candidates(
+    #[doc(hidden)]
+    pub fn pick_dial_candidates(
         &self,
         max: usize,
         exclude: &HashSet<SocketAddr>,
         occupied: &[SocketAddr],
     ) -> (Vec<SocketAddr>, bool) {
-        if max == 0 || self.order.is_empty() {
+        if max == 0 {
+            return (Vec::new(), false);
+        }
+        if self.order.is_empty() {
             return (Vec::new(), false);
         }
         let mut ranked: Vec<(u8, bool, bool, SocketAddr)> = self
@@ -1287,7 +1378,10 @@ impl AddrMan {
         offset: usize,
         occupied: &[SocketAddr],
     ) -> Vec<SocketAddr> {
-        if self.order.is_empty() || max == 0 {
+        if self.order.is_empty() {
+            return Vec::new();
+        }
+        if max == 0 {
             return Vec::new();
         }
         let exclude: HashSet<SocketAddr> = occupied.iter().copied().collect();
@@ -1411,9 +1505,11 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
-        if !saw_magic && am.is_empty() {
-            // Empty or comment-only without magic — treat as empty book.
-            return Ok(Self::new());
+        if !saw_magic {
+            if am.is_empty() {
+                // Empty or comment-only without magic — treat as empty book.
+                return Ok(Self::new());
+            }
         }
         am.trim_to_cap(MAX_ADDR_MAN);
         am.sort_order_ipv4_first();

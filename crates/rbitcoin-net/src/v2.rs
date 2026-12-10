@@ -10,7 +10,7 @@
 
 use crate::codec::{
     command_bytes_ok, encode_is_cpu_heavy, FramedMessage, MAX_HEADERS_RESULTS, MAX_INV_SIZE,
-    MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH,
+    MAX_LOCATOR_SZ, MAX_PROTOCOL_MESSAGE_LENGTH, MAX_SUBVERSION_LENGTH,
 };
 use crate::error::NetError;
 use bip324::futures::{Protocol, ProtocolReader, ProtocolSessionReader, ProtocolWriter};
@@ -576,6 +576,9 @@ pub fn command_from_12(cmd12: &[u8; 12]) -> Result<String, NetError> {
 /// Encode a P2P application message as BIP324 packet contents (short/long type + payload).
 pub fn encode_v2_contents(payload: NetworkMessage) -> Result<Vec<u8>, NetError> {
     match &payload {
+        NetworkMessage::Version(v) if v.user_agent.len() > MAX_SUBVERSION_LENGTH => {
+            return Err(NetError::MessageTooLarge(v.user_agent.len()));
+        }
         NetworkMessage::Inv(v) | NetworkMessage::GetData(v) | NetworkMessage::NotFound(v)
             if v.len() > MAX_INV_SIZE =>
         {
@@ -887,16 +890,6 @@ where
 /// Encrypt and send one application message.
 pub async fn write_v2_msg(writer: &mut V2Writer, payload: NetworkMessage) -> Result<(), NetError> {
     let contents = encode_v2_contents(payload)?;
-    write_v2_contents(writer, contents).await
-}
-
-/// Like [`write_v2_msg`]. A heavy payload encodes on `rbtc-scripts-*`.
-/// A short header batch and an inv list of 64 or fewer stay on the caller.
-pub async fn write_v2_msg_offload(
-    writer: &mut V2Writer,
-    payload: NetworkMessage,
-) -> Result<(), NetError> {
-    let contents = encode_v2_payload(payload).await?;
     write_v2_contents(writer, contents).await
 }
 

@@ -147,6 +147,7 @@ fn slot(id: usize) -> (PeerSlot, mpsc::UnboundedReceiver<PeerCmd>) {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, id as u8)), 8333);
     (
         PeerSlot {
+            rpc_id: None,
             id,
             addr,
             net: rbitcoin_net::NetAddr::from_socket(addr),
@@ -563,14 +564,28 @@ fn continued_header_silence_disconnects_even_with_fresh_block_progress() {
     }
 }
 
+/// Fill an empty queue to the soft cap with dummy hashes. The full queue is
+/// built once and cloned: filling 64,000 hashes costs each test tens of ms.
 fn fill_queue(st: &mut IbdWorkState) {
-    for i in 0..ORDERED_HEADERS_SOFT_CAP {
-        let mut b = [0u8; 32];
-        b[28..32].copy_from_slice(&(i as u32).to_le_bytes());
-        let h = BlockHash::from_byte_array(b);
-        st.ordered.push_back(h);
-        st.ordered_set.insert(h);
-    }
+    use rbitcoin_ibd::ibd::state::BlockHashSet;
+    use std::collections::VecDeque;
+    use std::sync::OnceLock;
+    static FULL: OnceLock<(VecDeque<BlockHash>, BlockHashSet)> = OnceLock::new();
+    let (ordered, set) = FULL.get_or_init(|| {
+        let mut ordered = VecDeque::with_capacity(ORDERED_HEADERS_SOFT_CAP);
+        let mut set = BlockHashSet::default();
+        for i in 0..ORDERED_HEADERS_SOFT_CAP {
+            let mut b = [0u8; 32];
+            b[28..32].copy_from_slice(&(i as u32).to_le_bytes());
+            let h = BlockHash::from_byte_array(b);
+            ordered.push_back(h);
+            set.insert(h);
+        }
+        (ordered, set)
+    });
+    assert!(st.ordered.is_empty(), "fill_queue fills an empty queue");
+    st.ordered.clone_from(ordered);
+    st.ordered_set.clone_from(set);
 }
 
 #[test]

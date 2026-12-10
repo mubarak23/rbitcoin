@@ -21,7 +21,7 @@ pub const BQ_ASSIGN_STOP_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Blocks confirm can take in one soft confirm window at `rate` (ceil).
 ///
-/// Rate unknown / non-positive → `0` (no densify ahead when restricted).
+/// Rate unknown or not above `1e-9` → `0` (no densify ahead when restricted).
 pub fn soft_confirm_window_n(rate_blocks_per_s: Option<f64>) -> u32 {
     let rate = rate_blocks_per_s
         .filter(|r| r.is_finite() && *r > 1e-9)

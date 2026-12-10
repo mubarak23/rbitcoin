@@ -10,7 +10,7 @@ update that file — do not paste a parallel spec.
 |----------|-------|------|
 | Operator / new human | [`README.md`](../README.md) → [`OPERATOR.md`](../OPERATOR.md) | Task routes into setup, operations, storage/indexes, client interfaces, and field notes |
 | Product / interop | [`COMPAT.md`](../COMPAT.md) | Intentional differences, Electrum/RPC surface |
-| Contributor (human) | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (any OS, no Nix), principles, issue and review text, review checklist, comments-as-smell, CI commands |
+| Contributor (human) | [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (any OS, no Nix), principles, when to open an issue, automated review order, issue and review text, review checklist, comments-as-smell, CI commands |
 | Agent | [`AGENTS.md`](../AGENTS.md) | Short hard rules + pointers (not a second design book) |
 | On-disk | [`SCHEMA.md`](../SCHEMA.md) | Current bytes; soft migrate / bump / refuse; history in [`SCHEMA_HISTORY.md`](../SCHEMA_HISTORY.md) |
 | Confirm / store implementer | [`invariants.md`](./invariants.md) + [`concurrency.md`](./concurrency.md) | Stage IO, leftover union, roles, tip commit |
@@ -47,7 +47,7 @@ into `AGENTS.md`.
 | [`operator/mainnet.md`](./operator/mainnet.md) | Mainnet runbook: catch-up, milestone, wallets after tip. |
 | [`experimental-mainnet.md`](./experimental-mainnet.md) | Pointer. The runbook moved to `operator/mainnet.md`. |
 | [`rpc.md`](./rpc.md) | Core-class JSON-RPC subset. |
-| [`consensus-tests.md`](./consensus-tests.md) | Rules we own vs Core corpora. |
+| [`consensus-tests.md`](./consensus-tests.md) | Rules we own vs Core corpora, and the bitcoin-consensus-spec release gate. |
 | [`blvm-consensus-crosswalk.md`](./blvm-consensus-crosswalk.md) | BLVM register ids mapped to our code and tests. Gaps both ways stay there. |
 | [`core-functional.md`](./core-functional.md) | Core functional harness. |
 | [`overlay-functional.md`](./overlay-functional.md) | Private Tor / i2pd / cjdns mesh harness (labeled / nightly). |
@@ -72,11 +72,11 @@ into `AGENTS.md`.
 |-----|------|
 | [`README.md`](../README.md) | Product pitch + short pointer table (this map is the rest). |
 | [`OPERATOR.md`](../OPERATOR.md) | Task index into [`operator/`](./operator/). |
-| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (rustup; Linux / macOS / Windows) + human+agent principles + issue and review text + checklist. |
+| [`CONTRIBUTING.md`](../CONTRIBUTING.md) | Getting started (rustup; Linux / macOS / Windows) + human+agent principles + opening a change (issue optional, CodeRabbit then rearden-grok) + issue and review text + checklist. |
 | [`AGENTS.md`](../AGENTS.md) | Harness-injected agent contract (hard rules + pointers; not a second design book). |
 | `crates/*/AGENTS.md` | Crate index: neighbors, read-first owners, verify command. Owns no facts. |
 | [`COMPAT.md`](../COMPAT.md) | Product surface. |
-| [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting. |
+| [`SECURITY.md`](../SECURITY.md) | Vulnerability reporting (email or a private GitHub security advisory), including remote denial of service. |
 | [`CHANGELOG.md`](../CHANGELOG.md) | Published release notes. Unreleased fragments: [`changelog.d/`](../changelog.d/). Process: [`releases.md`](./releases.md). |
 | [`SCHEMA.md`](../SCHEMA.md) | Current on-disk schema (`SCHEMA_VERSION` home). Soft migrate / bump / refuse. |
 | [`SCHEMA_HISTORY.md`](../SCHEMA_HISTORY.md) | Prior versions and migrations. |

@@ -1424,14 +1424,11 @@ pub fn bip34_ancestry_skips_bip30(
     ctx: &rbitcoin_consensus::ValidationContext<'_>,
     ancestor: Option<bitcoin::BlockHash>,
 ) -> bool {
-    let height = ctx.height.0;
-    if ctx.params.bip34_hash.is_none() || height <= ctx.params.btc.bip34_height {
-        return false;
-    }
     // `ancestor` is resolved once for this write. Not `get_header_plan`:
-    // that plan can be a sibling fork.
+    // that plan can be a sibling fork. `bip30_skipped_for_bip34_ancestry`
+    // already returns false with no BIP34 hash and at or below BIP34 height.
     ctx.params
-        .bip30_skipped_for_bip34_ancestry(height, ancestor)
+        .bip30_skipped_for_bip34_ancestry(ctx.height.0, ancestor)
 }
 
 #[doc(hidden)]

@@ -102,10 +102,9 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
                 smoke = true;
                 i += 1;
             }
-            "--conf" => match take_arg(args, &mut i, "--conf") {
-                Ok(v) => conf_path = Some(PathBuf::from(v)),
-                Err(c) => return Err(c),
-            },
+            "--conf" => {
+                conf_path = Some(PathBuf::from(take_arg(args, &mut i, "--conf")?));
+            }
             other if other.starts_with("--conf=") => {
                 let v = &other["--conf=".len()..];
                 if v.is_empty() {
@@ -115,18 +114,12 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
                 conf_path = Some(PathBuf::from(v));
                 i += 1;
             }
-            "--log-level" => match take_arg(args, &mut i, "--log-level") {
-                Ok(raw) => match parse_log_level(&raw) {
-                    Ok(v) => log_level_cli = Some(v),
-                    Err(c) => return Err(c),
-                },
-                Err(c) => return Err(c),
-            },
+            "--log-level" => {
+                let raw = take_arg(args, &mut i, "--log-level")?;
+                log_level_cli = Some(parse_log_level(&raw)?);
+            }
             other if other.starts_with("--log-level=") => {
-                match parse_log_level(&other["--log-level=".len()..]) {
-                    Ok(v) => log_level_cli = Some(v),
-                    Err(c) => return Err(c),
-                }
+                log_level_cli = Some(parse_log_level(&other["--log-level=".len()..])?);
                 i += 1;
             }
             other => match parse_cli_flag(args, &mut i, other) {
@@ -192,7 +185,10 @@ pub fn apply_operator_kvs(
 }
 
 fn merge_external_endpoints(endpoints: &mut Vec<ExternalEndpoint>, file_count: usize) {
-    if file_count == 0 || file_count == endpoints.len() {
+    if file_count == 0 {
+        return;
+    }
+    if file_count == endpoints.len() {
         return;
     }
     let cli = endpoints.split_off(file_count);
@@ -240,6 +236,7 @@ pub fn finish_operator_config(
     }
     config.rpc.package_dialect |= env.rpc_package_dialect;
     config.rpc.wait_tip_idle |= env.rpc_wait_tip_idle;
+    config.rpc.wait_received_blocks |= env.rpc_wait_received_blocks;
     config.resolve_listen_defaults();
     if let Err(e) = config.seal_trust_peer() {
         eprintln!("error: {e}");
@@ -383,12 +380,12 @@ pub fn operator_usage() -> String {
     [--i2p-sam [HOST:PORT]] [--i2p-accept-incoming] \\\n\
     [--electrum-listen ADDR] [--esplora-listen ADDR] [--electrum-onion[=0|1]] [--esplora-onion[=0|1]] [--electrum-i2p[=0|1]] [--esplora-i2p[=0|1]] [--health-listen [ADDR]] [--metrics] \\\n\
     [--sv2-tp-listen ADDR] [--sv2-tp-authority-sec KEY] [--sv2-tp-authority-sec-file PATH] [--sv2-tp-cert-validity SECS] [--sv2-tp-stale-grace SECS] [--sv2-tp-idle-timeout SECS] [--sv2-tp-fee-delta SATS] [--sv2-tp-template-interval SECS] [--sv2-tp-netgroup-sessions N] \\\n\
-    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
+    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
     [--rpc] [--rpc-listen [ADDR]] [--rest] [--rpc-socket PATH] [--rpc-token-file PATH] [--rpc-cookie-file PATH] [--rpc-cookie-perms owner|group|all] [--rpc-work-queue N] [--rpc-client-version N] \\\n\
     [--milestone HEIGHT] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
     [--mempool-size-mb N] [--mempool-expiry HOURS] \\\n\
-    [--test-activation-height name@HEIGHT] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
+    [--test-activation-height name@HEIGHT] [--version-bits-params deployment:start:end[:min_activation_height]] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
     [--net-permission SPEC] [--net-permission-bind SPEC] [--net-permission-relay[=0|1]] [--net-permission-force-relay[=0|1]] \\\n\
     [--blocks-only] [--prefill-compact[=0|1]] [--min-relay-tx-fee BTC] \\\n\
     [--limit-cluster-count N] [--limit-cluster-size KVB] [--peer-timeout SECS] \\\n\
@@ -423,8 +420,7 @@ Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the sam
   failed AUTH is a start error. Unset: no control connection.\n\
   --tor-control-cookie PATH (default /run/tor/control.authcookie). --tor-control-password PASS.\n\
   --i2p-sam [HOST:PORT] SAM v3 to system i2pd (default 127.0.0.1:7656). --only-net=i2p requires it.\n\
-  --i2p-accept-incoming persist {{datadir}}/i2p/p2p.priv and STREAM FORWARD to the ordinary P2P listener. P2P only.\n\
-  With --no-listen and an implicit native Tor listener, SAM uses a separate loopback listener.\n\
+  --i2p-accept-incoming persist {{datadir}}/i2p/p2p.priv and accept native I2P peers. Works with --listen=0; needs --max-inbound greater than 0. P2P only.\n\
   --listen ADDR:PORT=onion marks one Tor forwarding listener. Source-IP grants skip this listener.\n\
   --listen-onion ADD_ONION to the marked listener. Without an explicit =onion bind, opens a dedicated loopback listener.\n\
   With automatic P2P listening, its port is the network P2P default plus one. Otherwise the OS picks a free port.\n\
@@ -442,9 +438,14 @@ Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the sam
 Scripthash: --sh-index (default off) builds Class B for Electrum/Esplora address history.\n\
 Block filters: --block-filter-index (default off) builds BIP158 basic filters. Independent of --sh-index.\n\
   Electrum/Esplora start without it; scripthash/address methods fail closed.\n\
-  --prune-seqsigwit keep witness only for the last 288 heights, in store/seqsigwit.window/{{height}}.bin plus a RAM cache.\n\
+  --prune-seqsigwit keep witness for a recent window, in store/seqsigwit.keep/{{height}}.ssw plus a RAM cache.\n\
     seqsigwit.body stays a header. Enabling the flag on an archive copies that window out and cuts the stem. Advertise NETWORK_LIMITED.\n\
     Unpruned nodes read seqsigwit.body. txout, input, txstat, and filters are not pruned.\n\
+  --prune-seqsigwit-keep-heights N how many recent heights stay (default 288, floor 288, no maximum;\n\
+    omitting the flag is 288; above 20160 warns when --prune-seqsigwit is also set, and is still accepted).\n\
+    Growing N does not bring back a height already dropped. Lowering N drops the extra heights at the next\n\
+    pruned start when that cut is allowed.\n\
+    The decoded RAM cache stays at most 288 heights.\n\
   --prune-seqsigwit-ram-threshold-bytes N RAM cap for that cache (default 268435456; 0 keeps nothing in RAM).\n\
   --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates (default 10000; 0 = unlimited). A height-ascending page that closes before reading every create is still served, and so is a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
   --heavy-sh-creates N runs unpaged Electrum/Esplora joins with more than N creates one at a time across the node (default 10000; 0 = no limit). Lighter joins stay parallel.\n\
@@ -460,8 +461,9 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
   --electrum-i2p / --esplora-i2p (default off) I2P destination and STREAM FORWARD for that listener. Need --i2p-sam and the same TCP listen.\n\
 Silent payments: --sp-tweaks (default off) writes/serves the thin BIP-352 tweak index.\n\
   With --prune-seqsigwit, turn it on before taproot, or later once every\n\
-  height from that origin through the dropped range is sealed or still in\n\
-  the last 288 blocks. Turning prune on after the index is built is allowed\n\
+  height from that origin through the dropped range is sealed or still inside\n\
+  the keep window (--prune-seqsigwit-keep-heights, default 288).\n\
+  Turning prune on after the index is built is allowed\n\
   when the index covers every height the cut will drop. Sealed rows stay served.\n\
   Omitting --sp-tweaks while those files exist and prune is on logs how many\n\
   blocks remain before the index cannot be enabled again.\n\
@@ -486,7 +488,7 @@ RPC: --rpc unix socket {{datadir}}/rpc.sock; --rpc-listen [ADDR] adds TCP (defau
 Cold files: --datadir-cold PATH puts append-only IBD files under PATH/store\n\
   (seqsigwit, txstat, input, and blockfilter / sp_tweaks once enabled).\n\
   Default (flag omitted): those files live under --datadir. --prune-seqsigwit\n\
-  is separate: witness lives only in the 288 hot height files, and seqsigwit.body stays a header.\n\
+  is separate: witness lives only in the hot height files, and seqsigwit.body stays a header.\n\
   --datadir-hdd says the main datadir is rotating media. The node does not probe the device. When --store-read-budget is omitted or 0, API store reads are limited to 1.\n\
   Default off keeps the SSD confirm schedule.\n\
 Conf: --conf FILE (snake_case key=value; CLI kebab overrides conf). See OPERATOR.md and docs/rpc.md.\n\

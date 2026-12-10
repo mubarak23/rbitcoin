@@ -8,6 +8,8 @@ pub mod array_le;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
+pub mod disjoint_bits;
+#[doc(hidden)]
 pub mod heap_bytes;
 #[doc(hidden)]
 pub mod hex;
@@ -25,14 +27,17 @@ pub mod script_sigops;
 pub mod script_worker;
 #[doc(hidden)]
 pub mod scriptnum;
+pub mod sha256;
 
 pub use compact::{
-    compact_size_len, read_compact_size, read_compact_size_from, read_uleb128, uleb128_len,
-    write_compact_size, write_uleb128, write_uleb128_into, PackError,
+    read_compact_size, read_compact_size_from, read_uleb128, uleb128_len, write_compact_size,
+    write_uleb128, write_uleb128_into, PackError,
 };
+pub use disjoint_bits::DisjointBits;
 pub use hex::{
-    decode as hex_decode, display_hash_hex, encode as hex_encode, parse_display_hash32,
-    parse_hash32_hex, scripthash_display_hex, HexToArrayError, HexToBytesError,
+    decode as hex_decode, display_hash_hex, display_hash_hex_bytes, encode as hex_encode,
+    parse_display_hash32, parse_hash32_hex, scripthash_display_hex, HexToArrayError,
+    HexToBytesError,
 };
 pub use loc_simd::{deinterleave_pairs_u8x8, inclusive_u8x8_times_8};
 pub use median_time::{median_time_past_times, MedianWindow};
@@ -51,14 +56,17 @@ pub use script_opcode::{
 pub use script_sigops::script_sigop_count;
 pub use script_worker::{assert_not_script_worker, on_script_worker, set_script_worker};
 pub use scriptnum::{
-    scriptnum_decode, scriptnum_decode_width, scriptnum_encode, scriptnum_is_minimal,
+    scriptnum_decode, scriptnum_decode_locktime, scriptnum_encode, scriptnum_is_minimal,
     ScriptNumError,
 };
 
 use std::fmt;
 
-/// Workspace schema / API version string for diagnostics.
+/// Workspace package version string for diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Maximum byte length of a P2P `version` user-agent string (Bitcoin Core `MAX_SUBVERSION_LENGTH`).
+pub const MAX_SUBVERSION_LENGTH: usize = 256;
 
 /// BIP14 user-agent / `getnetworkinfo.subversion`.
 ///
@@ -88,9 +96,9 @@ pub fn rbitcoin_subversion(
             .join("; ");
         format!("/rbitcoin:{pkg_version}({joined})/")
     };
-    if s.len() > 256 {
+    if s.len() > MAX_SUBVERSION_LENGTH {
         return Err(format!(
-            "Total length of network version string ({}) exceeds maximum length (256). Reduce the number or size of uacomments.",
+            "Total length of network version string ({}) exceeds maximum length ({MAX_SUBVERSION_LENGTH}). Reduce the number or size of uacomments.",
             s.len()
         ));
     }

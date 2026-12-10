@@ -19,18 +19,16 @@ impl fmt::Display for ScriptNumError {
 
 impl std::error::Error for ScriptNumError {}
 
-pub fn scriptnum_encode(mut n: i64) -> Vec<u8> {
+pub fn scriptnum_encode(n: i64) -> Vec<u8> {
     if n == 0 {
         return vec![];
     }
     let neg = n < 0;
-    if neg {
-        n = -n;
-    }
+    let mut abs = n.unsigned_abs();
     let mut out = Vec::new();
-    while n > 0 {
-        out.push((n & 0xff) as u8);
-        n >>= 8;
+    while abs > 0 {
+        out.push((abs & 0xff) as u8);
+        abs >>= 8;
     }
     if out.last().map(|b| b & 0x80 != 0).unwrap_or(false) {
         out.push(if neg { 0x80 } else { 0x00 });
@@ -51,16 +49,17 @@ pub fn scriptnum_is_minimal(vch: &[u8]) -> bool {
     true
 }
 
+/// An arithmetic operand: at most four bytes.
 pub fn scriptnum_decode(v: &[u8], require_minimal: bool) -> Result<i64, ScriptNumError> {
-    scriptnum_decode_width(v, 4, require_minimal)
+    decode(v, 4, require_minimal)
 }
 
-/// `max_len` 4 is arithmetic; CLTV/CSV use 5 so a full u32 encodes as positive.
-pub fn scriptnum_decode_width(
-    v: &[u8],
-    max_len: usize,
-    require_minimal: bool,
-) -> Result<i64, ScriptNumError> {
+/// A CLTV or CSV operand: at most five bytes, so a full u32 encodes as positive.
+pub fn scriptnum_decode_locktime(v: &[u8], require_minimal: bool) -> Result<i64, ScriptNumError> {
+    decode(v, 5, require_minimal)
+}
+
+fn decode(v: &[u8], max_len: usize, require_minimal: bool) -> Result<i64, ScriptNumError> {
     if v.len() > max_len {
         return Err(ScriptNumError::Overflow);
     }

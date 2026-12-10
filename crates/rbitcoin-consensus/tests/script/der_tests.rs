@@ -77,9 +77,7 @@ fn bip66_encoding_edge_cases() {
     ]));
     // S marker wrong
     let mut sm = valid_der_sig();
-    sm[4] = 0x03; // after R len=1 at [3]=1, S tag at index 4
-                  // structure: [0]=30 [1]=06 [2]=02 [3]=01 [4]=R [5]=02 [6]=01 [7]=S [8]=ht
-                  // Actually valid_der is 30 06 02 01 01 02 01 01 01 so S tag at [5]
+    sm[4] = 0x03;
     let mut sm = valid_der_sig();
     sm[5] = 0x03;
     assert!(!is_valid_signature_encoding(&sm));

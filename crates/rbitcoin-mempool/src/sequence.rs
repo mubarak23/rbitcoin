@@ -55,8 +55,13 @@ pub struct RemovedRow {
     pub reason: RemovalReason,
 }
 
-/// The rows still held, oldest first. Every committed removal numbered
-/// `oldest` or later is in `rows`.
+/// The rows still held, in increasing `seq` order. `oldest` is a lower bound
+/// on every held row's sequence: it moves past a row only when the ring
+/// overflows and drops that row.
+///
+/// Sequence numbers are sparse. An insert or an undo writes no row, and a
+/// committed row can be retracted, so a missing number does not mean there
+/// was no removal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedRows {
     pub oldest: u64,

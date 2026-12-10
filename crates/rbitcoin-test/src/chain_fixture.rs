@@ -87,8 +87,8 @@ fn copy_store_tree(src: &Path, dst: &Path) {
 /// Copy the process-lifetime plain-regtest mature chain into `store` and open it.
 ///
 /// A non-empty directory, or params that are not plain regtest, is mined into
-/// that store and does not read or write the shared pad. Header timestamps
-/// stay the pad's.
+/// that store and does not read or write the shared pad. The copy path keeps
+/// the pad's header timestamps.
 pub fn open_mature_regtest_with_spend(
     store: impl AsRef<Path>,
     params: &ChainParams,

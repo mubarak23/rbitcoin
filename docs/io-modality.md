@@ -170,7 +170,9 @@ IOCP. Ring depth **128** (merge may grow). `RBITCOIN_IO=pread` forces libc.
 | Object | Tier | Notes |
 |--------|------|--------|
 | **`txout.body`** | L0 | Hot outs (pin / SH / Electrum tweaks); pread/pwrite/uring |
-| **`seqsigwit.body`** | L0 | Cold ins+witness; reconstruct / getdata only |
+| **`seqsigwit.body`** | L0 | Cold ins+witness; reconstruct / getdata only. Prune mode does not read it |
+| **`seqsigwit.keep/{height}.ssw`** | L0 | Pruned witness, one file per retained height. One fd: positional pread of the header, the locator window, and the coalesced body span, then close. Not mmap, not `RBITCOIN_IO` |
+| **`seqsigwit.pins`** | RAM | Full read at open, then the height map. Writes are a synced rename |
 | **`spent.body`** | L0 | 8 B×n_out sole-spender, sparse. Class A moves its published end and writes no bytes; every spend is a `spent.delta` note. A checkpoint's fold writes whole pages, the only writer |
 | **`create.loc` / `seqsigwit.loc`** | L0 | FdOnly 2 B/create (hot) / u16 (cold); leftover `spent.off` unlinked. `create.loc` leftover stamp: batched window preads, sum/read through max fk in-window, running-sum + SIMD deinterleave (no loc L2) |
 | **`tx.head` segments** | L0 | Open tail: private slot table (probe + insert hop, no syscall; slots carry a 7-bit fingerprint). No page `pwrite`. Shutdown writes that table once. Sealed: mmap `.fuse8` (heap `fuse8=0`); packed BDZ `g` FdOnly 4 KiB page stream (`KIND_MPHF_G`); MPHF output is `rel−1` |

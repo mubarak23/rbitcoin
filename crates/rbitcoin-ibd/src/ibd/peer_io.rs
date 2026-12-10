@@ -15,11 +15,14 @@ use rbitcoin_net::codec::{FramedMessage, MAX_INV_SIZE};
 use rbitcoin_net::error::NetError;
 use rbitcoin_net::msg_decode::spawn_decode_then_with_err;
 use rbitcoin_net::peer::{
-    connect_and_handshake_timed, HandshakePolicy, BAN_SCORE_THRESHOLD, HANDSHAKE_TIMEOUT,
+    connect_and_handshake_timed, write_counted, write_queued_peer_out, HandshakePolicy,
+    BAN_SCORE_THRESHOLD, HANDSHAKE_TIMEOUT, MAX_ADDR_TO_SEND, SESSION_HEARTBEAT,
 };
 use rbitcoin_net::peer_dos::{PeerRateLimiter, RATE_LIMIT_BAN_SCORE};
-use rbitcoin_net::peers::PongSlot;
-use rbitcoin_net::v2::{read_v2_frame_with_progress, write_v2_msg_offload, V2Reader, V2Writer};
+use rbitcoin_net::peers::{LivePeer, PeerEndpoint, PeerHub, PongSlot};
+use rbitcoin_net::send_queue::PeerOutRx;
+use rbitcoin_net::v1::PeerWriter;
+use rbitcoin_net::v2::{encode_v2_payload, read_v2_frame_with_progress, V2Reader, V2Writer};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -79,6 +82,7 @@ pub enum PeerEvent {
     /// `from` is the peer's endpoint: its slot may not be installed yet.
     Addrs {
         peer: usize,
+        rpc_id: Option<u64>,
         from: rbitcoin_net::NetAddr,
         /// `(claimed time, address)` as gossiped; the time is untrusted.
         addrs: Vec<(u32, rbitcoin_net::NetAddr)>,
@@ -98,13 +102,18 @@ pub enum PeerEvent {
 pub struct PeerEventSinks {
     pub body: mpsc::UnboundedSender<PeerEvent>,
     pub ctrl: mpsc::UnboundedSender<PeerEvent>,
+    /// Existing reported peer, independent of the IBD slot-install order.
+    pub rpc_id: Option<u64>,
 }
 
 impl PeerEventSinks {
     pub fn send_body(&self, ev: PeerEvent) {
         let _ = self.body.send(ev);
     }
-    pub fn send_ctrl(&self, ev: PeerEvent) {
+    pub fn send_ctrl(&self, mut ev: PeerEvent) {
+        if let PeerEvent::Addrs { rpc_id, .. } = &mut ev {
+            *rpc_id = self.rpc_id;
+        }
         let _ = self.ctrl.send(ev);
     }
 }
@@ -113,6 +122,8 @@ pub struct PeerSlot {
     pub id: usize,
     pub addr: SocketAddr,
     pub net: rbitcoin_net::NetAddr,
+    /// Only unreported IBD slots contribute to the catch-up count aggregate.
+    pub rpc_id: Option<u64>,
     pub cmd_tx: mpsc::UnboundedSender<PeerCmd>,
     /// Hashes currently requested from this peer.
     pub in_flight: super::state::BlockHashSet,
@@ -162,8 +173,6 @@ pub struct PeerSlot {
 pub const LATE_ANSWER_MS: u64 = 120_000;
 
 /// Empty side-set and solicited counters for a new [`PeerSlot`].
-/// New counters at zero. `Default` builds the same triple.
-#[cfg_attr(false, mutants::skip)]
 pub fn solicit_track() -> (
     Arc<Mutex<super::state::BlockHashSet>>,
     Arc<AtomicU64>,
@@ -559,13 +568,11 @@ pub fn try_light_decode_permit(sem: &Arc<Semaphore>) -> Option<OwnedSemaphorePer
     Arc::clone(sem).try_acquire_owned().ok()
 }
 
-#[doc(hidden)]
-pub fn misbehavior_disconnect(rate: &mut PeerRateLimiter, ban_score: &mut u32, n: usize) -> bool {
-    if rate.note(n) {
-        return false;
-    }
-    *ban_score = ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
-    *ban_score >= BAN_SCORE_THRESHOLD
+/// One charge of a frame against the peer window.
+enum RateCharge {
+    Fits,
+    Over,
+    Disconnect,
 }
 
 #[doc(hidden)]
@@ -588,10 +595,12 @@ pub fn relay_addr(
     sinks: &PeerEventSinks,
     list: &[(u32, bitcoin::p2p::address::Address)],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addr(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
             peer: id,
+            rpc_id: None,
             from,
             addrs,
         });
@@ -605,10 +614,12 @@ pub fn relay_addrv2(
     sinks: &PeerEventSinks,
     list: &[bitcoin::p2p::address::AddrV2Message],
 ) {
+    let list = &list[..list.len().min(MAX_ADDR_TO_SEND)];
     let addrs = net_addrs_from_addrv2(list);
     if !addrs.is_empty() {
         sinks.send_ctrl(PeerEvent::Addrs {
             peer: id,
+            rpc_id: None,
             from,
             addrs,
         });
@@ -657,7 +668,6 @@ pub fn ibd_mono_ms() -> u64 {
 
 /// `0` means no stamp yet. A running test is already past that millisecond.
 #[doc(hidden)]
-#[cfg_attr(false, mutants::skip)]
 pub fn wait_past_mono_sentinel() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
     while ibd_mono_ms() == 0 {
@@ -805,9 +815,9 @@ pub struct IbdReadCtx {
     pub solicited_ms: Arc<AtomicU64>,
     pub light_decode: Arc<Semaphore>,
     pub light: LightDecodes,
-    /// Decoys, unknown types, short or unsolicited bodies, and heavy frames.
-    /// Requested block bodies and the reply to each `getheaders` stay off
-    /// this window so a fast peer is not clipped.
+    /// Decoys, unknown types, light frames, short or unsolicited bodies, and
+    /// heavy frames. Requested block bodies and the reply to each `getheaders`
+    /// stay off this window so a fast peer is not clipped.
     pub rate: PeerRateLimiter,
     pub logged_invalid_v2: bool,
     pub ban_score: u32,
@@ -823,7 +833,6 @@ pub fn send_threshold_dead(sinks: &PeerEventSinks, id: usize) {
 }
 
 /// One debug line. The misbehavior score is applied either way.
-#[cfg_attr(false, mutants::skip)]
 fn first_invalid_v2(logged: &mut bool) -> bool {
     if *logged {
         return false;
@@ -862,8 +871,12 @@ pub fn on_heavy_decoded(
     id: usize,
     from: rbitcoin_net::NetAddr,
     sinks: &PeerEventSinks,
+    solicited_headers: bool,
     msg: bitcoin::p2p::message::RawNetworkMessage,
 ) {
+    if !solicited_headers && matches!(msg.payload(), NetworkMessage::Headers(h) if h.is_empty()) {
+        return;
+    }
     apply_decoded_message(id, from, sinks, msg);
 }
 
@@ -890,11 +903,18 @@ impl IbdReadCtx {
         if frame.is_ping() {
             return self.on_ping(&frame);
         }
+        if frame.is_version() {
+            rbitcoin_log::debug!(Ibd, "redundant version message from peer[{}]", self.id);
+            return matches!(
+                self.charge_frame(frame.payload.len()),
+                RateCharge::Disconnect
+            );
+        }
         if frame.is_block() {
             return self.on_block(frame);
         }
         // Headers and notfound stay on the heavy decode pool.
-        // Light frames take a permit without waiting.
+        // A light frame that fits takes a permit without waiting.
         if !frame.decode_is_cpu_heavy() {
             return self.on_light(frame);
         }
@@ -954,16 +974,19 @@ impl IbdReadCtx {
     #[doc(hidden)]
     pub fn on_light(&mut self, frame: FramedMessage) -> bool {
         let n = frame.payload.len();
-        match try_light_decode_permit(&self.light_decode) {
-            Some(permit) => {
-                let sinks = self.sinks.clone();
-                let id = self.id;
-                let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));
-                self.light.push(task);
-                false
-            }
-            None => self.score_overflow(n),
+        match self.charge_frame(n) {
+            RateCharge::Disconnect => return true,
+            RateCharge::Over => return false,
+            RateCharge::Fits => {}
         }
+        let Some(permit) = try_light_decode_permit(&self.light_decode) else {
+            return false;
+        };
+        let sinks = self.sinks.clone();
+        let id = self.id;
+        let task = tokio::spawn(decode_light_frame(id, self.net, sinks, frame, permit));
+        self.light.push(task);
+        false
     }
 
     /// Never await a decode permit on the reader (stalls TCP). A heavy frame
@@ -981,7 +1004,7 @@ impl IbdReadCtx {
         let sinks_err = self.sinks.clone();
         spawn_decode_then_with_err(
             frame,
-            move |msg| on_heavy_decoded(id, net, &sinks_ok, msg),
+            move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
             move |err| on_heavy_err(id, &sinks_err, err),
         );
         false
@@ -1018,12 +1041,21 @@ impl IbdReadCtx {
 
     #[doc(hidden)]
     pub fn score_overflow(&mut self, n: usize) -> bool {
-        if misbehavior_disconnect(&mut self.rate, &mut self.ban_score, n) {
-            send_threshold_dead(&self.sinks, self.id);
-            true
-        } else {
-            false
+        matches!(self.charge_frame(n), RateCharge::Disconnect)
+    }
+
+    /// Charge `n` payload bytes once. A frame that does not fit takes one
+    /// ban strike, and the reader stops at the misbehavior threshold.
+    fn charge_frame(&mut self, n: usize) -> RateCharge {
+        if self.rate.note(n) {
+            return RateCharge::Fits;
         }
+        self.ban_score = self.ban_score.saturating_add(RATE_LIMIT_BAN_SCORE);
+        if self.ban_score < BAN_SCORE_THRESHOLD {
+            return RateCharge::Over;
+        }
+        send_threshold_dead(&self.sinks, self.id);
+        RateCharge::Disconnect
     }
 }
 
@@ -1044,6 +1076,7 @@ pub async fn read_ibd_peer(
     solicited_ms: Arc<AtomicU64>,
     light_decode: Arc<Semaphore>,
     pong: Arc<PongSlot>,
+    session: Option<Arc<LivePeer>>,
 ) {
     let mut prog_mark = 0usize;
     let requested_progress = Arc::clone(&requested);
@@ -1065,10 +1098,18 @@ pub async fn read_ibd_peer(
     };
     reader.enable_ibd_ciphertext_buf();
     loop {
+        if session
+            .as_ref()
+            .is_some_and(|peer| peer.stop.load(Ordering::Relaxed))
+        {
+            break;
+        }
+        let mut frame_contents_len = None;
         let frame = read_v2_frame_with_progress(
             &mut reader,
             magic,
             |buffered, contents_len| {
+                frame_contents_len = Some(contents_len);
                 note_read_progress(&bytes_io, &any_rx_ms, &mut prog_mark, buffered);
                 note_open_block(
                     &open_block_bytes,
@@ -1085,6 +1126,36 @@ pub async fn read_ibd_peer(
         .await;
         // The progress mark is per read. The next frame starts at zero.
         prog_mark = 0;
+        if let Some(peer) = session.as_ref() {
+            match &frame {
+                Ok(frame) => {
+                    let end = frame
+                        .command
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .unwrap_or(12);
+                    let command = std::str::from_utf8(&frame.command[..end]).unwrap_or("*other*");
+                    peer.note_recv_v2(
+                        command,
+                        frame_contents_len.expect("a genuine v2 frame reports its contents length"),
+                    );
+                    if frame.is_pong() {
+                        open_block_bytes.store(0, Ordering::Relaxed);
+                        if ctx.score_overflow(frame.payload.len()) {
+                            break;
+                        }
+                        if let Some(line) = peer.on_pong(&frame.payload, peer.clock_now()) {
+                            rbitcoin_log::info!("{line}");
+                        }
+                        continue;
+                    }
+                }
+                Err(NetError::InvalidV2Type { contents_len }) => {
+                    peer.note_recv_v2("*other*", *contents_len);
+                }
+                Err(_) => {}
+            }
+        }
         let stop = ctx.handle(frame);
         open_block_bytes.store(0, Ordering::Relaxed);
         if stop {
@@ -1124,7 +1195,8 @@ pub async fn write_ibd_pong<E: IbdPongEmit>(
 }
 
 struct IbdPongWriter<'a> {
-    writer: &'a mut V2Writer,
+    writer: &'a mut PeerWriter,
+    session: Option<&'a LivePeer>,
 }
 
 impl IbdPongEmit for IbdPongWriter<'_> {
@@ -1133,22 +1205,112 @@ impl IbdPongEmit for IbdPongWriter<'_> {
         &mut self,
         nonce: u64,
     ) -> impl std::future::Future<Output = Result<(), NetError>> + Send + '_ {
-        async move { write_v2_msg_offload(self.writer, NetworkMessage::Pong(nonce)).await }
+        async move { write_ibd_msg(self.writer, self.session, NetworkMessage::Pong(nonce)).await }
     }
 }
 
+async fn write_ibd_msg(
+    writer: &mut PeerWriter,
+    session: Option<&LivePeer>,
+    message: NetworkMessage,
+) -> Result<(), NetError> {
+    let contents = encode_v2_payload(message).await?;
+    write_counted(writer, session, contents).await
+}
+
+async fn write_ibd_getdata(
+    writer: &mut PeerWriter,
+    session: Option<&LivePeer>,
+    wire: &GetdataWire,
+    hashes: &[BlockHash],
+) -> Result<(), NetError> {
+    for chunk in hashes.chunks(MAX_INV_SIZE) {
+        let inv: Vec<_> = chunk.iter().copied().map(Inventory::WitnessBlock).collect();
+        if inv.is_empty() {
+            continue;
+        }
+        write_ibd_msg(writer, session, NetworkMessage::GetData(inv)).await?;
+        wire.wrote(chunk.len(), ibd_mono_ms());
+    }
+    Ok(())
+}
+
+/// Move the getdata commands already queued behind this one into `hashes`,
+/// so an assign pass reaches the peer in few messages, not one per block.
+/// Returns the first command that is not a getdata; it goes out after this
+/// one.
+#[doc(hidden)]
+pub fn merge_queued_getdata(
+    hashes: &mut Vec<BlockHash>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PeerCmd>,
+) -> Option<PeerCmd> {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(PeerCmd::GetData { hashes: more }) => hashes.extend(more),
+            Ok(other) => return Some(other),
+            Err(_) => return None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // IBD command and pong queues share the reported writer
 pub async fn write_ibd_peer(
     id: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<PeerCmd>,
     mut out_rx: mpsc::UnboundedReceiver<NetworkMessage>,
-    mut writer: V2Writer,
+    writer: V2Writer,
     sinks_w: PeerEventSinks,
     wire: Arc<GetdataWire>,
     pong: Arc<PongSlot>,
+    session: Option<Arc<LivePeer>>,
+    mut reported_rx: Option<PeerOutRx>,
 ) {
+    let mut writer = PeerWriter::V2(writer);
+    let mut heartbeat = tokio::time::interval(SESSION_HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut after_getdata: Option<PeerCmd> = None;
     loop {
+        if session
+            .as_ref()
+            .is_some_and(|peer| peer.stop.load(Ordering::Relaxed))
+        {
+            break;
+        }
         tokio::select! {
-            cmd = cmd_rx.recv() => {
+            _ = heartbeat.tick(), if session.is_some() => {
+                let peer = session.as_ref().expect("reported sessions use the heartbeat");
+                if let Some(nonce) = peer.take_ping_send(peer.clock_now()) {
+                    if write_ibd_msg(&mut writer, Some(peer), NetworkMessage::Ping(nonce)).await.is_err() {
+                        sinks_w.send_body(PeerEvent::Dead {
+                            peer: id,
+                            reason: "write ping failed".into(),
+                        });
+                        break;
+                    }
+                }
+                peer.queue_self_announce_if_due();
+            }
+            queued = async {
+                match reported_rx.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if reported_rx.is_some() => {
+                let Some(queued) = queued else { break };
+                if write_queued_peer_out(&mut writer, session.as_deref(), queued).await.is_err() {
+                    sinks_w.send_body(PeerEvent::Dead {
+                        peer: id,
+                        reason: "write reported outbound failed".into(),
+                    });
+                    break;
+                }
+            }
+            cmd = async {
+                match after_getdata.take() {
+                    Some(cmd) => Some(cmd),
+                    None => cmd_rx.recv().await,
+                }
+            } => {
                 match cmd {
                     Some(PeerCmd::GetHeaders { locator }) => {
                         let locator = if locator.len() > rbitcoin_net::codec::MAX_LOCATOR_SZ {
@@ -1160,8 +1322,9 @@ pub async fn write_ibd_peer(
                             locator,
                             BlockHash::from_byte_array([0u8; 32]),
                         );
-                        if write_v2_msg_offload(
+                        if write_ibd_msg(
                             &mut writer,
+                            session.as_deref(),
                             NetworkMessage::GetHeaders(gh),
                         )
                         .await
@@ -1174,30 +1337,14 @@ pub async fn write_ibd_peer(
                             break;
                         }
                     }
-                    Some(PeerCmd::GetData { hashes }) => {
-                        for chunk in hashes.chunks(MAX_INV_SIZE) {
-                            let inv: Vec<_> = chunk
-                                .iter()
-                                .copied()
-                                .map(Inventory::WitnessBlock)
-                                .collect();
-                            if inv.is_empty() {
-                                continue;
-                            }
-                            if write_v2_msg_offload(
-                                &mut writer,
-                                NetworkMessage::GetData(inv),
-                            )
-                            .await
-                            .is_err()
-                            {
-                                sinks_w.send_body(PeerEvent::Dead {
-                                    peer: id,
-                                    reason: "write getdata failed".into(),
-                                });
-                                return;
-                            }
-                            wire.wrote(chunk.len(), ibd_mono_ms());
+                    Some(PeerCmd::GetData { mut hashes }) => {
+                        after_getdata = merge_queued_getdata(&mut hashes, &mut cmd_rx);
+                        if write_ibd_getdata(&mut writer, session.as_deref(), &wire, &hashes).await.is_err() {
+                            sinks_w.send_body(PeerEvent::Dead {
+                                peer: id,
+                                reason: "write getdata failed".into(),
+                            });
+                            return;
                         }
                     }
                     Some(PeerCmd::Shutdown) | None => break,
@@ -1210,10 +1357,11 @@ pub async fn write_ibd_peer(
                             NetworkMessage::Pong(queued) => {
                                 let mut emit = IbdPongWriter {
                                     writer: &mut writer,
+                                    session: session.as_deref(),
                                 };
                                 write_ibd_pong(&pong, queued, &mut emit).await.is_err()
                             }
-                            other => write_v2_msg_offload(&mut writer, other).await.is_err(),
+                            other => write_ibd_msg(&mut writer, session.as_deref(), other).await.is_err(),
                         };
                         if failed {
                             sinks_w.send_body(PeerEvent::Dead {
@@ -1235,13 +1383,32 @@ pub async fn write_ibd_peer(
 #[doc(hidden)]
 pub struct PeerIoTasks {
     pub reader: tokio::task::JoinHandle<()>,
-    pub writer: tokio::task::JoinHandle<()>,
+    /// Set once the writer spawns; the guard is created with the
+    /// reader alone so an abort before that still aborts the reader.
+    pub writer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PeerIoTasks {
     fn drop(&mut self) {
         self.reader.abort();
-        self.writer.abort();
+        if let Some(w) = self.writer.as_ref() {
+            w.abort();
+        }
+    }
+}
+
+struct IbdPeerRegistration {
+    peers: Arc<PeerHub>,
+    peer: std::sync::Weak<LivePeer>,
+    id: u64,
+}
+
+impl Drop for IbdPeerRegistration {
+    fn drop(&mut self) {
+        if let Some(peer) = self.peer.upgrade() {
+            peer.wake_for_disconnect();
+        }
+        self.peers.unregister(self.id);
     }
 }
 
@@ -1252,7 +1419,7 @@ pub async fn spawn_peer(
     magic: Magic,
     local: SocketAddr,
     tip_h: Option<u32>,
-    sinks: PeerEventSinks,
+    mut sinks: PeerEventSinks,
     dialer: rbitcoin_net::socks::Dialer,
     perms: Option<Arc<rbitcoin_net::peers::PeerHub>>,
     conn_type: rbitcoin_net::peers::PeerConnType,
@@ -1260,18 +1427,57 @@ pub async fn spawn_peer(
     if perms.as_ref().is_some_and(|p| p.net_discouraged(addr)) {
         return Err(NetError::Protocol("discouraged"));
     }
+    if perms.as_ref().is_some_and(|p| p.net_banned(addr)) {
+        return Err(NetError::Protocol("banned"));
+    }
     if let Some(p) = perms.as_ref() {
         if let Err(msg) = p.trust_allows_net(addr) {
             return Err(NetError::Consensus(msg));
         }
     }
-    let stream = dialer.connect_net(addr).await?;
+    let connection = dialer.connect_net(addr).await?;
+    let sam_session = connection.session;
+    let mut stream = connection.stream;
+    let reporting = perms
+        .as_ref()
+        .filter(|_| matches!(addr, rbitcoin_net::NetAddr::I2p { .. }))
+        .map(|peers| {
+            let endpoint = PeerEndpoint {
+                addr: stream.peer_addr()?,
+                net: addr,
+                addrbind: connection.local,
+            };
+            let provisional =
+                peers.register_connecting_endpoint(endpoint.clone(), false, conn_type);
+            let guard = IbdPeerRegistration {
+                peers: Arc::clone(peers),
+                peer: Arc::downgrade(&provisional),
+                id: provisional.id,
+            };
+            Ok::<_, NetError>((guard, endpoint, provisional))
+        })
+        .transpose()?;
+    if let Some((_, _, provisional)) = reporting.as_ref() {
+        let socket = stream.into_std()?;
+        socket.set_nonblocking(true)?;
+        provisional.attach_tcp_shutdown(socket.try_clone()?);
+        stream = tokio::net::TcpStream::from_std(socket)?;
+    }
     let version_socket = addr
         .socket_addr()
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], addr.port())));
     let ua = rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &[] as &[&str])
         .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION")));
-    let (ver, reader, writer, _wire, _tcp_shutdown) = connect_and_handshake_timed(
+    let policy = match reporting.as_ref() {
+        Some((guard, _, provisional)) => HandshakePolicy {
+            hub: None,
+            peers: Some(guard.peers.as_ref()),
+            session: Some(provisional.as_ref()),
+            conn_type,
+        },
+        None => HandshakePolicy::plain(),
+    };
+    let (ver, reader, writer, wire, tcp_shutdown) = connect_and_handshake_timed(
         HANDSHAKE_TIMEOUT,
         stream,
         magic,
@@ -1280,9 +1486,35 @@ pub async fn spawn_peer(
         tip_h.map(|h| h as i32).unwrap_or(0),
         false,
         &ua,
-        HandshakePolicy::plain(),
+        policy,
     )
     .await?;
+    let (registration, session) = match reporting {
+        Some((mut guard, endpoint, provisional)) => {
+            if provisional.stop.load(Ordering::SeqCst) {
+                return Err(NetError::Disconnected);
+            }
+            // Publication refuses a peer banned while it handshook:
+            // the registration guard unregisters the provisional row
+            // on the way out.
+            let Some(session) =
+                guard
+                    .peers
+                    .register_handshaken_net(&provisional, endpoint, &ver, conn_type, wire)
+            else {
+                return Err(NetError::Protocol("banned"));
+            };
+            guard.peer = Arc::downgrade(&session);
+            session.attach_tcp_shutdown(tcp_shutdown);
+            if provisional.stop.load(Ordering::SeqCst) || session.stop.load(Ordering::SeqCst) {
+                return Err(NetError::Disconnected);
+            }
+            (Some(guard), Some(session))
+        }
+        None => (None, None),
+    };
+    let rpc_id = session.as_ref().map(|peer| peer.id);
+    sinks.rpc_id = rpc_id;
     let peer_height = u32::try_from(ver.start_height).unwrap_or(0);
     let connected_ms = ibd_mono_ms();
 
@@ -1290,6 +1522,7 @@ pub async fn spawn_peer(
     // Reader → writer for pongs (must not write on the read task — that would
     // stall the receive half and look like a peer stall).
     let (out_tx, out_rx) = mpsc::unbounded_channel::<NetworkMessage>();
+    let reported_rx = session.as_ref().map(|peer| peer.open_out().1);
     let pong = Arc::new(PongSlot::new());
     let pong_r = Arc::clone(&pong);
     let bytes_rx_total = Arc::new(AtomicU64::new(0));
@@ -1312,10 +1545,11 @@ pub async fn spawn_peer(
     // Drop / stall disconnect) must abort both children — plain JoinHandle drop
     // only detaches.
     let task = tokio::spawn(async move {
+        let _sam_session = sam_session;
+        let _registration = registration;
         // Reader first: Core pipelines sendheaders/sendcmpct/… right after verack.
-        // July 18 cold-start worked with **no** post-handshake getaddr/sendaddrv2
-        // before getheaders; those writes raced Core's pipeline and peers closed
-        // (ordered=0 / inflight=0 / never archive).
+        // A post-handshake getaddr/sendaddrv2 before getheaders races that
+        // pipeline and peers close (ordered=0 / inflight=0 / never archive).
         let sinks_r = sinks.clone();
         let reader_task = tokio::spawn(read_ibd_peer(
             id,
@@ -1333,23 +1567,50 @@ pub async fn spawn_peer(
             sol_ms_r,
             light_decode,
             pong_r,
+            session.clone(),
         ));
+
+        // Guard the reader before the yield: aborting this task while
+        // it is suspended there must abort the reader too, not detach
+        // it with the socket still open.
+        let mut guard = PeerIoTasks {
+            reader: reader_task,
+            writer: None,
+        };
 
         // Let the reader poll once before we accept write work (getheaders).
         tokio::task::yield_now().await;
 
-        let sinks_w = sinks;
+        let sinks_w = sinks.clone();
         let writer_task = tokio::spawn(write_ibd_peer(
-            id, cmd_rx, out_rx, writer, sinks_w, wire_w, pong,
+            id,
+            cmd_rx,
+            out_rx,
+            writer,
+            sinks_w,
+            wire_w,
+            pong,
+            session.clone(),
+            reported_rx,
         ));
+        if let Some(peer) = session.as_ref() {
+            peer.set_writer_abort(writer_task.abort_handle());
+        }
+        guard.writer = Some(writer_task);
 
-        let mut guard = PeerIoTasks {
-            reader: reader_task,
-            writer: writer_task,
-        };
+        let writer = guard.writer.as_mut().expect("writer spawned above");
         tokio::select! {
             _ = &mut guard.reader => {}
-            _ = &mut guard.writer => {}
+            _ = writer => {}
+        }
+        if session
+            .as_ref()
+            .is_some_and(|peer| peer.stop.load(Ordering::Relaxed))
+        {
+            sinks.send_body(PeerEvent::Dead {
+                peer: id,
+                reason: "reported peer disconnected".into(),
+            });
         }
     });
 
@@ -1357,6 +1618,7 @@ pub async fn spawn_peer(
         id,
         addr: version_socket,
         net: addr,
+        rpc_id,
         cmd_tx,
         in_flight: Default::default(),
         requested,
