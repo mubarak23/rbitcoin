@@ -2431,10 +2431,25 @@ impl ActiveMempool {
     #[doc(hidden)]
     pub fn evict_worst_chunk_once(&mut self, protect: Option<Txid>) -> Vec<Txid> {
         let spared = |ch: &Chunk| ch.txids.len() == 1 && protect == ch.txids.first().copied();
+        let other = self
+            .graph
+            .worst_chunks
+            .iter()
+            .find(|(_, ch)| !spared(ch))
+            .map(|(&key, ch)| (key, ch.clone()));
+        let own = protect.and_then(|p| self.spared_cluster_victim(&p));
         let mut protect = protect;
-        let chunk = match self.graph.worst_chunks.values().find(|ch| !spared(ch)) {
-            Some(ch) => ch.clone(),
-            None => {
+        let chunk = match (other, own) {
+            (Some((ok, o)), Some((sk, s))) => {
+                if sk < ok {
+                    s
+                } else {
+                    o
+                }
+            }
+            (Some((_, o)), None) => o,
+            (None, Some((_, s))) => s,
+            (None, None) => {
                 let Some((_rep, ch)) = self.graph.worst_chunk() else {
                     return Vec::new();
                 };
@@ -2454,6 +2469,26 @@ impl ActiveMempool {
             }
         }
         gone
+    }
+
+    /// When `spared` is its cluster's tail chunk alone, the index holds only
+    /// that tail, so the cluster's earlier chunks (the other child of a fork)
+    /// are never offered. Return the worst of them that holds no ancestor of
+    /// `spared`, so evicting its tree leaves `spared` in, keyed like
+    /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
+    fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
+        let c = self.graph.cluster_of(spared)?;
+        if c.chunks.last()?.txids.as_slice() != std::slice::from_ref(spared) {
+            return None;
+        }
+        let rep = *c.members.iter().next()?;
+        let ancestors = self.graph.ancestor_set(spared)?;
+        // Exact chunk feerates never rise, so the last eligible one is worst.
+        c.chunks
+            .into_iter()
+            .rev()
+            .find(|ch| ch.txids.iter().all(|t| !ancestors.contains(t)))
+            .map(|ch| ((ch.fee_rate_sat_per_kvb(), rep), ch))
     }
 
     /// Count / weight / topo checks for an ancestor package (no graph lock).

@@ -3086,6 +3086,37 @@ fn restored_conflict_is_spared_by_the_weight_trim() {
     let _ = std::fs::remove_dir_all(&tight_dir);
 }
 
+/// A restored child that is its cluster's tail is spared, and the index
+/// holds only that tail. Its sibling, an earlier chunk of the same cluster
+/// at 10 sat/vB, is still the next victim, not an unrelated 20 sat/vB tx.
+#[test]
+fn spared_tail_trim_takes_its_lower_feerate_sibling() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let wu = spend_tx(OutPoint::null(), 0).weight().to_wu();
+    let parent = fan_out(ops[0], &[40_000, 40_000]);
+    let sibling = spend_tx(out_of(&parent, 0), 40_000 - fee_at_least(wu, 10_000));
+    let restored = spend_tx(out_of(&parent, 1), 40_000 - fee_at_least(wu, 5_000));
+    let other = spend_tx(ops[1], 100_000 - fee_at_least(wu, 20_000));
+    for tx in [&parent, &sibling, &other] {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.max_weight = mp.graph.total_weight() + restored.weight().to_wu() - 1;
+
+    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .expect("a restored conflict is not trimmed");
+    assert!(mp.graph.contains(&restored.compute_txid()), "restored stays");
+    assert!(
+        !mp.graph.contains(&sibling.compute_txid()),
+        "the lower-feerate sibling goes"
+    );
+    assert!(mp.graph.contains(&other.compute_txid()), "the 20 sat/vB tx stays");
+    assert!(mp.graph.contains(&parent.compute_txid()), "the parent stays");
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A package parent that is the worst chunk on its own is not trimmed
 /// before its child arrives. Members go in untrimmed, then one trim with no
 /// member protected drops the lone tx the CPFP pair outbids.
