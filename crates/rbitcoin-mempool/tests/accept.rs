@@ -3106,13 +3106,22 @@ fn spared_tail_trim_takes_its_lower_feerate_sibling() {
 
     mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
         .expect("a restored conflict is not trimmed");
-    assert!(mp.graph.contains(&restored.compute_txid()), "restored stays");
+    assert!(
+        mp.graph.contains(&restored.compute_txid()),
+        "restored stays"
+    );
     assert!(
         !mp.graph.contains(&sibling.compute_txid()),
         "the lower-feerate sibling goes"
     );
-    assert!(mp.graph.contains(&other.compute_txid()), "the 20 sat/vB tx stays");
-    assert!(mp.graph.contains(&parent.compute_txid()), "the parent stays");
+    assert!(
+        mp.graph.contains(&other.compute_txid()),
+        "the 20 sat/vB tx stays"
+    );
+    assert!(
+        mp.graph.contains(&parent.compute_txid()),
+        "the parent stays"
+    );
     assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
     let _ = std::fs::remove_dir_all(&dir);
 }
