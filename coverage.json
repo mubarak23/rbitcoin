@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "93.72%",
+  "message": "93.74%",
   "color": "brightgreen",
-  "pct": 93.72,
-  "lh": 148936,
-  "lf": 158917,
+  "pct": 93.74,
+  "lh": 149607,
+  "lf": 159603,
   "gate": 92,
   "scope": "production",
-  "sha": "ecba27a5d197",
+  "sha": "68a5abf7453c",
   "date": "2026-12-25",
   "crates": [
     {
@@ -19,9 +19,9 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7681,
+      "lh": 7683,
       "lf": 7829,
-      "pct": 98.11
+      "pct": 98.14
     },
     {
       "name": "rbitcoin-electrum",
@@ -31,9 +31,9 @@
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 5558,
+      "lh": 5553,
       "lf": 5912,
-      "pct": 94.01
+      "pct": 93.93
     },
     {
       "name": "rbitcoin-ibd",
@@ -43,27 +43,27 @@
     },
     {
       "name": "rbitcoin-log",
-      "lh": 527,
+      "lh": 528,
       "lf": 543,
-      "pct": 97.05
+      "pct": 97.24
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 7046,
-      "lf": 7299,
-      "pct": 96.53
+      "lh": 7173,
+      "lf": 7443,
+      "pct": 96.37
     },
     {
       "name": "rbitcoin-net",
-      "lh": 34190,
-      "lf": 36042,
+      "lh": 34575,
+      "lf": 36447,
       "pct": 94.86
     },
     {
       "name": "rbitcoin-node",
-      "lh": 5972,
-      "lf": 6718,
-      "pct": 88.9
+      "lh": 6107,
+      "lf": 6850,
+      "pct": 89.15
     },
     {
       "name": "rbitcoin-p521",
@@ -79,21 +79,21 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 21081,
-      "lf": 22569,
-      "pct": 93.41
+      "lh": 21099,
+      "lf": 22592,
+      "pct": 93.39
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 9515,
-      "lf": 10051,
-      "pct": 94.67
+      "lh": 9511,
+      "lf": 10027,
+      "pct": 94.85
     },
     {
       "name": "rbitcoin-store",
-      "lh": 34719,
-      "lf": 37874,
-      "pct": 91.67
+      "lh": 34731,
+      "lf": 37880,
+      "pct": 91.69
     },
     {
       "name": "rbitcoin-sv2",
