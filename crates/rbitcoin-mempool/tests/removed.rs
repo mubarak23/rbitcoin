@@ -546,9 +546,10 @@ fn a_failed_replacement_keeps_its_row_until_the_victim_is_back() {
 }
 
 /// Two conflicts of one replacement share a cluster with their parent, which
-/// stays. Both go in one batch, so the parent's cluster is re-indexed once,
-/// with the replacement in it. Each victim's body is kept once for BIP152
-/// extra fill.
+/// stays. Both go in one batch, so the removals re-index the parent's cluster
+/// once, before the replacement is inserted; one re-index per removal would
+/// be two. The insert then indexes the cluster with the replacement in it.
+/// Each victim's body is kept once for BIP152 extra fill.
 #[test]
 fn a_replacement_of_two_siblings_reindexes_their_parent_once() {
     use rbitcoin_consensus::testutil::{op_true_out, tx_in_rbf, tx_v2};
@@ -571,7 +572,15 @@ fn a_replacement_of_two_siblings_reindexes_their_parent_once() {
         vec![tx_in_rbf(p, 0), tx_in_rbf(p, 1)],
         vec![op_true_out(90_000)],
     );
+    #[cfg(debug_assertions)]
+    rbitcoin_mempool::graph::arm_removal_reindex_trace();
     mp.accept_tx(&bump, &utxos, TIP_OK).expect("replacement");
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        rbitcoin_mempool::graph::take_removal_reindexes(),
+        1,
+        "the parent's cluster, once for both removals"
+    );
 
     let by = RemovalReason::Replaced {
         by: bump.compute_txid(),
@@ -594,8 +603,10 @@ fn a_replacement_of_two_siblings_reindexes_their_parent_once() {
 }
 
 /// A chunk of a parent and the child that pays for it leaves in one batch,
-/// child first, as when each tx's tree left on its own. The other cluster
-/// keeps its index entry.
+/// child first, as when each tx's tree left on its own. Nothing of the
+/// cluster is left, so nothing is re-indexed; re-indexing after each tree
+/// would index the parent alone before it goes. The other cluster keeps its
+/// index entry.
 #[test]
 fn an_evicted_chunk_drops_each_tree_spenders_first() {
     let dir = tmp_dir();
@@ -611,7 +622,15 @@ fn an_evicted_chunk_drops_each_tree_spenders_first() {
     let o = other.compute_txid();
     let at = mp.mempool_sequence();
 
+    #[cfg(debug_assertions)]
+    rbitcoin_mempool::graph::arm_removal_reindex_trace();
     let gone = mp.evict_worst_chunk_once();
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        rbitcoin_mempool::graph::take_removal_reindexes(),
+        0,
+        "no cluster is left to re-index"
+    );
     assert_eq!(gone, vec![child.compute_txid(), parent.compute_txid()]);
     let size = RemovalReason::SizeLimit;
     assert_eq!(
