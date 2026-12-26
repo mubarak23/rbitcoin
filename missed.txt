@@ -1014,3 +1014,17 @@ MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1497:37: replace != with == in ibd_o
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1511:46: replace == with != in ibd_outcome_cancellable in 5s build + 25s test
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1511:54: delete ! in ibd_outcome_cancellable in 4s build + 25s test
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1554:38: replace == with != in ibd_outcome_cancellable in 4s build + 25s test
+# 51910874909 2 3157121cee42f42e3593053d95d07854f7cab6b1
+MISSED   crates/rbitcoin-net/src/peer.rs:1154:21: replace += with *= in AddrTokenBucket::credit in 9s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:2081:9: delete match arm NetworkMessage::Ping(_) in apply_pre_verack in 11s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:4053:52: replace match guard mp.is_none() with false in reconstruct_cmpct_from_mempool in 21s build + 65s test
+MISSED   crates/rbitcoin-net/src/peer.rs:5485:41: replace != with == in getheaders_apply in 125s build + 65s test
+MISSED   crates/rbitcoin-net/src/peer.rs:5487:12: delete ! in getheaders_apply in 10s build + 65s test
+MISSED   crates/rbitcoin-net/src/peer.rs:8364:19: replace match guard net_error_is_store_not_found(&e) with false in finish_block_accept in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:8790:16: delete ! in apply_cmpct_accept in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:11023:33: replace != with == in drain_pending in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:11024:16: delete ! in drain_pending in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:11027:16: delete ! in drain_pending in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:11089:27: replace match guard net_error_is_store_not_found(&e) with true in drain_pending_once in 10s build + 66s test
+MISSED   crates/rbitcoin-net/src/peer.rs:11089:27: replace match guard net_error_is_store_not_found(&e) with false in drain_pending_once in 10s build + 65s test
+MISSED   crates/rbitcoin-net/src/peers.rs:272:9: replace CappedSet<T>::is_empty -> bool with true in 6s build + 29s test
