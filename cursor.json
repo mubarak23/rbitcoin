@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 1895,
-  "old_index": 7709,
+  "new_skip": 2501,
+  "old_index": 7950,
   "new_cap_used": true,
-  "run_id": "41987303881",
-  "old_name": "crates/rbitcoin-mempool/src/orphanage.rs:329:9: replace Orphanage::evict_oldest -> bool with true",
-  "new_len": 4604,
-  "new_remaining": 2709,
-  "completed_new": 0,
-  "completed_old": 746,
-  "old_len": 29286,
-  "old_remaining": 28540
+  "run_id": "51910874909",
+  "old_name": "crates/rbitcoin-net/src/peer.rs:848:15: replace > with >= in stash_pending_block",
+  "new_len": 20645,
+  "new_remaining": 18144,
+  "completed_new": 606,
+  "completed_old": 241,
+  "old_len": 22549,
+  "old_remaining": 22308
 }
