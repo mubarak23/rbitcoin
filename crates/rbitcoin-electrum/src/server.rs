@@ -4033,7 +4033,7 @@ async fn testmempoolaccept_async(
     let txs = param_hex_txs(params, config, "testmempoolaccept", |_| {
         format!("testmempoolaccept takes 1 to {max} transactions").into()
     })?;
-    if txs.is_empty() || txs.len() > max {
+    if txs.is_empty() {
         return Err(format!("testmempoolaccept takes 1 to {max} transactions").into());
     }
     let mp = mempool
